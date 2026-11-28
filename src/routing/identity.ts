@@ -94,6 +94,17 @@ function upstreamCanonicalIDs(model: EnabledModel, catalog: Catalog, upstream: s
 }
 
 export function resolveCanonicalID(model: EnabledModel, catalog: Catalog): string | undefined {
+  if (model.canonical) {
+    if (model.canonical.includes('/')) {
+      return model.canonical;
+    }
+
+    const canonicalUpstream = unique(upstreamCanonicalIDs(model, catalog, model.canonical));
+    if (canonicalUpstream) {
+      return canonicalUpstream;
+    }
+  }
+
   const upstream = upstreamProviderOf(model.providerID);
   if (upstream) {
     return unique(upstreamCanonicalIDs(model, catalog, upstream));

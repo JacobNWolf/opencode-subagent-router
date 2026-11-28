@@ -131,6 +131,22 @@ describe('resolveCanonicalID', () => {
     ).toBeUndefined();
   });
 
+  test('prefers EnabledModel.canonical before upstream and catalog lookups', () => {
+    const models = catalog([
+      metadata('anthropic/claude-opus-5-5', 'claude-opus', { name: 'Claude Opus 5.5' }),
+      metadata('openai/gpt-6-luna', 'gpt-luna'),
+    ]);
+    expect(resolveCanonicalID(enabled('gateway', 'custom-luna', { canonical: 'openai/gpt-6-luna' }), models)).toBe(
+      'openai/gpt-6-luna',
+    );
+    expect(
+      resolveCanonicalID(enabled('custom-harness', 'opus', { canonical: 'anthropic', name: 'Opus 5.5' }), models),
+    ).toBe('anthropic/claude-opus-5-5');
+    expect(resolveCanonicalID(enabled('openai', 'gpt-6-luna', { canonical: 'nonexistent-provider' }), models)).toBe(
+      'openai/gpt-6-luna',
+    );
+  });
+
   test('returns undefined without throwing when nothing matches', () => {
     expect(resolveCanonicalID(enabled('openai', 'missing'), catalog([]))).toBeUndefined();
   });
