@@ -4,37 +4,82 @@ Adaptive, self-learning subagent routing for OpenCode V2. Simple subagent tasks 
 
 ## Why
 
-OpenCode is a fantastic tool, with one flaw: Subagents [inherit the calling agent's model](https://opencode.ai/docs/agents/#model) unless you pin one. This leads to unnecessarily expensive and slow sessions. Why does a frontier, high-reasoning model like Astra or Fable need to run a grep command or query an MCP for documentation? Pinning a cheap model on every subagent is too coarse: the same `@general` does both.
+By default, OpenCode subagents [inherit the calling agent's model](https://opencode.ai/docs/agents/#model) unless you pin a specific model. Running a frontier reasoning model such as Astra or Fable for a `grep` search or a documentation lookup increases cost and latency. Pinning one cheap model to every subagent does not work either because agents like `@general` handle both simple lookups and complex tasks.
 
-Static rules only get you halfway there, though. Every codebase has tasks that look cheap on paper and still trip up a smaller model.
+Static routing rules also have a limit: some tasks look simple from the prompt alone, yet a smaller model fails or thrashes on them.
 
-This plugin handles both sides without a third-party router or extra API keys. On root sessions, it computes a capability-labeled downgrade ladder from your enabled OpenCode models and injects it through OpenCode V2's keyed `session.instructions` API, letting the parent model pick a cheaper tier directly at zero added latency. If the parent omits `model`, a stateless fallback evaluator runs on the cheapest rung through OpenCode's native `experimental.generate.text` API. Every decision and post-execution outcome (`ok`, `thrash`, `error`, `interrupted`, `retried`) is logged to local SQLite. When vector escalation is enabled, the plugin embeds prompts locally in pure TypeScript and automatically steps future similar tasks up a rung, or back to the parent, when a cheap model has a track record of failing on them.
+This plugin solves both problems without a third-party router or extra API keys:
 
-It never upgrades above the parent, never overrides a subagent that already has an explicit valid model or variant, and does not route nested subagents. Timeouts, download errors, and provider errors fail open to the inherited parent model.
+1. In each root session, the plugin builds a capability-labeled downgrade ladder from your enabled OpenCode models. It writes that ladder to the session with OpenCode V2's keyed `session.instructions` API so the parent model can select a cheaper rung directly at zero added latency.
+2. If the parent model omits `model`, a stateless fallback evaluator runs on the cheapest rung through OpenCode's native `experimental.generate.text` API.
+3. The plugin records each routing decision and post-execution outcome (`ok`, `thrash`, `error`, `interrupted`, `retried`) in a local SQLite database.
+4. When vector escalation is enabled, the plugin embeds each prompt locally in pure TypeScript. If a cheap model has failed on similar past tasks for the same agent, the plugin steps the request up one rung or back to the parent model.
+
+The plugin never upgrades above the parent model, never overrides an explicit valid model or variant outside the ladder, and never routes nested subagents. If a timeout, download error, or provider error occurs, the plugin fails open to the parent model.
+
+## Install
+
+Requires OpenCode V2 and Node.js 20 or newer:
+
+```bash
+npx @jacobwolf/opencode-subagent-router@latest install
+```
+
+The installer detects `opencode --version` and adds the package to `plugins`. It reads `OPENCODE_CONFIG` if set; otherwise it uses `$XDG_CONFIG_HOME/opencode` (default `~/.config/opencode`). It prefers an existing `opencode.jsonc` file over `opencode.json`. The installer preserves comments and unrelated settings, creates a backup before editing, and skips duplicate entries. OpenCode downloads the plugin directly and links nothing into `npx`'s temporary cache.
+
+```bash
+# Current project only
+npx @jacobwolf/opencode-subagent-router@latest install --project
+
+# Preview without changing files
+npx @jacobwolf/opencode-subagent-router@latest install --dry-run
+
+# Explicit config and version, if OpenCode is not on PATH
+npx @jacobwolf/opencode-subagent-router@latest install --config ./opencode.jsonc --opencode-version 2
+```
+
+OpenCode reloads configuration automatically. Run `/reload` if the plugin does not appear.
+
+To install manually, add the package to `opencode.json`:
+
+```json
+{
+  "$schema": "https://opencode.ai/config.json",
+  "plugins": ["@jacobwolf/opencode-subagent-router"]
+}
+```
+
+The plugin needs no separate API key or external classifier service. It writes all routing and escalation logs under the `subagent-router` service in the OpenCode server log.
+
+Before a child session starts, the plugin sets `model` on the `subagent` tool (or `target.model` and `variant` on T3 `delegate_task`). It skips follow-ups to existing subagents and tasks that pin a model outside the downgrade ladder.
 
 ## Learning from past runs
 
-Telemetry is on by default and writes to `$XDG_DATA_HOME/opencode/subagent-router.db` (default `~/.local/share/opencode/subagent-router.db`). Enabling `vectors` pairs those outcomes with local prompt embeddings stored as SQLite BLOBs. No ONNX runtime, WASM binary, or native addon is required.
+Telemetry is enabled by default and writes to `$XDG_DATA_HOME/opencode/subagent-router.db` (default `~/.local/share/opencode/subagent-router.db`). When you enable `vectors`, the plugin stores prompt embeddings alongside those runs as SQLite BLOBs. It runs in pure TypeScript and requires no ONNX runtime, WASM binary, or native addon.
 
-The escalation guard is deliberately conservative. Vectors are never used to downgrade a task, which avoids mistaking a familiar topic for an easy job. They only step a downgrade up one rung on the ladder, or back to the parent model, when at least two settled runs for the same `agent` and model have cosine similarity of `0.85` or higher and at least 50% ended in a non-`ok` outcome.
+The escalation guard only steps up. It never uses vectors to downgrade a task, so a familiar topic does not force a hard task onto a small model. Escalation triggers only when all of these conditions are true:
 
-Model names are normalized to their canonical identity (while keeping `#variant`), so learned history carries across providers. Failures recorded under `openrouter/openai/gpt-6-luna#low` apply when you switch to `openai/gpt-6-luna#low`, and `claude-agent/haiku#low`, `openrouter/anthropic/claude-haiku-4.5#low`, and `anthropic/claude-haiku-4-5#low` all share the same history.
+- At least 2 settled runs exist for the same `agent`, canonical model, and `#variant`.
+- Those runs have cosine similarity `>= 0.85` to the current prompt.
+- At least 50% of those matching runs ended with a non-`ok` outcome (`thrash`, `error`, `interrupted`, or `retried`).
 
-Weights load asynchronously in the background when the plugin starts. If a subagent runs before the model finishes loading, the router skips the lookup with no added delay and embeds the queued run once the weights are ready. After load, embedding a prompt is a vocabulary lookup, mean pool, and L2 normalization (<0.2ms), and scanning personal history in SQLite runs in a few milliseconds.
+The plugin normalizes each model to its canonical identity while preserving `#variant`, so history transfers across providers. For example, `openrouter/openai/gpt-6-luna#low` matches `openai/gpt-6-luna#low`. Likewise, `claude-agent/haiku#low`, `openrouter/anthropic/claude-haiku-4.5#low`, and `anthropic/claude-haiku-4-5#low` share the same history.
+
+Model weights load asynchronously in the background when the plugin starts. If a subagent runs before the weights finish loading, the plugin skips the vector check with zero delay and embeds the queued run after the weights load. Once loaded, embedding takes under 0.2ms per prompt, and scanning local SQLite history takes a few milliseconds.
 
 ### Choosing an embedding model
 
-Because Model2Vec runs in pure TypeScript on your CPU, the main trade-off is RAM and disk space versus embedding dimensionality:
+Because Model2Vec runs in pure TypeScript on your CPU, choose a model based on available RAM and disk space:
 
-| Backend / Model                                    | Dimensions | Disk cache |              Steady heap RAM | Peak load RSS | SQLite per 10k runs | Good fit                                                                                                                               |
+| Backend / Model                                    | Dimensions | Disk cache |              Steady heap RAM | Peak load RSS | SQLite per 10k runs | Recommended hardware                                                                                                                   |
 | -------------------------------------------------- | ---------: | ---------: | ---------------------------: | ------------: | ------------------: | -------------------------------------------------------------------------------------------------------------------------------------- |
-| `model2vec` / `minishlab/potion-base-2M` (default) |        64d |    ~7.9 MB |  ~12–15 MB (~7.2 MB weights) |     ~35–40 MB |             ~2.5 MB | Most machines (8 GB+ RAM, laptops, VMs). Fast load and low overhead.                                                                   |
-| `model2vec` / `minishlab/potion-base-8M`           |       256d |   ~29.5 MB | ~33–40 MB (~28.8 MB weights) |     ~60–75 MB |              ~10 MB | 16 GB+ RAM desktops and workstations where you want finer matching on paraphrased prompts.                                             |
-| `ngram`                                            |       256d |       0 MB |                        <1 MB |         <1 MB |              ~10 MB | Air-gapped networks, CI, or tight containers. Zero downloads; hashes tokens and character trigrams locally with `Bun.hash.murmur32v3`. |
+| `model2vec` / `minishlab/potion-base-2M` (default) |        64d |    ~7.9 MB |  ~12–15 MB (~7.2 MB weights) |     ~35–40 MB |             ~2.5 MB | 8 GB+ RAM (most laptops, desktops, and VMs).                                                                                           |
+| `model2vec` / `minishlab/potion-base-8M`           |       256d |   ~29.5 MB | ~33–40 MB (~28.8 MB weights) |     ~60–75 MB |              ~10 MB | 16 GB+ RAM desktops and workstations that need higher accuracy on paraphrased prompts.                                                 |
+| `ngram`                                            |       256d |       0 MB |                        <1 MB |         <1 MB |              ~10 MB | Air-gapped networks, CI, or low-RAM containers. Downloads nothing and hashes tokens and character trigrams with `Bun.hash.murmur32v3`. |
 
-Start with `minishlab/potion-base-2M` unless you specifically want offline operation (`ngram`) or have memory to spare and want 256-dimensional vectors (`minishlab/potion-base-8M`).
+Use `minishlab/potion-base-2M` by default. Switch to `minishlab/potion-base-8M` if you have extra RAM and want 256-dimensional vectors. Use `ngram` if you need offline operation with zero downloads.
 
-To turn it on in `opencode.json`:
+Add this block to `opencode.json` to enable vector escalation:
 
 ```json
 {
@@ -56,66 +101,41 @@ To turn it on in `opencode.json`:
 
 ### Model download security
 
-When `backend` is `model2vec`, the plugin downloads `tokenizer.json` and `model.safetensors` once into `$XDG_CACHE_HOME/opencode/subagent-router/models/`. Only the built-in manifest models (`minishlab/potion-base-2M` and `minishlab/potion-base-8M`) are accepted, and each is pinned to an immutable 40-character Hugging Face commit SHA and SHA-256 checksum. Mutable branch refs like `main` and arbitrary repo names are rejected.
+When `backend` is `model2vec`, the plugin downloads `tokenizer.json` and `model.safetensors` once into `$XDG_CACHE_HOME/opencode/subagent-router/models/`. The plugin enforces these checks on every download and cache read:
 
-Downloads go through Effect's `FetchHttpClient` over HTTPS only, with `redirect: "manual"`, `credentials: "omit"`, and trace propagation disabled. Redirects are capped at 5 hops and every hop must stay on `huggingface.co`, `*.hf.co`, or `*.huggingface.co`. Response streams enforce a hard byte ceiling, files are written atomically with `0700` directory and `0600` file permissions inside a containment-checked cache path, and cached files are re-verified against their SHA-256 digest on every load. If a cached file is modified or truncated, the plugin ignores it and fetches a clean copy.
+- **Pinned manifest**: The plugin accepts only `minishlab/potion-base-2M` and `minishlab/potion-base-8M`. Each entry pins an immutable 40-character Hugging Face commit SHA and SHA-256 digest. The plugin rejects arbitrary repos and mutable refs such as `main`.
+- **Restricted HTTP transport**: Downloads use Effect's `FetchHttpClient` over HTTPS only, with `redirect: "manual"`, `credentials: "omit"`, and trace propagation disabled. The plugin allows at most 5 redirects and requires every hop to stay on `huggingface.co`, `*.hf.co`, or `*.huggingface.co`.
+- **Bounded streams and atomic cache writes**: Response streams fail if they exceed the artifact's byte limit. The plugin validates the cache path against path traversal and writes files atomically with `0700` directory and `0600` file permissions.
+- **Digest verification on every load**: The plugin computes the SHA-256 digest with `Bun.CryptoHasher` before caching and again on every cache read. If a cached file changes or truncates, the plugin discards it and downloads a verified copy.
 
-## Install
+## How the router selects a fast target
 
-Requires OpenCode V2 and Node.js 20 or newer:
+The router builds the downgrade ladder from OpenCode's enabled provider catalog in this order:
 
-```bash
-npx @jacobwolf/opencode-subagent-router@latest install
-```
+1. The last matching route override, if it changes the model or lowers reasoning effort.
+2. Every compatible, strictly cheaper model in the same lab generation, ordered cheapest first. Models that cannot be ordered by price are skipped.
+3. The same model at `low` effort (`parent#low`) when the parent uses `high`, `xhigh`, or `max`, appended as the top `focused` rung.
+4. The cheapest eligible exact-family sibling.
 
-The installer detects `opencode --version` and adds the package to `plugins`. It uses `OPENCODE_CONFIG` when set, otherwise the global config under `$XDG_CONFIG_HOME/opencode` (default `~/.config/opencode`). Existing `opencode.jsonc` is preferred over `opencode.json`. Comments and unrelated settings are preserved, an existing file is backed up before changes, and re-running does not add duplicate entries. OpenCode downloads the plugin itself; nothing is linked to npx's temporary cache.
+Cross-model selection stays on the same enabled OpenCode provider. The router infers lab, lineage, and major version from Models.dev metadata. It reads OpenCode's local `models.json` cache first, then falls back to live Models.dev, then to the bundled snapshot.
 
-```bash
-# Current project only
-npx @jacobwolf/opencode-subagent-router@latest install --project
+A candidate model must meet all of these requirements:
 
-# Preview without changing files
-npx @jacobwolf/opencode-subagent-router@latest install --dry-run
+- Input and output prices are no higher than the parent at every compared context tier, with at least one price strictly lower.
+- The model preserves the parent's tool-calling support, modalities, and output token limit.
+- The context window is at least `min(parent.context, 200_000)` tokens.
 
-# Explicit config and version, if OpenCode is not on PATH
-npx @jacobwolf/opencode-subagent-router@latest install --config ./opencode.jsonc --opencode-version 2
-```
+The router excludes service-tier variants (`-fast`, `-flex`, `-ultrafast`) and collapses same-price aliases into one candidate. Subscription or non-list prices fall back to Models.dev list prices. If identity or cost metadata is ambiguous, the router skips only the cross-model step.
 
-Configuration reloads automatically; use `/reload` if needed.
-
-Alternatively, add it to `opencode.json` manually:
-
-```json
-{
-  "$schema": "https://opencode.ai/config.json",
-  "plugins": ["@jacobwolf/opencode-subagent-router"]
-}
-```
-
-No separate API key or third-party classifier service is required. Every outcome is logged under the `subagent-router` service in the OpenCode server log.
-
-The router fills the `subagent` tool's `model` (and T3 `delegate_task`'s `target.model` and `variant`) before the child session starts. It skips follow-ups to an existing subagent and tasks whose call or agent already pins a model outside the downgrade ladder.
+The fallback evaluator runs only when the parent omits `model` and a fast target exists. Search, read-only research, mechanical edits, review, and bounded implementation can downgrade to a matching rung. Architecture, diagnosis, low-confidence results, and tasks that need deep reasoning stay on the parent model.
 
 ### Claude Agent
 
-OpenCode's Claude Agent provider (`claude-agent`), which uses a Claude subscription through the Agent SDK, works like any other provider. Its models (`opus`, `sonnet`, `haiku`, `fable`, and full IDs such as `claude-sonnet-5`) are matched to their Anthropic entries on Models.dev by ID or display name, and compared at Anthropic list prices because the subscription reports no cost. For example, `claude-agent/fable` routes cheap work to `claude-agent/haiku#low` or `claude-agent/opus#low`.
-
-## How a fast target is chosen
-
-The downgrade ladder comes from OpenCode's enabled provider catalog, in this order:
-
-1. The last matching route override, if it changes the model or lowers effort.
-2. Every compatible, strictly cheaper model in the same inferred lab generation, cheapest first; models that can't be ordered by price are skipped.
-3. The same model at `low` effort when the parent uses `high`, `xhigh`, or `max`, appended as the top `focused` rung.
-4. The cheapest eligible exact-family sibling.
-
-Cross-model selection stays on the same enabled OpenCode provider. It infers lab, lineage, and major version from Models.dev metadata rather than a table of model names, reading OpenCode's local `models.json` cache first before falling back to live Models.dev or the bundled snapshot. Input and output prices must be no higher at every compared context tier, with at least one price strictly lower, and the candidate must preserve the parent's agent-critical capabilities and output limit. Because a subagent starts with an empty context, its context window only needs to reach the parent's or 200k tokens, whichever is smaller. Service-tier variants (`-fast`, `-flex`, `-ultrafast`) and same-price aliases count as one candidate. Subscription or other non-list rates fall back to Models.dev list prices instead of disabling this step. Ambiguous identity or cost data disables only this step.
-
-The fallback evaluator is only called when the parent omits a model and a fast target exists. Search, read-only research, mechanical edits, review, and bounded implementation can downgrade to a matching rung. Architecture, diagnosis, low-confidence results, and anything that needs deep reasoning stay on the parent.
+OpenCode's Claude Agent provider (`claude-agent`) uses a Claude subscription through the Agent SDK and works like any other provider. The plugin matches its models (`opus`, `sonnet`, `haiku`, `fable`, and full IDs such as `claude-sonnet-5`) to Anthropic entries on Models.dev by ID or display name. Because subscriptions report no price, the plugin compares Anthropic list prices instead. For example, `claude-agent/fable` routes simple work to `claude-agent/haiku#low` or `claude-agent/opus#low`.
 
 ## Options
 
-Optional settings and route overrides remain the escape hatch when metadata is incomplete:
+All options are optional. Use route overrides when catalog metadata is incomplete:
 
 ```json
 {
@@ -149,19 +169,19 @@ Optional settings and route overrides remain the escape hatch when metadata is i
 }
 ```
 
-- `mode`: `"hybrid"` (default, parent instructions plus fallback evaluator), `"parent"` (instructions and validation only), or `"classifier"` (fallback evaluator only).
-- `evaluator`: `"lowest"` (default, uses the cheapest rung on the ladder), `"none"` (disables the fallback evaluator), or an explicit model spec such as `"openai/gpt-6-luna#low"`.
+- `mode`: `"hybrid"` (default; parent instructions and fallback evaluator), `"parent"` (instructions and validation only), or `"classifier"` (fallback evaluator only).
+- `evaluator`: `"lowest"` (default; uses the cheapest rung on the ladder), `"none"` (disables the fallback evaluator), or an explicit model spec such as `"openai/gpt-6-luna#low"`.
 - `timeoutMs`: Timeout in milliseconds for the fallback evaluator and catalog load (default `3000`).
-- `confidenceMin`: Minimum confidence (`0` to `1`, default `0.6`) required for the fallback evaluator to downgrade.
+- `confidenceMin`: Minimum confidence from `0` to `1` (default `0.6`) required for the fallback evaluator to downgrade.
 - `telemetry`: `true` (default). Records routing decisions and outcomes in local SQLite (`$XDG_DATA_HOME/opencode/subagent-router.db`, or `telemetryPath` if set).
-- `vectors`: `{ "enabled": false, "backend": "model2vec", "model": "minishlab/potion-base-2M" }` (default). Enables local prompt embeddings and history-based escalation when `telemetry` is on.
-- `routes`: Explicit `provider/model` overrides. `fast` is one target, or a ladder ordered cheapest first; a single object still works. The last matching route wins. Omitting `parent.variant` matches every variant of that parent model.
+- `vectors`: `{ "enabled": false, "backend": "model2vec", "model": "minishlab/potion-base-2M" }` (default). Enables local prompt embeddings and history-based escalation when `telemetry` is `true`.
+- `routes`: Explicit `provider/model` overrides. Set `fast` to one target or a cheapest-first ladder. The last matching route wins. Omit `parent.variant` to match every variant of that parent model.
 
 ## Contributing
 
-Issues and PRs are welcome. For user-facing changes, run `bun run changeset` and commit the generated release note with your PR. See [the release guide](.changeset/README.md) for choosing a version bump and preparing a release through the existing tag-triggered npm staged-publishing workflow.
+Issues and PRs are welcome. For user-facing changes, run `bun run changeset` and commit the generated release note with your PR. See [the release guide](.changeset/README.md) for choosing a version bump and preparing a release through the tag-triggered npm publishing workflow.
 
-CI runs these same checks:
+CI runs these checks:
 
 ```bash
 bun install
