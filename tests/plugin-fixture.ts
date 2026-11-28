@@ -1,19 +1,18 @@
 import { expect } from 'bun:test';
 
 import { Session } from '@opencode/schema/session';
-import { Effect, Exit, Logger, Option, References, Scope, Stream } from 'effect';
+import { Effect, Exit, Logger, References, Scope, Stream } from 'effect';
 
+import type { EvalResult, GenerateText } from '../src/evaluate';
 import { attachRouter, createPlugin } from '../src/index';
 import type { RouterDependencies, RouterHostContext } from '../src/index';
-import { jevTransportError } from '../src/jev';
-import type { JevAnswers } from '../src/jev';
 import { modelMetadataLoadError } from '../src/models-dev';
 import type { CatalogModel, RawRouterOptions } from '../src/runtime';
 
-export const cheapAnswers: JevAnswers = {
-  kind: { type: 'choice', choice: 'search', confidence: 1 },
-  reasoning: { type: 'score', score: 0, confidence: 1 },
-  keep_parent: { type: 'noul', noul: 0 },
+export const cheapEval: EvalResult = {
+  choice: 0,
+  confidence: 1,
+  kind: 'search',
 };
 
 export const opus: CatalogModel = {
@@ -51,9 +50,8 @@ export type Setup = {
   sessionFails?: boolean;
   instructionFails?: boolean;
   options?: RawRouterOptions;
-  key?: string;
-  answers?: JevAnswers;
-  askFails?: boolean;
+  evaluation?: EvalResult;
+  generateFails?: boolean;
 };
 
 type ToolHookCallback = Parameters<RouterHostContext['tool']['hook']>[1];
@@ -63,7 +61,7 @@ export const parentCaller: CallerSession = { model: { providerID: 'claude-agent'
 
 export async function setupPlugin(setup: Setup = {}) {
   const logs: Array<string> = [];
-  const asked: Array<unknown> = [];
+  const generated: Array<Parameters<GenerateText>[0]> = [];
   const agentLookups: Array<unknown> = [];
   const transports: Array<unknown> = [];
   const instructionPuts: Array<{ readonly sessionID: string; readonly key: string; readonly value: string }> = [];
@@ -123,6 +121,17 @@ export async function setupPlugin(setup: Setup = {}) {
     event: {
       subscribe: () => setup.events ?? Stream.empty,
     },
+    experimental: {
+      generate: {
+        text: (input) => {
+          generated.push(input);
+          if (setup.generateFails) {
+            return Effect.fail(new Error('evaluator unavailable'));
+          }
+          return Effect.succeed({ text: JSON.stringify(setup.evaluation ?? cheapEval) });
+        },
+      },
+    },
     tool: {
       hook: (name, callback) =>
         Effect.sync(() => {
@@ -135,21 +144,12 @@ export async function setupPlugin(setup: Setup = {}) {
   };
 
   const dependencies: Partial<RouterDependencies> = {
-    apiKey: () => Effect.succeed(Option.fromNullishOr(setup.key)),
     loadModelMetadata:
       setup.loadMetadata ??
       (() =>
         setup.metadataFails
           ? Effect.fail(modelMetadataLoadError(new Error('metadata unavailable')))
           : Effect.succeed({ providers: {}, models: {} })),
-    ask: (request) => {
-      asked.push(request);
-      if (setup.askFails) {
-        return Effect.fail(jevTransportError('request', new Error('Jev unavailable')));
-      }
-
-      return Effect.succeed(setup.answers ?? cheapAnswers);
-    },
   };
 
   expect(createPlugin(dependencies).id).toBe('opencode-subagent-router');
@@ -189,5 +189,5 @@ export async function setupPlugin(setup: Setup = {}) {
 
   const close = () => Effect.runPromise(Scope.close(scope, Exit.void));
 
-  return { run, prompt, close, logs, asked, agentLookups, transports, instructionPuts, instructionRemoves };
+  return { run, prompt, close, logs, generated, agentLookups, transports, instructionPuts, instructionRemoves };
 }

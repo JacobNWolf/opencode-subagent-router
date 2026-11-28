@@ -1,20 +1,20 @@
-import { readFileSync } from 'node:fs';
-import { homedir } from 'node:os';
-import { join } from 'node:path';
-
 import type { Modality, ModelCost } from '@opencode-ai/models';
 import type { Model } from '@opencode/schema/model';
-import { Effect, Option, Schema } from 'effect';
+import { Option, Schema } from 'effect';
 import { compact as compactArray, partition } from 'es-toolkit';
 
 import { compact } from './compact';
+import { parseModelSpec } from './instructions';
 import { priceScheduleOf } from './routing/pricing';
-import type { EnabledModel, ModelCapabilities, ModelLimits, Route } from './routing/types';
+import type { EnabledModel, ModelCapabilities, ModelLimits, ModelRef, Route } from './routing/types';
 
 export type RoutingMode = 'hybrid' | 'parent' | 'classifier';
 
+export type EvaluatorConfig = 'lowest' | 'none' | ModelRef;
+
 export type RouterOptions = {
   readonly mode: RoutingMode;
+  readonly evaluator: EvaluatorConfig;
   readonly timeoutMs: number;
   readonly confidenceMin: number;
   readonly routes: ReadonlyArray<Route>;
@@ -71,24 +71,32 @@ const RouteSchema = Schema.Struct({
 });
 const PositiveNumber = Schema.Finite.check(Schema.isGreaterThan(0));
 const Probability = Schema.Finite.check(Schema.isBetween({ minimum: 0, maximum: 1 }));
-const AuthFileSchema = Schema.fromJsonString(
-  Schema.Struct({
-    openrouter: Schema.optionalKey(
-      Schema.Struct({
-        key: Schema.optionalKey(Schema.String),
-      }),
-    ),
-  }),
-);
+const NonEmptyTrimmedString = Schema.String.check(Schema.isTrimmed(), Schema.isNonEmpty());
+const ModelRefSchema = Schema.Struct({
+  providerID: NonEmptyTrimmedString,
+  modelID: NonEmptyTrimmedString,
+  variant: Schema.optionalKey(NonEmptyTrimmedString),
+});
 
 const RoutingModeSchema = Schema.Literals(['hybrid', 'parent', 'classifier']);
+const EvaluatorLiteralSchema = Schema.Literals(['lowest', 'none']);
 const decodeMode = Schema.decodeUnknownOption(RoutingModeSchema);
+const decodeEvaluatorLiteral = Schema.decodeUnknownOption(EvaluatorLiteralSchema);
+const decodeModelRef = Schema.decodeUnknownOption(ModelRefSchema);
 const decodeTimeout = Schema.decodeUnknownOption(PositiveNumber);
 const decodeConfidence = Schema.decodeUnknownOption(Probability);
 const decodeRoute = Schema.decodeUnknownOption(RouteSchema);
 
+function decodeEvaluator(raw: unknown): Option.Option<EvaluatorConfig> {
+  if (typeof raw === 'string') {
+    return Option.orElse(decodeEvaluatorLiteral(raw), () => Option.fromNullishOr(parseModelSpec(raw)));
+  }
+  return decodeModelRef(raw);
+}
+
 export type RawRouterOptions = {
   readonly mode?: unknown;
+  readonly evaluator?: unknown;
   readonly timeoutMs?: unknown;
   readonly confidenceMin?: unknown;
   readonly routes?: unknown;
@@ -101,8 +109,9 @@ export function parseOptions(options?: RawRouterOptions): RouterOptions {
 
   return {
     mode: Option.getOrElse(decodeMode(options?.mode), () => 'hybrid'),
-    timeoutMs: Option.getOrElse(decodeTimeout(options?.timeoutMs), () => 2000),
-    confidenceMin: Option.getOrElse(decodeConfidence(options?.confidenceMin), () => 0.5),
+    evaluator: Option.getOrElse(decodeEvaluator(options?.evaluator), () => 'lowest'),
+    timeoutMs: Option.getOrElse(decodeTimeout(options?.timeoutMs), () => 3000),
+    confidenceMin: Option.getOrElse(decodeConfidence(options?.confidenceMin), () => 0.6),
     routes,
   };
 }
@@ -265,53 +274,4 @@ export function catalogFromModels(models: ReadonlyArray<CatalogModel> | undefine
         variants: new Set(Object.keys(rawModel.variants ?? {})),
       }) satisfies EnabledModel;
     });
-}
-
-const CredentialErrorSchema = Schema.TaggedStruct('CredentialError', {
-  path: Schema.String,
-  cause: Schema.Unknown,
-});
-
-export type CredentialError = typeof CredentialErrorSchema.Type;
-
-const credentialError = (path: string, cause: unknown): CredentialError => CredentialErrorSchema.make({ path, cause });
-
-const readTextFile = (path: string) => readFileSync(path, 'utf8');
-
-function nonEmptyString(value: string | undefined): Option.Option<string> {
-  const trimmed = value?.trim();
-  if (!trimmed) {
-    return Option.none();
-  }
-  return Option.some(trimmed);
-}
-
-export function readOpenCodeOpenRouterKey(
-  env: Readonly<Record<string, string | undefined>> = process.env,
-  readText: (path: string) => string = readTextFile,
-): Effect.Effect<Option.Option<string>, CredentialError> {
-  const dataHome = env.XDG_DATA_HOME?.trim() || join(homedir(), '.local', 'share');
-  const path = join(dataHome, 'opencode', 'auth.json');
-
-  return Effect.try({
-    try: () => readText(path),
-    catch: (cause) => credentialError(path, cause),
-  }).pipe(
-    Effect.flatMap((text) =>
-      Schema.decodeUnknownEffect(AuthFileSchema)(text).pipe(Effect.mapError((cause) => credentialError(path, cause))),
-    ),
-    Effect.map((auth) => nonEmptyString(auth.openrouter?.key)),
-  );
-}
-
-export function getOpenRouterApiKey(
-  env: Readonly<Record<string, string | undefined>> = process.env,
-  readText: (path: string) => string = readTextFile,
-): Effect.Effect<Option.Option<string>> {
-  const direct = nonEmptyString(env.OPENROUTER_API_KEY);
-  if (Option.isSome(direct)) {
-    return Effect.succeed(direct);
-  }
-
-  return readOpenCodeOpenRouterKey(env, readText).pipe(Effect.catch(() => Effect.succeed(Option.none())));
 }

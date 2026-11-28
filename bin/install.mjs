@@ -205,7 +205,6 @@ function install() {
 
   console.log(`Configured OpenCode V${major} in ${path}. OpenCode downloads the plugin when it loads config.`);
   console.log('Run /reload if needed.');
-  console.log('Jev needs OpenRouter authentication: set OPENROUTER_API_KEY or connect OpenRouter in OpenCode.');
 }
 
 try {
