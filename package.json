@@ -45,6 +45,7 @@
     "test:coverage": "bun test --coverage"
   },
   "dependencies": {
+    "@effect/sql-sqlite-bun": "4.1.0",
     "@opencode-ai/models": "^0.0.87",
     "arkregex": "^0.0.10",
     "effect": "4.1.0",
