@@ -2,16 +2,15 @@ import { describe, expect, test } from 'bun:test';
 
 import plugin from '../src/index';
 import type { JevAnswers } from '../src/jev';
-import { cheapAnswers, parentCaller, setupPlugin } from './plugin-v2-fixture';
+import { cheapAnswers, parentCaller, setupPlugin } from './plugin-fixture';
 
 const hardAnswers: JevAnswers = { ...cheapAnswers, kind: { type: 'choice', choice: 'diagnosis', confidence: 1 } };
 const task = (overrides: Record<string, unknown> = {}) => ({ agent: 'explore', prompt: 'find files', ...overrides });
 
-describe('V2 subagent routing', () => {
-  test('exports one definition for V1 and V2 hosts', () => {
+describe('subagent routing', () => {
+  test('exports the plugin definition', () => {
     expect(plugin.id).toBe('opencode-subagent-router');
     expect(plugin.effect).toBeFunction();
-    expect(plugin.server).toBeFunction();
   });
 
   test('ignores other tools, follow-ups, and pinned models', async () => {
@@ -79,6 +78,10 @@ describe('V2 subagent routing', () => {
     const catalog = await setupPlugin({ key: 'key', modelsFail: true });
     expect(await catalog.run('subagent', task())).toEqual(task());
     expect(catalog.logs).toContain('catalog_load_failed');
+
+    const metadata = await setupPlugin({ key: 'key', metadataFails: true });
+    await metadata.run('subagent', task());
+    expect(metadata.logs).toContain('model_metadata_load_failed');
 
     const classifier = await setupPlugin({ key: 'key', askFails: true });
     expect(await classifier.run('subagent', task())).toEqual(task());

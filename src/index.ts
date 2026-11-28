@@ -1,4 +1,3 @@
-import type { Plugin, PluginInput, PluginOptions } from '@opencode-ai/plugin';
 import type { Agent, Plugin as V2 } from '@opencode/plugin/effect';
 import { Cause, Effect, Option } from 'effect';
 
@@ -8,14 +7,7 @@ import { askJev } from './jev';
 import { loadModelMetadata } from './models-dev';
 import { resolveFastDecision, type ModelRef } from './routing/resolve-fast';
 import type { EnabledModel } from './routing/types';
-import {
-  catalogFromModels,
-  catalogFromProviders,
-  getOpenRouterApiKey,
-  latestAssistantModel,
-  parseOptions,
-  type RouterOptions,
-} from './runtime';
+import { catalogFromModels, getOpenRouterApiKey, parseOptions, type RouterOptions } from './runtime';
 import { isT3DelegateTool, readT3Delegation } from './t3';
 
 const ID = 'opencode-subagent-router';
@@ -30,36 +22,16 @@ type Log = (
 export type RouterDependencies = {
   readonly ask: typeof askJev;
   readonly apiKey: () => Effect.Effect<Option.Option<string>>;
-  readonly loadCatalog: (client: PluginInput['client']) => Effect.Effect<readonly EnabledModel[], OpenCodeError>;
   readonly loadModelMetadata: typeof loadModelMetadata;
 };
-
-const loadCatalog: RouterDependencies['loadCatalog'] = (client) =>
-  openCodeRequest('config.providers', () => client.config.providers()).pipe(
-    Effect.map((response) => catalogFromProviders(response.data?.providers)),
-  );
 
 function withDefaults(overrides: Partial<RouterDependencies>): RouterDependencies {
   return {
     ask: overrides.ask ?? askJev,
     apiKey: overrides.apiKey ?? getOpenRouterApiKey,
-    loadCatalog: overrides.loadCatalog ?? loadCatalog,
+
     loadModelMetadata: overrides.loadModelMetadata ?? loadModelMetadata,
   };
-}
-
-const openCodeRequest = <A>(operation: string, request: () => Promise<A>): Effect.Effect<A, OpenCodeError> =>
-  Effect.tryPromise({
-    try: request,
-    catch: (cause) => openCodeError(operation, cause),
-  });
-
-function sameModel(left: ModelRef, right: ModelRef): boolean {
-  return (
-    left.providerID === right.providerID &&
-    left.modelID === right.modelID &&
-    (left.variant ?? 'default') === (right.variant ?? 'default')
-  );
 }
 
 function makeRouter(
@@ -140,103 +112,6 @@ function makeRouter(
 
       return { fast, verdict };
     });
-}
-
-/** V1 entrypoint: rewrites the child's first message model in `chat.message`. */
-export function createServer(overrides: Partial<RouterDependencies> = {}): Plugin {
-  const dependencies = withDefaults(overrides);
-
-  return ({ client }, rawOptions?: PluginOptions) => {
-    const options = parseOptions(rawOptions);
-    const log: Log = (level, message, extra) =>
-      openCodeRequest('app.log', () =>
-        client.app.log({
-          body: {
-            service: SERVICE,
-            level,
-            message,
-            ...(extra === undefined ? {} : { extra }),
-          },
-        }),
-      ).pipe(Effect.asVoid, Effect.ignoreCause);
-    const route = makeRouter(dependencies, options, log, dependencies.loadCatalog(client));
-
-    return Promise.resolve({
-      'chat.message': (input, output) => {
-        const handle = Effect.gen(function* () {
-          const childResponse = yield* openCodeRequest('session.get.child', () =>
-            client.session.get({ path: { id: output.message.sessionID } }),
-          );
-          const child = childResponse.data;
-          if (!child?.parentID) {
-            yield* log('debug', 'not_child_session');
-            return;
-          }
-          const parentID = child.parentID;
-
-          const parentResponse = yield* openCodeRequest('session.get.parent', () =>
-            client.session.get({ path: { id: parentID } }),
-          );
-          const parent = parentResponse.data;
-          if (!parent || parent.parentID) {
-            yield* log('debug', 'not_primary_child');
-            return;
-          }
-
-          const messagesResponse = yield* openCodeRequest('session.messages', () =>
-            client.session.messages({ path: { id: parent.id } }),
-          );
-          const parentModel = latestAssistantModel(messagesResponse.data);
-          if (!parentModel) {
-            yield* log('warn', 'parent_model_unavailable');
-            return;
-          }
-
-          const model = output.message.model as typeof output.message.model & { variant?: string };
-          const variant = model.variant ?? input.variant;
-          const incoming: ModelRef = {
-            providerID: model.providerID,
-            modelID: model.modelID,
-            ...(variant === undefined ? {} : { variant }),
-          };
-          if (!sameModel(incoming, parentModel)) {
-            yield* log('info', 'pinned_model', { incoming, parent: parentModel });
-            return;
-          }
-
-          const prompt = output.parts
-            .filter((part) => part.type === 'text')
-            .map((part) => part.text)
-            .join('\n');
-          const routed = yield* route(parentModel, { agent: input.agent, prompt });
-          if (!routed) return;
-
-          if (routed.verdict.action === 'keep') {
-            yield* openCodeRequest('tui.showToast', () =>
-              client.tui.showToast({
-                body: {
-                  title: 'Subagent kept parent model',
-                  message: `${input.agent ?? output.message.agent}: ${routed.verdict.reason}`,
-                  variant: 'warning',
-                },
-              }),
-            ).pipe(Effect.asVoid, Effect.ignoreCause);
-            return;
-          }
-
-          const { fast } = routed;
-          yield* Effect.sync(() => {
-            model.providerID = fast.providerID;
-            model.modelID = fast.modelID;
-            if (fast.variant) model.variant = fast.variant;
-            else delete model.variant;
-          });
-        }).pipe(Effect.catchCause((cause) => log('warn', 'routing_failed', { error: Cause.pretty(cause) })));
-
-        return Effect.runPromise(handle);
-      },
-    });
-  };
 }
 
 type SubagentInput = {
@@ -346,7 +221,4 @@ export function createPlugin(overrides: Partial<RouterDependencies> = {}): V2.Pl
   };
 }
 
-export const server = createServer();
-
-/** V1 calls `server`; V2 reads `id` and `effect`. */
-export default { ...createPlugin(), server };
+export default createPlugin();

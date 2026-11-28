@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'bun:test';
 
 import type { CatalogModel } from '../src/runtime';
-import { cheapAnswers, opus, setupPlugin, type Setup } from './plugin-v2-fixture';
+import { cheapAnswers, opus, setupPlugin, type Setup } from './plugin-fixture';
 
 const t3Tool = 't3-code-544c1eaf-e4af-483b-a4c5-4ea7a38b93d8_delegate_task';
 const t3Task = (overrides: Record<string, unknown> = {}) => ({

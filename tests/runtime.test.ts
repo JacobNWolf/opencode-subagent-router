@@ -5,14 +5,7 @@ import { join } from 'node:path';
 
 import { Effect, Option } from 'effect';
 
-import {
-  catalogFromModels,
-  catalogFromProviders,
-  getOpenRouterApiKey,
-  latestAssistantModel,
-  parseOptions,
-  readOpenCodeOpenRouterKey,
-} from '../src/runtime';
+import { catalogFromModels, getOpenRouterApiKey, parseOptions, readOpenCodeOpenRouterKey } from '../src/runtime';
 
 describe('parseOptions', () => {
   test('uses defaults for absent or invalid values', () => {
@@ -60,125 +53,6 @@ describe('parseOptions', () => {
         ],
       }),
     ).toEqual({ timeoutMs: 500, confidenceMin: 0, routes: [valid, stringVariant, ladder] });
-  });
-});
-
-describe('catalogFromProviders', () => {
-  test('preserves selectable IDs, source IDs, and known metadata', () => {
-    expect(catalogFromProviders(undefined)).toEqual([]);
-    const result = catalogFromProviders([
-      {
-        id: 'openai',
-        models: {
-          sol: {
-            id: 'gpt-sol',
-            name: 'GPT Sol',
-            family: 'gpt',
-            tool_call: true,
-            attachment: true,
-            status: 'active',
-            cost: { input: 10, output: 20 },
-            limit: { context: 1000, output: 200 },
-            modalities: { input: ['text'], output: ['text'] },
-            variants: { low: {} },
-          },
-          luna: { capabilities: { toolcall: false, attachment: false } },
-          rawWins: {
-            tool_call: true,
-            capabilities: { toolcall: false },
-          },
-          flagged: {
-            capabilities: { input: { text: true, image: false }, output: { text: true } },
-          },
-          bare: {},
-        },
-      },
-    ]);
-    expect(result).toEqual([
-      {
-        providerID: 'openai',
-        modelID: 'sol',
-        sourceID: 'gpt-sol',
-        name: 'GPT Sol',
-        family: 'gpt',
-        status: 'active',
-        cost: { bands: [{ fromContext: 0, price: { input: 10, output: 20 } }] },
-        capabilities: {
-          attachment: true,
-          reasoning: false,
-          toolCall: true,
-          structuredOutput: false,
-          input: new Set(['text']),
-          output: new Set(['text']),
-        },
-        limits: { context: 1000, output: 200 },
-        variants: new Set(['low']),
-      },
-      {
-        providerID: 'openai',
-        modelID: 'luna',
-        capabilities: {
-          attachment: false,
-          reasoning: false,
-          toolCall: false,
-          structuredOutput: false,
-          input: new Set(),
-          output: new Set(),
-        },
-        variants: new Set(),
-      },
-      {
-        providerID: 'openai',
-        modelID: 'rawWins',
-        capabilities: {
-          attachment: false,
-          reasoning: false,
-          toolCall: true,
-          structuredOutput: false,
-          input: new Set(),
-          output: new Set(),
-        },
-        variants: new Set(),
-      },
-      {
-        providerID: 'openai',
-        modelID: 'flagged',
-        capabilities: {
-          attachment: false,
-          reasoning: false,
-          toolCall: false,
-          structuredOutput: false,
-          input: new Set(['text']),
-          output: new Set(['text']),
-        },
-        variants: new Set(),
-      },
-      {
-        providerID: 'openai',
-        modelID: 'bare',
-        variants: new Set(),
-      },
-    ]);
-  });
-
-  test('omits malformed optional metadata instead of inventing values', () => {
-    const [model] = catalogFromProviders([
-      {
-        id: 'openai',
-        models: {
-          broken: {
-            cost: { input: Number.NaN, output: 1 },
-            limit: { context: 1000 },
-            modalities: { input: ['text', 'nope'], output: ['text'] },
-          },
-        },
-      },
-    ]);
-    expect(model).toEqual({
-      providerID: 'openai',
-      modelID: 'broken',
-      variants: new Set(),
-    });
   });
 });
 
@@ -241,20 +115,6 @@ describe('catalogFromModels', () => {
       },
     ]);
     expect(catalogFromModels(undefined)).toEqual([]);
-  });
-});
-
-describe('latestAssistantModel', () => {
-  test('finds the newest valid assistant independently of array order', () => {
-    expect(latestAssistantModel(undefined)).toBeUndefined();
-    const messages = [
-      { info: { role: 'user' } },
-      { info: { role: 'assistant', modelID: 'missing-provider' } },
-      { info: { role: 'assistant', providerID: 'openai', modelID: 'older', time: { created: 1 } } },
-      { info: { role: 'assistant', providerID: 'openai', modelID: 'no-time' } },
-      { info: { role: 'assistant', providerID: 'openai', modelID: 'newer', variant: 'high', time: { created: 2 } } },
-    ];
-    expect(latestAssistantModel(messages)).toEqual({ providerID: 'openai', modelID: 'newer', variant: 'high' });
   });
 });
 

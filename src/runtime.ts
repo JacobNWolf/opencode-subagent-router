@@ -3,12 +3,13 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 
 import type { Modality } from '@opencode-ai/models';
+import type { Model } from '@opencode/schema/model';
 import { Effect, Option, Schema } from 'effect';
-import { compact as compactArray, flatMap } from 'es-toolkit';
+import { compact as compactArray } from 'es-toolkit';
 
 import { compact } from './compact';
 import { tokenPriceOf } from './routing/pricing';
-import type { EnabledModel, ModelCapabilities, ModelLimits, ModelRef, Route } from './routing/types';
+import type { EnabledModel, ModelCapabilities, ModelLimits, Route } from './routing/types';
 
 export type RouterOptions = {
   readonly timeoutMs: number;
@@ -23,9 +24,7 @@ type SourceModel = {
   readonly release_date?: string;
   readonly status?: string;
   readonly tool_call?: boolean;
-  readonly attachment?: boolean;
-  readonly reasoning?: boolean;
-  readonly structured_output?: boolean;
+
   readonly cost?: {
     readonly input?: number;
     readonly output?: number;
@@ -53,28 +52,6 @@ type SourceModel = {
     readonly output?: readonly string[];
   };
   readonly variants?: Readonly<Record<string, unknown>>;
-  readonly capabilities?: {
-    readonly attachment?: boolean;
-    readonly reasoning?: boolean;
-    readonly toolcall?: boolean;
-    readonly input?: Readonly<Record<string, boolean>>;
-    readonly output?: Readonly<Record<string, boolean>>;
-  };
-};
-
-type SourceProvider = {
-  readonly id: string;
-  readonly models: Readonly<Record<string, SourceModel>>;
-};
-
-type MessageSnapshot = {
-  readonly info: {
-    readonly role: string;
-    readonly providerID?: string;
-    readonly modelID?: string;
-    readonly variant?: string;
-    readonly time?: { readonly created?: number };
-  };
 };
 
 const RouteTargetSchema = Schema.Struct({
@@ -119,53 +96,31 @@ export function parseOptions(options?: Readonly<Record<string, unknown>>): Route
 
 const MODALITIES = new Set<Modality>(['text', 'audio', 'image', 'video', 'pdf']);
 
-function modalitySet(
-  raw?: readonly string[],
-  flags?: Readonly<Record<string, boolean>>,
-): ReadonlySet<Modality> | undefined {
-  if (raw) {
-    const items = raw.filter((item): item is Modality => MODALITIES.has(item as Modality));
-    if (items.length !== raw.length) return undefined;
-    return new Set(items);
-  }
+function modalitySet(raw?: readonly string[]): ReadonlySet<Modality> | undefined {
+  if (!raw) return undefined;
 
-  if (!flags) return undefined;
-
-  return new Set(
-    Object.entries(flags)
-      .filter(([, enabled]) => enabled)
-      .map(([item]) => item)
-      .filter((item): item is Modality => MODALITIES.has(item as Modality)),
-  );
+  const items = raw.filter((item): item is Modality => MODALITIES.has(item as Modality));
+  if (items.length !== raw.length) return undefined;
+  return new Set(items);
 }
 
 function capabilitiesOf(rawModel: SourceModel): ModelCapabilities | undefined {
-  const toolCall = rawModel.tool_call ?? rawModel.capabilities?.toolcall;
-  const attachment = rawModel.attachment ?? rawModel.capabilities?.attachment;
-  const reasoning = rawModel.reasoning ?? rawModel.capabilities?.reasoning;
-
-  const structuredOutput = rawModel.structured_output;
-  const input = modalitySet(rawModel.modalities?.input, rawModel.capabilities?.input);
-  const output = modalitySet(rawModel.modalities?.output, rawModel.capabilities?.output);
+  const toolCall = rawModel.tool_call;
+  const input = modalitySet(rawModel.modalities?.input);
+  const output = modalitySet(rawModel.modalities?.output);
 
   const malformedModalities =
     (rawModel.modalities?.input !== undefined && input === undefined) ||
     (rawModel.modalities?.output !== undefined && output === undefined);
-  if (
-    toolCall === undefined &&
-    attachment === undefined &&
-    reasoning === undefined &&
-    structuredOutput === undefined &&
-    (malformedModalities || (input === undefined && output === undefined))
-  ) {
+  if (malformedModalities || (toolCall === undefined && input === undefined && output === undefined)) {
     return undefined;
   }
 
   return {
-    attachment: attachment ?? false,
-    reasoning: reasoning ?? false,
+    attachment: false,
+    reasoning: false,
     toolCall: toolCall ?? false,
-    structuredOutput: structuredOutput ?? false,
+    structuredOutput: false,
     input: input ?? new Set(),
     output: output ?? new Set(),
   };
@@ -182,38 +137,13 @@ function limitsOf(limit: SourceModel['limit']): ModelLimits | undefined {
   });
 }
 
-export function catalogFromProviders(value: readonly SourceProvider[] | undefined): EnabledModel[] {
-  return flatMap(value ?? [], (provider) =>
-    Object.entries(provider.models).map(([selectableID, rawModel]) => {
-      const price = tokenPriceOf({
-        input: rawModel.cost?.input ?? Number.NaN,
-        output: rawModel.cost?.output ?? Number.NaN,
-      });
-
-      return compact({
-        providerID: provider.id,
-        modelID: selectableID,
-        sourceID: rawModel.id,
-        name: rawModel.name,
-        family: rawModel.family,
-        releaseDate: rawModel.release_date,
-        status: rawModel.status,
-        cost: price ? { bands: [{ fromContext: 0, price }] } : undefined,
-        capabilities: capabilitiesOf(rawModel),
-        limits: limitsOf(rawModel.limit),
-        variants: new Set(Object.keys(rawModel.variants ?? {})),
-      }) satisfies EnabledModel;
-    }),
-  );
-}
-
-/** The V2 `Model.Info` fields the router reads. */
+/** The `Model.Info` fields the router reads from V2's `ctx.model.list()` catalog. */
 export type CatalogModel = {
-  readonly id: string;
-  readonly providerID: string;
-  readonly modelID?: string | undefined;
+  readonly id: string | Model.Info['id'];
+  readonly providerID: string | Model.Info['providerID'];
+  readonly modelID?: string | Model.Info['modelID'] | undefined;
   readonly name?: string | undefined;
-  readonly family?: string | undefined;
+  readonly family?: string | Model.Info['family'] | undefined;
   readonly status?: string | undefined;
   readonly enabled?: boolean | undefined;
   readonly time?: { readonly released?: number | undefined } | undefined;
@@ -223,10 +153,17 @@ export type CatalogModel = {
         readonly input?: readonly string[] | undefined;
         readonly output?: readonly string[] | undefined;
       }
+    | Model.Info['capabilities']
     | undefined;
-  readonly cost?: readonly { readonly tier?: unknown; readonly input: number; readonly output: number }[] | undefined;
-  readonly limit?: SourceModel['limit'] | undefined;
-  readonly variants?: readonly { readonly id: string }[] | undefined;
+  readonly cost?:
+    | readonly { readonly tier?: unknown; readonly input: number; readonly output: number }[]
+    | Model.Info['cost']
+    | undefined;
+  readonly limit?: SourceModel['limit'] | Model.Info['limit'] | undefined;
+  readonly variants?:
+    | readonly { readonly id: string | Model.Info['variants'][number]['id'] }[]
+    | Model.Info['variants']
+    | undefined;
 };
 
 function sourceModelOf(model: CatalogModel): SourceModel {
@@ -246,35 +183,31 @@ function sourceModelOf(model: CatalogModel): SourceModel {
   });
 }
 
-/** Normalizes the V2 `ctx.model.list()` catalog into the same shape as the V1 provider catalog. */
+/** Normalizes the V2 `ctx.model.list()` catalog for route resolution. */
 export function catalogFromModels(models: readonly CatalogModel[] | undefined): EnabledModel[] {
-  return catalogFromProviders(
-    (models ?? [])
-      .filter((model) => model.enabled !== false)
-      .map((model) => ({ id: model.providerID, models: { [model.id]: sourceModelOf(model) } })),
-  );
-}
+  return (models ?? [])
+    .filter((model) => model.enabled !== false)
+    .map((model) => {
+      const rawModel = sourceModelOf(model);
+      const price = tokenPriceOf({
+        input: rawModel.cost?.input ?? Number.NaN,
+        output: rawModel.cost?.output ?? Number.NaN,
+      });
 
-export function latestAssistantModel(value: readonly MessageSnapshot[] | undefined): ModelRef | undefined {
-  let latest: { readonly created: number; readonly model: ModelRef } | undefined;
-  for (const entry of value ?? []) {
-    const info = entry.info;
-    if (info.role !== 'assistant' || !info.providerID || !info.modelID) continue;
-
-    const created = info.time?.created ?? 0;
-    if (!latest || created >= latest.created) {
-      latest = {
-        created,
-        model: compact({
-          providerID: info.providerID,
-          modelID: info.modelID,
-          variant: info.variant,
-        }) satisfies ModelRef,
-      };
-    }
-  }
-
-  return latest?.model;
+      return compact({
+        providerID: model.providerID,
+        modelID: model.id,
+        sourceID: rawModel.id,
+        name: rawModel.name,
+        family: rawModel.family,
+        releaseDate: rawModel.release_date,
+        status: rawModel.status,
+        cost: price ? { bands: [{ fromContext: 0, price }] } : undefined,
+        capabilities: capabilitiesOf(rawModel),
+        limits: limitsOf(rawModel.limit),
+        variants: new Set(Object.keys(rawModel.variants ?? {})),
+      }) satisfies EnabledModel;
+    });
 }
 
 export type CredentialError = {
