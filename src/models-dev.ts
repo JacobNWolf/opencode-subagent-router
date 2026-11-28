@@ -1,4 +1,3 @@
-import { readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 
@@ -63,9 +62,7 @@ const loadOpenCodeCache = (
   Effect.tryPromise({
     try: async () => {
       const cacheHome = env.XDG_CACHE_HOME?.trim() || join(homedir(), '.cache');
-      const raw = await readFile(join(cacheHome, 'opencode', 'models.json'), 'utf8');
-
-      const parsed: unknown = JSON.parse(raw);
+      const parsed: unknown = await Bun.file(join(cacheHome, 'opencode', 'models.json')).json();
       if (!isPlainObject(parsed) || isEmptyObject(parsed)) {
         throw new Error('Invalid OpenCode models.json cache');
       }

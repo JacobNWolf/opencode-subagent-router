@@ -1,0 +1,118 @@
+import { mkdirSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { dirname, join } from 'node:path';
+
+import { SqliteClient, SqliteMigrator } from '@effect/sql-sqlite-bun';
+import { Effect, Layer, Match, References, Schema } from 'effect';
+import { SqlClient, SqlSchema } from 'effect/sql';
+
+import { telemetryMigrations } from './migrations';
+
+export function defaultTelemetryDbPath(env: Readonly<Record<string, string | undefined>> = process.env): string {
+  const dataHome = env.XDG_DATA_HOME?.trim() || join(homedir(), '.local', 'share');
+  return join(dataHome, 'opencode', 'subagent-router.db');
+}
+
+export function telemetryLayer(filename: string) {
+  const ensureDir = Match.value(filename).pipe(
+    Match.when(':memory:', () => Effect.void),
+    Match.orElse((path) =>
+      Effect.try(() => {
+        mkdirSync(dirname(path), { recursive: true });
+      }),
+    ),
+  );
+
+  const clientLayer = Layer.unwrap(ensureDir.pipe(Effect.as(SqliteClient.layer({ filename }))));
+  const migrateLayer = SqliteMigrator.layer({ loader: telemetryMigrations }).pipe(
+    Layer.provide(Layer.succeed(References.MinimumLogLevel, 'Warn')),
+  );
+  return Layer.provideMerge(migrateLayer, clientLayer);
+}
+
+export const makeTelemetryLayer = telemetryLayer;
+
+export const ChosenTierSchema = Schema.Literals(['lookup', 'bounded', 'focused', 'parent']);
+export type ChosenTier = typeof ChosenTierSchema.Type;
+
+export const DecisionSourceSchema = Schema.Literals(['parent', 'evaluator', 'escalated', 'fallback_keep']);
+export type DecisionSource = typeof DecisionSourceSchema.Type;
+
+export const RunStatusSchema = Schema.Literals(['completed', 'error', 'interrupted']);
+export type RunStatus = typeof RunStatusSchema.Type;
+
+export const OutcomeSchema = Schema.Literals(['ok', 'thrash', 'error', 'interrupted', 'retried']);
+export type Outcome = typeof OutcomeSchema.Type;
+
+export const RoutingRunInsertSchema = Schema.Struct({
+  id: Schema.String,
+  createdAt: Schema.Int,
+  parentSession: Schema.String,
+  transport: Schema.Literals(['native', 't3']),
+  agent: Schema.NullOr(Schema.String),
+  parentModel: Schema.String,
+  chosenModel: Schema.String,
+  chosenTier: ChosenTierSchema,
+  decisionSource: DecisionSourceSchema,
+  promptHash: Schema.String,
+  promptPreview: Schema.String,
+  promptChars: Schema.Int,
+});
+export type RoutingRunInsert = typeof RoutingRunInsertSchema.Type;
+
+export const RoutingRunSettleSchema = Schema.Struct({
+  id: Schema.String,
+  childSession: Schema.NullOr(Schema.String),
+  status: RunStatusSchema,
+  durationMs: Schema.Int,
+  childSteps: Schema.Int,
+  toolErrors: Schema.Int,
+  parentRetried: Schema.Int,
+  outcome: OutcomeSchema,
+});
+export type RoutingRunSettle = typeof RoutingRunSettleSchema.Type;
+
+export const telemetryRepo = Effect.gen(function* () {
+  const sql = yield* SqlClient.SqlClient;
+
+  const insertRun = SqlSchema.void({
+    Request: RoutingRunInsertSchema,
+    execute: (run) => sql`
+      INSERT OR REPLACE INTO routing_runs (
+        id, created_at, parent_session, transport, agent, parent_model, chosen_model,
+        chosen_tier, decision_source, prompt_hash, prompt_preview, prompt_chars
+      ) VALUES (
+        ${run.id}, ${run.createdAt}, ${run.parentSession}, ${run.transport}, ${run.agent},
+        ${run.parentModel}, ${run.chosenModel}, ${run.chosenTier}, ${run.decisionSource},
+        ${run.promptHash}, ${run.promptPreview}, ${run.promptChars}
+      )
+    `,
+  });
+
+  const settleRun = SqlSchema.void({
+    Request: RoutingRunSettleSchema,
+    execute: (req) => sql`
+      UPDATE routing_runs
+      SET child_session = ${req.childSession}, status = ${req.status}, duration_ms = ${req.durationMs},
+          child_steps = ${req.childSteps}, tool_errors = ${req.toolErrors},
+          parent_retried = ${req.parentRetried}, outcome = ${req.outcome}
+      WHERE id = ${req.id}
+    `,
+  });
+
+  const markRetried = SqlSchema.void({
+    Request: Schema.Struct({ id: Schema.String }),
+    execute: ({ id }) => sql`
+      UPDATE routing_runs
+      SET parent_retried = 1,
+          outcome = CASE WHEN outcome IN ('error', 'interrupted') THEN outcome ELSE 'retried' END
+      WHERE id = ${id}
+    `,
+  });
+
+  return { insertRun, settleRun, markRetried };
+});
+
+export const makeTelemetryRepo = telemetryRepo;
+
+export type TelemetryRepo = Effect.Success<typeof telemetryRepo>;

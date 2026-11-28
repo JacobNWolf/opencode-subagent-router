@@ -18,6 +18,8 @@ export type RouterOptions = {
   readonly timeoutMs: number;
   readonly confidenceMin: number;
   readonly routes: ReadonlyArray<Route>;
+  readonly telemetry: boolean;
+  readonly telemetryPath?: string;
 };
 
 type SourceModel = {
@@ -86,6 +88,8 @@ const decodeModelRef = Schema.decodeUnknownOption(ModelRefSchema);
 const decodeTimeout = Schema.decodeUnknownOption(PositiveNumber);
 const decodeConfidence = Schema.decodeUnknownOption(Probability);
 const decodeRoute = Schema.decodeUnknownOption(RouteSchema);
+const decodeTelemetry = Schema.decodeUnknownOption(Schema.Boolean);
+const decodeTelemetryPath = Schema.decodeUnknownOption(NonEmptyTrimmedString);
 
 function decodeEvaluator(raw: unknown): Option.Option<EvaluatorConfig> {
   if (typeof raw === 'string') {
@@ -100,20 +104,26 @@ export type RawRouterOptions = {
   readonly timeoutMs?: unknown;
   readonly confidenceMin?: unknown;
   readonly routes?: unknown;
+  readonly telemetry?: unknown;
+  readonly telemetryPath?: unknown;
 };
 
 export function parseOptions(options?: RawRouterOptions): RouterOptions {
   const routes = Array.isArray(options?.routes)
     ? compactArray(options.routes.map((route) => Option.getOrUndefined(decodeRoute(route))))
     : [];
+  const telemetryPath = Option.getOrUndefined(decodeTelemetryPath(options?.telemetryPath));
 
-  return {
+  const base: RouterOptions = {
     mode: Option.getOrElse(decodeMode(options?.mode), () => 'hybrid'),
     evaluator: Option.getOrElse(decodeEvaluator(options?.evaluator), () => 'lowest'),
     timeoutMs: Option.getOrElse(decodeTimeout(options?.timeoutMs), () => 3000),
     confidenceMin: Option.getOrElse(decodeConfidence(options?.confidenceMin), () => 0.6),
     routes,
+    telemetry: Option.getOrElse(decodeTelemetry(options?.telemetry), () => true),
   };
+
+  return telemetryPath === undefined ? base : { ...base, telemetryPath };
 }
 
 const isModality = Schema.is(Schema.Literals(['text', 'audio', 'image', 'video', 'pdf']));

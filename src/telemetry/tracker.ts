@@ -1,0 +1,433 @@
+import { regex } from 'arkregex';
+import { Data, Effect, Fiber, Layer, Match, Queue, Ref, Stream } from 'effect';
+import type { Cause, Scope } from 'effect';
+import { partition } from 'es-toolkit';
+
+import { telemetryLayer, telemetryRepo } from './db';
+import type {
+  ChosenTier,
+  DecisionSource,
+  Outcome,
+  RoutingRunInsert,
+  RoutingRunSettle,
+  RunStatus,
+  TelemetryRepo,
+} from './db';
+
+const RETRY_WINDOW_MS = 120_000;
+const WRITE_QUEUE_CAPACITY = 256;
+const PROMPT_PREVIEW_LIMIT = 200;
+const WORD_SPLIT = regex.as<string>(String.raw`[^a-z0-9]+`);
+
+export type ChildSessionCounters = {
+  readonly childSteps: number;
+  readonly toolErrors: number;
+  readonly interrupted: boolean;
+};
+
+export const emptyChildCounters: ChildSessionCounters = {
+  childSteps: 0,
+  toolErrors: 0,
+  interrupted: false,
+};
+
+export type RunState =
+  | {
+      readonly phase: 'pending';
+      readonly id: string;
+      readonly parentSession: string;
+      readonly agent: string | undefined;
+      readonly chosenTier: ChosenTier;
+      readonly promptTokens: ReadonlySet<string>;
+      readonly startedAt: number;
+    }
+  | {
+      readonly phase: 'running';
+      readonly id: string;
+      readonly parentSession: string;
+      readonly childSession: string;
+      readonly agent: string | undefined;
+      readonly chosenTier: ChosenTier;
+      readonly promptTokens: ReadonlySet<string>;
+      readonly startedAt: number;
+    };
+
+export type RecentSettled = {
+  readonly id: string;
+  readonly parentSession: string;
+  readonly agent: string | undefined;
+  readonly chosenTier: ChosenTier;
+  readonly promptTokens: ReadonlySet<string>;
+  readonly settledAt: number;
+};
+
+export type TrackerStore = {
+  readonly active: ReadonlyMap<string, RunState>;
+  readonly childCounters: ReadonlyMap<string, ChildSessionCounters>;
+  readonly recent: ReadonlyArray<RecentSettled>;
+};
+
+export const emptyTrackerStore: TrackerStore = {
+  active: new Map(),
+  childCounters: new Map(),
+  recent: [],
+};
+
+export type ChildSessionEvent =
+  | { readonly type: 'session.step.ended'; readonly childSession: string }
+  | { readonly type: 'session.tool.failed'; readonly childSession: string }
+  | { readonly type: 'session.execution.interrupted'; readonly childSession: string };
+
+export const applyChildEvent = (counters: ChildSessionCounters, event: ChildSessionEvent): ChildSessionCounters =>
+  Match.value(event).pipe(
+    Match.discriminatorsExhaustive('type')({
+      'session.step.ended': () => ({ ...counters, childSteps: counters.childSteps + 1 }),
+      'session.tool.failed': () => ({ ...counters, toolErrors: counters.toolErrors + 1 }),
+      'session.execution.interrupted': () => ({ ...counters, interrupted: true }),
+    }),
+  );
+
+export const classifyOutcome = Match.type<{
+  readonly status: RunStatus;
+  readonly chosenTier: ChosenTier;
+  readonly childSteps: number;
+  readonly toolErrors: number;
+  readonly parentRetried: boolean;
+}>().pipe(
+  Match.withReturnType<Outcome>(),
+  Match.when({ status: 'error' }, () => 'error'),
+  Match.when({ status: 'interrupted' }, () => 'interrupted'),
+  Match.when({ parentRetried: true }, () => 'retried'),
+  Match.when(
+    (run) => run.toolErrors >= 3 || (run.chosenTier === 'lookup' && run.childSteps >= 12),
+    () => 'thrash',
+  ),
+  Match.orElse(() => 'ok'),
+);
+
+export type TelemetryWrite = Data.TaggedEnum<{
+  readonly Insert: { readonly run: RoutingRunInsert };
+  readonly Settle: { readonly settled: RoutingRunSettle };
+  readonly MarkRetried: { readonly id: string };
+}>;
+
+export const TelemetryWrite = Data.taggedEnum<TelemetryWrite>();
+
+export const executeTelemetryWrite = (repo: TelemetryRepo, write: TelemetryWrite) =>
+  Match.value(write).pipe(
+    Match.tagsExhaustive({
+      Insert: ({ run }) => repo.insertRun(run),
+      Settle: ({ settled }) => repo.settleRun(settled),
+      MarkRetried: ({ id }) => repo.markRetried({ id }),
+    }),
+  );
+
+export function hashPrompt(prompt: string): string {
+  return new Bun.CryptoHasher('sha256').update(prompt).digest('hex');
+}
+
+export function previewPrompt(prompt: string): string {
+  return prompt.trim().slice(0, PROMPT_PREVIEW_LIMIT);
+}
+
+export function tokenizePrompt(prompt: string): ReadonlySet<string> {
+  const tokens = new Set<string>();
+  for (const token of prompt.toLowerCase().split(WORD_SPLIT)) {
+    if (token.length >= 3) {
+      tokens.add(token);
+    }
+  }
+  return tokens;
+}
+
+export function promptsOverlap(a: ReadonlySet<string>, b: ReadonlySet<string>): boolean {
+  if (a.size === 0 || b.size === 0) {
+    return false;
+  }
+
+  let shared = 0;
+  for (const token of a) {
+    if (b.has(token)) {
+      shared += 1;
+    }
+  }
+
+  if (shared === 0) {
+    return false;
+  }
+
+  const minSize = Math.min(a.size, b.size);
+  if (minSize === 1) {
+    return shared === 1;
+  }
+
+  return shared >= 2 && shared / minSize >= 0.5;
+}
+
+export type RecordRunInput = {
+  readonly id: string;
+  readonly parentSession: string;
+  readonly transport: 'native' | 't3';
+  readonly agent: string | undefined;
+  readonly parentModel: string;
+  readonly chosenModel: string;
+  readonly chosenTier: ChosenTier;
+  readonly decisionSource: DecisionSource;
+  readonly prompt: string;
+};
+
+export type SettleRunInput = {
+  readonly id: string;
+  readonly status: 'completed' | 'error';
+  readonly childSession: string | undefined;
+};
+
+export function startRunInStore(
+  store: TrackerStore,
+  input: RecordRunInput,
+  now: number,
+): readonly [writes: ReadonlyArray<TelemetryWrite>, next: TrackerStore] {
+  const promptTokens = tokenizePrompt(input.prompt);
+  const cutoff = now - RETRY_WINDOW_MS;
+
+  const [retried, nextRecent] = partition(
+    store.recent.filter((recent) => recent.settledAt >= cutoff),
+    (recent) =>
+      recent.parentSession === input.parentSession &&
+      recent.chosenTier !== 'parent' &&
+      promptsOverlap(recent.promptTokens, promptTokens),
+  );
+
+  const nextActive = new Map(store.active);
+  nextActive.set(input.id, {
+    phase: 'pending',
+    id: input.id,
+    parentSession: input.parentSession,
+    agent: input.agent,
+    chosenTier: input.chosenTier,
+    promptTokens,
+    startedAt: now,
+  });
+
+  const writes: Array<TelemetryWrite> = [
+    ...retried.map(({ id }) => TelemetryWrite.MarkRetried({ id })),
+    TelemetryWrite.Insert({
+      run: {
+        id: input.id,
+        createdAt: Math.trunc(now),
+        parentSession: input.parentSession,
+        transport: input.transport,
+        agent: input.agent ?? null,
+        parentModel: input.parentModel,
+        chosenModel: input.chosenModel,
+        chosenTier: input.chosenTier,
+        decisionSource: input.decisionSource,
+        promptHash: hashPrompt(input.prompt),
+        promptPreview: previewPrompt(input.prompt),
+        promptChars: input.prompt.length,
+      },
+    }),
+  ];
+
+  return [writes, { active: nextActive, childCounters: store.childCounters, recent: nextRecent }];
+}
+
+export function trackChildSessionInStore(
+  store: TrackerStore,
+  input: { readonly childSession: string; readonly parentSession: string },
+): TrackerStore {
+  if (store.childCounters.has(input.childSession)) {
+    return store;
+  }
+
+  const hasActiveParent = [...store.active.values()].some((run) => run.parentSession === input.parentSession);
+  if (!hasActiveParent) {
+    return store;
+  }
+
+  const nextCounters = new Map(store.childCounters);
+  nextCounters.set(input.childSession, emptyChildCounters);
+  return { active: store.active, childCounters: nextCounters, recent: store.recent };
+}
+
+export function bindChildSessionInStore(
+  store: TrackerStore,
+  input: { readonly id: string; readonly childSession: string },
+): TrackerStore {
+  const current = store.active.get(input.id);
+  if (!current) {
+    return store;
+  }
+
+  const nextActive = new Map(store.active);
+  nextActive.set(input.id, {
+    phase: 'running',
+    id: current.id,
+    parentSession: current.parentSession,
+    childSession: input.childSession,
+    agent: current.agent,
+    chosenTier: current.chosenTier,
+    promptTokens: current.promptTokens,
+    startedAt: current.startedAt,
+  });
+
+  const nextCounters = store.childCounters.has(input.childSession)
+    ? store.childCounters
+    : new Map(store.childCounters).set(input.childSession, emptyChildCounters);
+
+  return { active: nextActive, childCounters: nextCounters, recent: store.recent };
+}
+
+export function applyChildEventInStore(store: TrackerStore, event: ChildSessionEvent): TrackerStore {
+  const current = store.childCounters.get(event.childSession);
+  if (!current) {
+    return store;
+  }
+
+  const nextCounters = new Map(store.childCounters);
+  nextCounters.set(event.childSession, applyChildEvent(current, event));
+  return { active: store.active, childCounters: nextCounters, recent: store.recent };
+}
+
+export function forgetChildSessionInStore(store: TrackerStore, childSession: string): TrackerStore {
+  if (!store.childCounters.has(childSession)) {
+    return store;
+  }
+
+  const nextCounters = new Map(store.childCounters);
+  nextCounters.delete(childSession);
+  return { active: store.active, childCounters: nextCounters, recent: store.recent };
+}
+
+export function settleRunInStore(
+  store: TrackerStore,
+  input: SettleRunInput,
+  now: number,
+): readonly [write: TelemetryWrite | undefined, next: TrackerStore] {
+  const current = store.active.get(input.id);
+  if (!current) {
+    return [undefined, store];
+  }
+
+  const childSession = input.childSession ?? (current.phase === 'running' ? current.childSession : null);
+  const counters =
+    childSession === null ? emptyChildCounters : (store.childCounters.get(childSession) ?? emptyChildCounters);
+  const { childSteps, toolErrors, interrupted } = counters;
+  const status: RunStatus = input.status === 'error' ? 'error' : interrupted ? 'interrupted' : 'completed';
+  const durationMs = Math.max(0, Math.round(now - current.startedAt));
+  const outcome = classifyOutcome({
+    status,
+    chosenTier: current.chosenTier,
+    childSteps,
+    toolErrors,
+    parentRetried: false,
+  });
+
+  const nextActive = new Map(store.active);
+  nextActive.delete(input.id);
+
+  const nextCounters = new Map(store.childCounters);
+  if (childSession !== null) {
+    nextCounters.delete(childSession);
+  }
+
+  const cutoff = now - RETRY_WINDOW_MS;
+  const nextRecent = [
+    ...store.recent.filter((entry) => entry.settledAt >= cutoff),
+    {
+      id: current.id,
+      parentSession: current.parentSession,
+      agent: current.agent,
+      chosenTier: current.chosenTier,
+      promptTokens: current.promptTokens,
+      settledAt: now,
+    },
+  ];
+
+  const write = TelemetryWrite.Settle({
+    settled: {
+      id: current.id,
+      childSession,
+      status,
+      durationMs,
+      childSteps,
+      toolErrors,
+      parentRetried: 0,
+      outcome,
+    },
+  });
+
+  return [write, { active: nextActive, childCounters: nextCounters, recent: nextRecent }];
+}
+
+export type TelemetryTracker = {
+  readonly recordStart: (input: RecordRunInput) => Effect.Effect<void>;
+  readonly trackChildSession: (input: {
+    readonly childSession: string;
+    readonly parentSession: string;
+  }) => Effect.Effect<void>;
+  readonly bindChildSession: (input: { readonly id: string; readonly childSession: string }) => Effect.Effect<void>;
+  readonly recordChildEvent: (event: ChildSessionEvent) => Effect.Effect<void>;
+  readonly forgetChildSession: (childSession: string) => Effect.Effect<void>;
+  readonly recordEnd: (input: SettleRunInput) => Effect.Effect<void>;
+};
+
+export const noopTelemetryTracker: TelemetryTracker = {
+  recordStart: () => Effect.void,
+  trackChildSession: () => Effect.void,
+  bindChildSession: () => Effect.void,
+  recordChildEvent: () => Effect.void,
+  forgetChildSession: () => Effect.void,
+  recordEnd: () => Effect.void,
+};
+
+export function makeTelemetryTracker(
+  repo: TelemetryRepo,
+  clock: () => number = Date.now,
+): Effect.Effect<TelemetryTracker, never, Scope.Scope> {
+  return Effect.gen(function* () {
+    const storeRef = yield* Ref.make<TrackerStore>(emptyTrackerStore);
+    const writeQueue = yield* Queue.dropping<TelemetryWrite, Cause.Done>(WRITE_QUEUE_CAPACITY);
+
+    const consumer = yield* Stream.fromQueue(writeQueue).pipe(
+      Stream.runForEach((write) => executeTelemetryWrite(repo, write).pipe(Effect.ignoreCause)),
+      Effect.forkDetach,
+    );
+
+    yield* Effect.addFinalizer(() =>
+      Queue.end(writeQueue).pipe(Effect.andThen(Fiber.await(consumer)), Effect.ignoreCause),
+    );
+
+    const enqueue = (write: TelemetryWrite) => Queue.offer(writeQueue, write).pipe(Effect.asVoid);
+
+    return {
+      recordStart: (input) =>
+        Effect.gen(function* () {
+          const writes = yield* Ref.modify(storeRef, (store) => startRunInStore(store, input, clock()));
+          for (const write of writes) {
+            yield* enqueue(write);
+          }
+        }),
+      trackChildSession: (input) => Ref.update(storeRef, (store) => trackChildSessionInStore(store, input)),
+      bindChildSession: (input) => Ref.update(storeRef, (store) => bindChildSessionInStore(store, input)),
+      recordChildEvent: (event) => Ref.update(storeRef, (store) => applyChildEventInStore(store, event)),
+      forgetChildSession: (childSession) =>
+        Ref.update(storeRef, (store) => forgetChildSessionInStore(store, childSession)),
+      recordEnd: (input) =>
+        Effect.gen(function* () {
+          const write = yield* Ref.modify(storeRef, (store) => settleRunInStore(store, input, clock()));
+          if (write) {
+            yield* enqueue(write);
+          }
+        }),
+    };
+  });
+}
+
+export function openTelemetryTracker(filename: string, clock: () => number = Date.now) {
+  return Effect.gen(function* () {
+    const context = yield* Layer.build(telemetryLayer(filename));
+    const repo = yield* Effect.provide(telemetryRepo, context);
+    return yield* makeTelemetryTracker(repo, clock);
+  });
+}

@@ -10,6 +10,7 @@ describe('parseOptions', () => {
       timeoutMs: 3000,
       confidenceMin: 0.6,
       routes: [],
+      telemetry: true,
     });
     expect(
       parseOptions({
@@ -18,6 +19,8 @@ describe('parseOptions', () => {
         timeoutMs: Number.NaN,
         confidenceMin: 2,
         routes: 'nope',
+        telemetry: 'yes',
+        telemetryPath: '   ',
       }),
     ).toEqual({
       mode: 'hybrid',
@@ -25,6 +28,7 @@ describe('parseOptions', () => {
       timeoutMs: 3000,
       confidenceMin: 0.6,
       routes: [],
+      telemetry: true,
     });
     expect(
       parseOptions({
@@ -32,6 +36,8 @@ describe('parseOptions', () => {
         evaluator: { providerID: '', modelID: 'gpt-6-luna' },
         timeoutMs: 0,
         confidenceMin: Number.POSITIVE_INFINITY,
+        telemetry: 1,
+        telemetryPath: 123,
       }),
     ).toEqual({
       mode: 'hybrid',
@@ -39,6 +45,7 @@ describe('parseOptions', () => {
       timeoutMs: 3000,
       confidenceMin: 0.6,
       routes: [],
+      telemetry: true,
     });
   });
 
@@ -58,6 +65,8 @@ describe('parseOptions', () => {
         evaluator: 'none',
         timeoutMs: 500,
         confidenceMin: 0,
+        telemetry: false,
+        telemetryPath: '/tmp/router.db',
         routes: [
           null,
           {},
@@ -80,6 +89,8 @@ describe('parseOptions', () => {
       timeoutMs: 500,
       confidenceMin: 0,
       routes: [valid, stringVariant, ladder],
+      telemetry: false,
+      telemetryPath: '/tmp/router.db',
     });
     expect(parseOptions({ mode: 'classifier' }).mode).toBe('classifier');
     expect(parseOptions({ evaluator: 'openai/gpt-6-luna#low' }).evaluator).toEqual({

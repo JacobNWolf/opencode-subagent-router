@@ -41,6 +41,7 @@ export type Setup = {
   caller?: CallerSession;
   getCaller?: (sessionID: string) => CallerSession;
   agentModel?: unknown;
+  agentFails?: boolean;
   models?: ReadonlyArray<CatalogModel>;
   loadModels?: () => Effect.Effect<{ readonly data: ReadonlyArray<CatalogModel> }, unknown>;
   modelsFail?: boolean;
@@ -54,7 +55,26 @@ export type Setup = {
   generateFails?: boolean;
 };
 
-type ToolHookCallback = Parameters<RouterHostContext['tool']['hook']>[1];
+type BeforeHookCallback = (event: {
+  readonly id: string;
+  readonly tool: string;
+  readonly sessionID: Session.ID;
+  readonly input: unknown;
+}) => Effect.Effect<void>;
+type AfterHookCallback = (
+  event: {
+    readonly id: string;
+    readonly tool: string;
+    readonly sessionID: Session.ID;
+    readonly input: unknown;
+  } & (
+    | {
+        readonly status: 'completed';
+        readonly result: { readonly metadata?: unknown };
+      }
+    | { readonly status: 'error'; readonly error: unknown }
+  ),
+) => Effect.Effect<void>;
 type PromptHookCallback = Parameters<RouterHostContext['session']['hook']>[1];
 
 export const parentCaller: CallerSession = { model: { providerID: 'claude-agent', id: 'opus', variant: 'high' } };
@@ -66,11 +86,28 @@ export async function setupPlugin(setup: Setup = {}) {
   const transports: Array<unknown> = [];
   const instructionPuts: Array<{ readonly sessionID: string; readonly key: string; readonly value: string }> = [];
   const instructionRemoves: Array<{ readonly sessionID: string; readonly key: string }> = [];
-  let toolHook!: ToolHookCallback;
+  let beforeHook!: BeforeHookCallback;
+  let afterHook!: AfterHookCallback;
   let promptHook!: PromptHookCallback;
+  let callSeq = 0;
+
+  function toolHookImpl(name: 'execute.before', callback: BeforeHookCallback): Effect.Effect<unknown>;
+  function toolHookImpl(name: 'execute.after', callback: AfterHookCallback): Effect.Effect<unknown>;
+  function toolHookImpl(
+    ...args: readonly ['execute.before', BeforeHookCallback] | readonly ['execute.after', AfterHookCallback]
+  ): Effect.Effect<unknown> {
+    return Effect.sync(() => {
+      if (args[0] === 'execute.before') {
+        beforeHook = args[1];
+      } else {
+        afterHook = args[1];
+      }
+      return { dispose: Effect.void };
+    });
+  }
 
   const ctx: RouterHostContext = {
-    options: setup.options ?? {},
+    options: { telemetryPath: ':memory:', ...setup.options },
     model: {
       list: () => {
         if (setup.loadModels) {
@@ -114,6 +151,9 @@ export async function setupPlugin(setup: Setup = {}) {
     agent: {
       get: (input) => {
         agentLookups.push(input);
+        if (setup.agentFails) {
+          return Effect.fail(new Error('agent unavailable'));
+        }
 
         return Effect.succeed({ data: setup.agentModel === undefined ? {} : { model: setup.agentModel } });
       },
@@ -133,13 +173,7 @@ export async function setupPlugin(setup: Setup = {}) {
       },
     },
     tool: {
-      hook: (name, callback) =>
-        Effect.sync(() => {
-          expect(name).toBe('execute.before');
-          toolHook = callback;
-
-          return { dispose: Effect.void };
-        }),
+      hook: toolHookImpl,
     },
   };
 
@@ -167,15 +201,60 @@ export async function setupPlugin(setup: Setup = {}) {
     ),
   );
 
-  const run = async <T extends object>(tool: string, input: T, sessionID = 'ses_parent'): Promise<T> => {
+  const run = async <T extends object>(
+    tool: string,
+    input: T,
+    sessionID = 'ses_parent',
+    id = `call_${++callSeq}`,
+  ): Promise<T> => {
     await Effect.runPromise(
-      toolHook({ tool, sessionID: Session.ID.make(sessionID), input }).pipe(
+      beforeHook({ id, tool, sessionID: Session.ID.make(sessionID), input }).pipe(
         Effect.provide(Logger.layer([logger])),
         Effect.provideService(References.MinimumLogLevel, 'Debug'),
       ),
     );
 
     return input;
+  };
+
+  const after = async (
+    event: {
+      readonly id: string;
+      readonly tool: string;
+      readonly sessionID?: string;
+      readonly input?: unknown;
+    } & (
+      | {
+          readonly status: 'completed';
+          readonly result?: { readonly metadata?: unknown };
+        }
+      | { readonly status: 'error'; readonly error?: unknown }
+    ),
+  ): Promise<void> => {
+    const payload =
+      event.status === 'completed'
+        ? {
+            id: event.id,
+            tool: event.tool,
+            sessionID: Session.ID.make(event.sessionID ?? 'ses_parent'),
+            input: event.input ?? {},
+            status: 'completed' as const,
+            result: event.result ?? {},
+          }
+        : {
+            id: event.id,
+            tool: event.tool,
+            sessionID: Session.ID.make(event.sessionID ?? 'ses_parent'),
+            input: event.input ?? {},
+            status: 'error' as const,
+            error: event.error ?? new Error('tool failed'),
+          };
+    await Effect.runPromise(
+      afterHook(payload).pipe(
+        Effect.provide(Logger.layer([logger])),
+        Effect.provideService(References.MinimumLogLevel, 'Debug'),
+      ),
+    );
   };
 
   const prompt = async (sessionID = 'ses_parent'): Promise<void> => {
@@ -189,5 +268,5 @@ export async function setupPlugin(setup: Setup = {}) {
 
   const close = () => Effect.runPromise(Scope.close(scope, Exit.void));
 
-  return { run, prompt, close, logs, generated, agentLookups, transports, instructionPuts, instructionRemoves };
+  return { run, after, prompt, close, logs, generated, agentLookups, transports, instructionPuts, instructionRemoves };
 }
