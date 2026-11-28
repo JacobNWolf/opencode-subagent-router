@@ -49,6 +49,9 @@ export type EnabledModel = {
   readonly providerID: string;
   readonly modelID: string;
   readonly sourceID?: string;
+  readonly canonical?: string;
+  readonly type?: string;
+  readonly speedBase?: string;
   readonly name?: string;
   readonly family?: string;
   readonly releaseDate?: string;
@@ -57,6 +60,16 @@ export type EnabledModel = {
   readonly capabilities?: ModelCapabilities;
   readonly limits?: ModelLimits;
   readonly variants: ReadonlySet<string>;
+};
+
+export type RungTier = 'lookup' | 'bounded' | 'focused';
+
+export type LadderRung = {
+  readonly ref: ModelRef;
+  readonly tier: RungTier;
+  /** Ratio of rung base output price to parent base output price (1.0 for same-model low). */
+  readonly costRatio?: number;
+  readonly label: string;
 };
 
 export type CanonicalIdentity = {

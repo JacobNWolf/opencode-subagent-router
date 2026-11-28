@@ -1,4 +1,5 @@
 import type { Catalog, Model as ModelsDevModel } from '@opencode-ai/models';
+import { regex } from 'arkregex';
 import { compact as compactArray, isEqual, minBy, sortBy, uniqBy, uniqWith } from 'es-toolkit';
 
 import { compact } from '../compact';
@@ -14,6 +15,7 @@ import type {
   CanonicalIdentity,
   CostEstimate,
   EnabledModel,
+  LadderRung,
   ModelLimits,
   ModelProfile,
   ModelRef,
@@ -21,15 +23,24 @@ import type {
   ResolveContext,
   Route,
   RouteTarget,
+  RungTier,
 } from './types';
 
-export type { EnabledModel, ModelRef, ResolveContext, Route } from './types';
+export type { EnabledModel, LadderRung, ModelRef, ResolveContext, Route, RungTier } from './types';
 
 const EFFORT = ['none', 'low', 'medium', 'high', 'xhigh', 'max'] as const;
 const EFFORT_RANK = new Map<string, number>(EFFORT.map((level, index) => [level, index]));
 const DEFAULT_EFFORT_RANK = EFFORT.indexOf('medium');
+const SERVICE_TIER_SUFFIX = regex('-(?:fast|flex|ultrafast)$');
+const LOOKUP_COST_RATIO_MAX = 0.15;
 
 const marketCostsByCatalog = new WeakMap<Catalog, Map<string, CostEstimate>>();
+
+type SourceWithCanonical = ModelsDevModel & { readonly canonical_model_id?: string | undefined };
+
+export function formatModelRef(ref: ModelRef): string {
+  return `${ref.providerID}/${ref.modelID}${ref.variant ? `#${ref.variant}` : ''}`;
+}
 
 function parseModel(id: string): ModelRef | undefined {
   const separator = id.indexOf('/');
@@ -155,20 +166,18 @@ function withActualCost(enabled: EnabledModel, cost: PriceSchedule | undefined):
   return { ...enabled, cost };
 }
 
-function offeringAsEnabled(providerID: string, modelID: string, source: ModelsDevModel): EnabledModel {
-  const base: EnabledModel = {
+function offeringAsEnabled(providerID: string, modelID: string, source: SourceWithCanonical): EnabledModel {
+  return compact({
     providerID,
     modelID,
     sourceID: source.id,
+    canonical: source.canonical_model_id,
     name: source.name,
+    family: source.family,
     releaseDate: source.release_date,
     limits: source.limit,
-    variants: new Set(),
-  };
-  if (source.family !== undefined) {
-    return { ...base, family: source.family };
-  }
-  return base;
+    variants: new Set<string>(),
+  }) satisfies EnabledModel;
 }
 
 function indexMarketCosts(catalog: Catalog): Map<string, CostEstimate> {
@@ -268,6 +277,7 @@ type ResolvedProfile = ModelProfile & {
 
 type CrossModelResolution = {
   readonly rungs: ReadonlyArray<ModelRef>;
+  readonly costModels?: ReadonlyArray<EnabledModel>;
   readonly legacyModels?: ReadonlyArray<EnabledModel>;
   readonly details?: ResolutionDetails;
 };
@@ -343,13 +353,40 @@ function candidateSkip(parent: ResolvedProfile, candidate: ModelProfile, parentR
   return undefined;
 }
 
+function isServiceTierAlias(profile: ModelProfile, profiles: ReadonlyArray<ModelProfile>): boolean {
+  const hasSuffix = SERVICE_TIER_SUFFIX.test(profile.enabled.modelID);
+  const { speedBase } = profile.enabled;
+  if (!hasSuffix && speedBase === undefined) {
+    return false;
+  }
+
+  return profiles.some((other) => {
+    if (
+      other === profile ||
+      other.enabled.providerID !== profile.enabled.providerID ||
+      SERVICE_TIER_SUFFIX.test(other.enabled.modelID) ||
+      other.enabled.speedBase !== undefined
+    ) {
+      return false;
+    }
+    const matchesCanonical =
+      hasSuffix && profile.canonical !== undefined && other.canonical?.id === profile.canonical.id;
+    const matchesSpeedBase = speedBase !== undefined && other.enabled.modelID === speedBase;
+    return matchesCanonical || matchesSpeedBase;
+  });
+}
+
 function releaseOf(profile: ModelProfile): string {
   return profile.source?.release_date ?? profile.enabled.releaseDate ?? '';
 }
 
-function isSuperseded(candidate: ResolvedProfile, pool: ReadonlyArray<ResolvedProfile>): boolean {
+function isSuperseded(candidate: ResolvedProfile, pool: ReadonlyArray<ResolvedProfile>, maxContext: number): boolean {
   return pool.some(
-    (other) => other.canonical.family === candidate.canonical.family && releaseOf(other) > releaseOf(candidate),
+    (other) =>
+      other !== candidate &&
+      other.canonical.family === candidate.canonical.family &&
+      releaseOf(other) > releaseOf(candidate) &&
+      !scheduleIsStrictlyCheaper(candidate.marketCost.schedule, other.marketCost.schedule, maxContext),
   );
 }
 
@@ -373,10 +410,11 @@ function resolveCrossModel(
   catalog: Catalog,
 ): CrossModelResolution {
   const profiles = buildProfiles(enabledModels, catalog);
+  const costModels = profiles.map((profile) => profile.enabled);
   const parent = profiles.find((profile) => sameSelectableModel(profile.enabled, parentRef));
   const unresolved = parentUnresolved(parent);
   if (unresolved || !parent || !isResolvedProfile(parent)) {
-    return { rungs: [], details: unresolved ?? { crossModel: 'parent_not_in_catalog' } };
+    return { rungs: [], costModels, details: unresolved ?? { crossModel: 'parent_not_in_catalog' } };
   }
 
   const eligible = profiles.filter(
@@ -386,8 +424,11 @@ function resolveCrossModel(
       isResolvedProfile(candidate),
   );
 
-  const pool = [parent, ...eligible];
-  const current = eligible.filter((candidate) => !isSuperseded(candidate, pool));
+  const baseEligible = eligible.filter((candidate) => !isServiceTierAlias(candidate, profiles));
+  const currentPool = [parent, ...baseEligible];
+  const current = baseEligible.filter(
+    (candidate) => !isSuperseded(candidate, currentPool, parent.enabled.limits.context),
+  );
   const candidates = collapseAliases(current);
 
   const chain = cheapestChain(candidates, parent.enabled.limits.context);
@@ -395,7 +436,8 @@ function resolveCrossModel(
     const excluded = profiles.filter(
       (profile) =>
         candidateSkip(parent, profile, parentRef) === 'capabilities' ||
-        (isResolvedProfile(profile) && eligible.includes(profile) && !current.includes(profile)),
+        isServiceTierAlias(profile, profiles) ||
+        (isResolvedProfile(profile) && baseEligible.includes(profile) && !current.includes(profile)),
     );
     const legacyModels = enabledModels.filter(
       (model) => !excluded.some((profile) => sameSelectableModel(model, profile.enabled)),
@@ -403,16 +445,17 @@ function resolveCrossModel(
 
     return {
       rungs: [],
+      costModels,
       legacyModels,
       details: { crossModel: candidates.length === 0 ? 'no_eligible_candidate' : 'no_unique_cheapest' },
     };
   }
 
-  const superseded = eligible.length - current.length;
+  const superseded = baseEligible.length - current.length;
   const dropped = candidates.length - chain.length;
   const rungs = chain.map((candidate) => targetRef(candidate.enabled));
   if (superseded === 0 && dropped === 0) {
-    return { rungs };
+    return { rungs, costModels };
   }
 
   const details: ResolutionDetails =
@@ -422,7 +465,7 @@ function resolveCrossModel(
         ? { superseded }
         : { crossModel: 'incomparable_candidates', dropped };
 
-  return { rungs, details };
+  return { rungs, costModels, details };
 }
 
 function resolveLowEffort(parent: ModelRef, enabledModels: ReadonlyArray<EnabledModel>): ModelRef | undefined {
@@ -430,11 +473,32 @@ function resolveLowEffort(parent: ModelRef, enabledModels: ReadonlyArray<Enabled
   if (effortRank(parent.variant) < effortRank('high') || !self?.variants.has('low')) {
     return undefined;
   }
+
   return { ...parent, variant: 'low' };
+}
+
+function appendLowEffortRung(
+  parent: ModelRef,
+  rungs: ReadonlyArray<ModelRef>,
+  enabledModels: ReadonlyArray<EnabledModel>,
+): ReadonlyArray<ModelRef> {
+  const lowEffort = resolveLowEffort(parent, enabledModels);
+  return lowEffort ? [...rungs, lowEffort] : rungs;
 }
 
 function legacyInputCost(model: EnabledModel): number {
   return model.cost?.bands[0]?.price.input ?? Number.POSITIVE_INFINITY;
+}
+
+function isLegacyServiceTierSibling(self: EnabledModel, candidate: EnabledModel): boolean {
+  if (SERVICE_TIER_SUFFIX.test(self.modelID) || self.speedBase !== undefined) {
+    return false;
+  }
+
+  return (
+    candidate.speedBase === self.modelID ||
+    (candidate.modelID.startsWith(`${self.modelID}-`) && SERVICE_TIER_SUFFIX.test(candidate.modelID))
+  );
 }
 
 function resolveLegacySibling(parent: ModelRef, enabledModels: ReadonlyArray<EnabledModel>): ModelRef | undefined {
@@ -450,6 +514,7 @@ function resolveLegacySibling(parent: ModelRef, enabledModels: ReadonlyArray<Ena
         model.family === self.family &&
         model.capabilities?.toolCall === true &&
         model.status !== 'deprecated' &&
+        !isLegacyServiceTierSibling(self, model) &&
         legacyInputCost(model) < legacyInputCost(self),
     ),
     legacyInputCost,
@@ -460,9 +525,58 @@ function resolveLegacySibling(parent: ModelRef, enabledModels: ReadonlyArray<Ena
   return targetRef(cheap);
 }
 
+function baseOutputCost(model: EnabledModel): number | undefined {
+  const output = model.cost?.bands[0]?.price.output;
+  return output !== undefined && Number.isFinite(output) && output >= 0 ? output : undefined;
+}
+
+function buildCostRatios(parent: ModelRef, models: ReadonlyArray<EnabledModel>): Map<string, number> {
+  const ratios = new Map<string, number>();
+  const parentModel = models.find((model) => sameSelectableModel(model, parent));
+  const parentOutput = parentModel ? baseOutputCost(parentModel) : undefined;
+  if (parentOutput === undefined || parentOutput <= 0) {
+    return ratios;
+  }
+
+  for (const model of models) {
+    const output = baseOutputCost(model);
+    if (output !== undefined) {
+      ratios.set(`${model.providerID}/${model.modelID}`, output / parentOutput);
+    }
+  }
+  return ratios;
+}
+
+function rungTierOf(isSameModel: boolean, ratio: number | undefined, index: number, total: number): RungTier {
+  if (isSameModel) {
+    return 'focused';
+  }
+  if (ratio !== undefined && ratio <= LOOKUP_COST_RATIO_MAX) {
+    return 'lookup';
+  }
+  if (index === 0 && total === 1) {
+    return 'lookup';
+  }
+  return 'bounded';
+}
+
+export function labelLadder(
+  parent: ModelRef,
+  rungs: ReadonlyArray<ModelRef>,
+  costRatios: ReadonlyMap<string, number>,
+): ReadonlyArray<LadderRung> {
+  return rungs.map((ref, index) => {
+    const isSameModel = ref.providerID === parent.providerID && ref.modelID === parent.modelID;
+    const ratio = isSameModel ? 1 : costRatios.get(`${ref.providerID}/${ref.modelID}`);
+    const tier = rungTierOf(isSameModel, ratio, index, rungs.length);
+    return compact({ ref, tier, costRatio: ratio, label: formatModelRef(ref) });
+  });
+}
+
 export type FastResolution = {
   /** Cheapest first; empty when no fast target exists. */
   readonly rungs: ReadonlyArray<ModelRef>;
+  readonly ladder: ReadonlyArray<LadderRung>;
   readonly reason:
     | 'explicit_route'
     | 'same_generation_cheaper'
@@ -479,28 +593,43 @@ export function resolveFastDecision(
 ): FastResolution {
   const override = matchRoute(parent, context.routes ?? []).filter((rung) => isValidOverride(parent, rung));
   if (override.length > 0) {
-    return { rungs: override, reason: 'explicit_route' };
+    const costRatios = buildCostRatios(
+      parent,
+      context.modelsDev ? buildProfiles(enabledModels, context.modelsDev).map((p) => p.enabled) : enabledModels,
+    );
+
+    return { rungs: override, ladder: labelLadder(parent, override, costRatios), reason: 'explicit_route' };
   }
 
   const crossModel: CrossModelResolution = context.modelsDev
     ? resolveCrossModel(parent, enabledModels, context.modelsDev)
     : { rungs: [], legacyModels: enabledModels, details: { crossModel: 'models_dev_unavailable' } };
+  const costRatios = buildCostRatios(parent, crossModel.costModels ?? enabledModels);
   const details = crossModel.details === undefined ? {} : { details: crossModel.details };
+
   if (crossModel.rungs.length > 0) {
-    return { rungs: crossModel.rungs, reason: 'same_generation_cheaper', ...details };
+    const rungs = appendLowEffortRung(parent, crossModel.rungs, enabledModels);
+    return {
+      rungs,
+      ladder: labelLadder(parent, rungs, costRatios),
+      reason: 'same_generation_cheaper',
+      ...details,
+    };
   }
 
   const lowEffort = resolveLowEffort(parent, enabledModels);
   if (lowEffort) {
-    return { rungs: [lowEffort], reason: 'same_model_low', ...details };
+    const rungs = [lowEffort];
+    return { rungs, ladder: labelLadder(parent, rungs, costRatios), reason: 'same_model_low', ...details };
   }
 
   const sibling = resolveLegacySibling(parent, crossModel.legacyModels ?? enabledModels);
   if (sibling) {
-    return { rungs: [sibling], reason: 'exact_family_sibling', ...details };
+    const rungs = [sibling];
+    return { rungs, ladder: labelLadder(parent, rungs, costRatios), reason: 'exact_family_sibling', ...details };
   }
 
-  return { rungs: [], reason: 'no_fast_target', ...details };
+  return { rungs: [], ladder: [], reason: 'no_fast_target', ...details };
 }
 
 export function resolveFast(

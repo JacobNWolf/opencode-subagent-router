@@ -3,7 +3,13 @@ import { describe, expect, test } from 'bun:test';
 import type { Catalog, Model, ModelCost, ModelMetadata } from '@opencode-ai/models';
 import { omit } from 'es-toolkit';
 
-import { matchRoute, resolveFast, resolveFastDecision } from '../../src/routing/resolve-fast';
+import {
+  formatModelRef,
+  labelLadder,
+  matchRoute,
+  resolveFast,
+  resolveFastDecision,
+} from '../../src/routing/resolve-fast';
 import type { EnabledModel, ModelRef, PriceSchedule, Route } from '../../src/routing/types';
 
 const sol: ModelRef = { providerID: 'openai', modelID: 'gpt-sol', variant: 'high' };
@@ -339,10 +345,11 @@ describe('resolveFast', () => {
     expect(resolveFastDecision(astra, enabled, { modelsDev }).rungs).toEqual([
       { providerID: 'openai', modelID: 'gpt-6-luna', variant: 'low' },
       { providerID: 'openai', modelID: 'gpt-6-sol', variant: 'low' },
+      { providerID: 'openai', modelID: 'gpt-6-astra', variant: 'low' },
     ]);
     expect(
       resolveFastDecision({ ...astra, modelID: 'gpt-6-sol' }, enabled, { modelsDev }).rungs.map((r) => r.modelID),
-    ).toEqual(['gpt-6-luna']);
+    ).toEqual(['gpt-6-luna', 'gpt-6-sol']);
   });
 
   test('routes Claude Fable 5.1 and Opus 5.5 to Sonnet 5', () => {
@@ -366,7 +373,7 @@ describe('resolveFast', () => {
       resolveFastDecision({ providerID: 'anthropic', modelID: 'claude-fable-5-1', variant: 'high' }, enabled, {
         modelsDev,
       }).rungs.map((r) => r.modelID),
-    ).toEqual(['claude-sonnet-5']);
+    ).toEqual(['claude-sonnet-5', 'claude-fable-5-1']);
   });
 
   test('routes Claude Agent aliases with subscription pricing to the cheapest same-generation model', () => {
@@ -393,10 +400,32 @@ describe('resolveFast', () => {
         { providerID: 'claude-agent', modelID: 'haiku', variant: 'low' },
         { providerID: 'claude-agent', modelID: 'opus', variant: 'low' },
       ],
+      ladder: [
+        {
+          ref: { providerID: 'claude-agent', modelID: 'haiku', variant: 'low' },
+          tier: 'lookup',
+          costRatio: 0.01,
+          label: 'claude-agent/haiku#low',
+        },
+        {
+          ref: { providerID: 'claude-agent', modelID: 'opus', variant: 'low' },
+          tier: 'bounded',
+          costRatio: 0.4,
+          label: 'claude-agent/opus#low',
+        },
+      ],
       reason: 'same_generation_cheaper',
     });
     expect(resolveFastDecision({ providerID: 'claude-agent', modelID: 'opus' }, enabled, { modelsDev })).toEqual({
       rungs: [{ providerID: 'claude-agent', modelID: 'haiku', variant: 'low' }],
+      ladder: [
+        {
+          ref: { providerID: 'claude-agent', modelID: 'haiku', variant: 'low' },
+          tier: 'lookup',
+          costRatio: 0.025,
+          label: 'claude-agent/haiku#low',
+        },
+      ],
       reason: 'same_generation_cheaper',
     });
   });
@@ -632,6 +661,7 @@ describe('resolveFast', () => {
       'claude-haiku-5-5',
       'claude-sonnet-5-5',
       'claude-opus-5-5',
+      'claude-fable-5-2',
     ]);
     // Fable 5.1 costs more than the parent, so it is excluded on price rather than superseded.
     expect(decision.details).toEqual({ superseded: 2 });
@@ -639,30 +669,47 @@ describe('resolveFast', () => {
 
   test('does not restore superseded or capability-rejected models through legacy fallback', () => {
     const parent = enabledModel('acme', 'nebula-9-grand', baseSchedule(12, 48));
-    const modelsDev = syntheticCatalog([
+    const incompatibleCatalog = syntheticCatalog([
       { canonicalID: 'acme/nebula-9-grand', family: 'nebula-tier', cost: { input: 12, output: 48 } },
+      { canonicalID: 'acme/nebula-9-small', family: 'nebula-tier', cost: { input: 1, output: 4 } },
+    ]);
+    const incompatible = enabledModel('acme', 'nebula-9-small', baseSchedule(1, 4), {
+      limits: { context: 1000, output: 16_000 },
+    });
+    const ref = { providerID: 'acme', modelID: parent.modelID };
+
+    expect(resolveFast(ref, [parent, incompatible], { modelsDev: incompatibleCatalog })).toBeUndefined();
+    expect(
+      resolveFast({ ...ref, variant: 'high' }, [parent, incompatible], { modelsDev: incompatibleCatalog }),
+    ).toEqual({ ...ref, variant: 'low' });
+    expect(resolveFast(ref, [parent, incompatible])).toEqual({
+      ...ref,
+      modelID: incompatible.modelID,
+      variant: 'low',
+    });
+
+    const supersededCatalog = syntheticCatalog([
+      { canonicalID: 'acme/nebula-9-grand', family: 'nebula-tier', cost: { input: 12, output: 48 } },
+      { canonicalID: 'acme/nebula-9-alpha', family: 'nebula-tier', cost: { input: 2, output: 20 } },
+      { canonicalID: 'acme/nebula-9-beta', family: 'nebula-tier', cost: { input: 6, output: 8 } },
       {
-        canonicalID: 'acme/nebula-9-small',
+        canonicalID: 'acme/nebula-9-older',
         family: 'nebula-tier',
-        cost: { input: 1, output: 4 },
+        cost: { input: 8, output: 20 },
         releaseDate: '2029-01-01',
       },
     ]);
-    const older = enabledModel('acme', 'nebula-9-small', baseSchedule(1, 4), { releaseDate: '2029-01-01' });
-    const incompatible = { ...older, limits: { context: 1000, output: 16_000 } };
+    const alpha = omit(enabledModel('acme', 'nebula-9-alpha', baseSchedule(2, 20)), ['family']);
+    const beta = omit(enabledModel('acme', 'nebula-9-beta', baseSchedule(6, 8)), ['family']);
+    const older = enabledModel('acme', 'nebula-9-older', baseSchedule(8, 20), { releaseDate: '2029-01-01' });
 
-    for (const candidate of [older, incompatible]) {
-      const enabled = [parent, candidate];
-      const ref = { providerID: 'acme', modelID: parent.modelID };
-      expect(resolveFast(ref, enabled, { modelsDev })).toBeUndefined();
-      expect(resolveFast({ ...ref, variant: 'high' }, enabled, { modelsDev })).toEqual({ ...ref, variant: 'low' });
-      expect(resolveFast(ref, enabled)).toEqual({ ...ref, modelID: candidate.modelID, variant: 'low' });
-      expect(resolveFast(ref, enabled, { modelsDev: { models: {}, providers: {} } })).toEqual({
-        ...ref,
-        modelID: candidate.modelID,
-        variant: 'low',
-      });
-    }
+    expect(resolveFast(ref, [parent, alpha, beta, older], { modelsDev: supersededCatalog })).toBeUndefined();
+    expect(resolveFast(ref, [parent, older])).toEqual({ ...ref, modelID: older.modelID, variant: 'low' });
+    expect(resolveFast(ref, [parent, older], { modelsDev: { models: {}, providers: {} } })).toEqual({
+      ...ref,
+      modelID: older.modelID,
+      variant: 'low',
+    });
   });
 
   test('preserves legacy fallback for siblings without supersession or capability exclusions', () => {
@@ -703,7 +750,24 @@ describe('resolveFast', () => {
     expect(
       resolveFastDecision({ providerID: 'openai', modelID: 'gpt-6-astra', variant: 'high' }, enabled, { modelsDev }),
     ).toEqual({
-      rungs: [{ providerID: 'openai', modelID: 'gpt-6-luna', variant: 'low' }],
+      rungs: [
+        { providerID: 'openai', modelID: 'gpt-6-luna', variant: 'low' },
+        { providerID: 'openai', modelID: 'gpt-6-astra', variant: 'low' },
+      ],
+      ladder: [
+        {
+          ref: { providerID: 'openai', modelID: 'gpt-6-luna', variant: 'low' },
+          tier: 'lookup',
+          costRatio: 0.01,
+          label: 'openai/gpt-6-luna#low',
+        },
+        {
+          ref: { providerID: 'openai', modelID: 'gpt-6-astra', variant: 'low' },
+          tier: 'focused',
+          costRatio: 1,
+          label: 'openai/gpt-6-astra#low',
+        },
+      ],
       reason: 'same_generation_cheaper',
       details: { crossModel: 'incomparable_candidates', dropped: 2 },
     });
@@ -723,7 +787,24 @@ describe('resolveFast', () => {
     expect(
       resolveFastDecision({ providerID: 'openai', modelID: 'gpt-6-sol', variant: 'high' }, enabled, { modelsDev }),
     ).toEqual({
-      rungs: [{ providerID: 'openai', modelID: 'gpt-6-terra', variant: 'low' }],
+      rungs: [
+        { providerID: 'openai', modelID: 'gpt-6-terra', variant: 'low' },
+        { providerID: 'openai', modelID: 'gpt-6-sol', variant: 'low' },
+      ],
+      ladder: [
+        {
+          ref: { providerID: 'openai', modelID: 'gpt-6-terra', variant: 'low' },
+          tier: 'bounded',
+          costRatio: 0.5,
+          label: 'openai/gpt-6-terra#low',
+        },
+        {
+          ref: { providerID: 'openai', modelID: 'gpt-6-sol', variant: 'low' },
+          tier: 'focused',
+          costRatio: 1,
+          label: 'openai/gpt-6-sol#low',
+        },
+      ],
       reason: 'same_generation_cheaper',
     });
   });
@@ -744,6 +825,18 @@ describe('resolveFast', () => {
         { providerID: 'openai', modelID: 'gpt-luna', variant: 'low' },
         { providerID: 'openai', modelID: 'gpt-terra' },
       ],
+      ladder: [
+        {
+          ref: { providerID: 'openai', modelID: 'gpt-luna', variant: 'low' },
+          tier: 'bounded',
+          label: 'openai/gpt-luna#low',
+        },
+        {
+          ref: { providerID: 'openai', modelID: 'gpt-terra' },
+          tier: 'bounded',
+          label: 'openai/gpt-terra',
+        },
+      ],
       reason: 'explicit_route',
     });
   });
@@ -754,6 +847,14 @@ describe('resolveFast', () => {
     ];
     expect(resolveFastDecision(sol, [self], { routes })).toEqual({
       rungs: [{ ...sol, variant: 'low' }],
+      ladder: [
+        {
+          ref: { ...sol, variant: 'low' },
+          tier: 'focused',
+          costRatio: 1,
+          label: 'openai/gpt-sol#low',
+        },
+      ],
       reason: 'same_model_low',
       details: { crossModel: 'models_dev_unavailable' },
     });
@@ -781,6 +882,7 @@ describe('resolveFast', () => {
       resolveFastDecision({ providerID: 'acme', modelID: 'nebula-9-grand' }, [parent], { modelsDev: decisionCatalog }),
     ).toEqual({
       rungs: [],
+      ladder: [],
       reason: 'no_fast_target',
       details: { crossModel: 'parent_decision_model' },
     });
@@ -805,6 +907,7 @@ describe('resolveFast', () => {
       ),
     ).toEqual({
       rungs: [],
+      ladder: [],
       reason: 'no_fast_target',
       details: { crossModel: 'no_eligible_candidate' },
     });
@@ -818,8 +921,253 @@ describe('resolveFast', () => {
       }),
     ).toEqual({
       rungs: [],
+      ladder: [],
       reason: 'no_fast_target',
       details: { crossModel: 'parent_unresolved', missing: ['canonical', 'market_cost'] },
     });
+  });
+
+  test('builds openai gpt-6.1-sol#high ladder excluding service-tier variants and appending parent#low', () => {
+    const enabled = [
+      enabledModel('openai', 'gpt-6.1-sol', baseSchedule(2, 10), {
+        family: 'gpt-sol',
+        canonical: 'openai/gpt-6.1-sol',
+      }),
+      enabledModel('openai', 'gpt-6.1-sol-flex', baseSchedule(1, 5), {
+        family: 'gpt-sol',
+        canonical: 'openai/gpt-6.1-sol',
+        speedBase: 'gpt-6.1-sol',
+      }),
+      enabledModel('openai', 'gpt-6.1-terra', baseSchedule(1, 5), {
+        family: 'gpt-terra',
+        canonical: 'openai/gpt-6.1-terra',
+      }),
+      enabledModel('openai', 'gpt-6.1-terra-fast', baseSchedule(2, 10), {
+        family: 'gpt-terra',
+        canonical: 'openai/gpt-6.1-terra',
+      }),
+      enabledModel('openai', 'gpt-6.1-terra-flex', baseSchedule(0.5, 2.5), {
+        family: 'gpt-terra',
+        canonical: 'openai/gpt-6.1-terra',
+      }),
+      enabledModel('openai', 'gpt-6-luna', baseSchedule(0.1, 0.5), {
+        family: 'gpt-luna',
+        canonical: 'openai/gpt-6-luna',
+      }),
+      enabledModel('openai', 'gpt-6-luna-flex', baseSchedule(0.05, 0.25), {
+        family: 'gpt-luna',
+        canonical: 'openai/gpt-6-luna',
+      }),
+      enabledModel('openai', 'gpt-6-luna-ultrafast', baseSchedule(0.3, 1.5), {
+        family: 'gpt-luna',
+        canonical: 'openai/gpt-6-luna',
+      }),
+    ];
+    const modelsDev = syntheticCatalog([
+      { canonicalID: 'openai/gpt-6.1-sol', family: 'gpt-sol', cost: { input: 2, output: 10 } },
+      { canonicalID: 'openai/gpt-6.1-terra', family: 'gpt-terra', cost: { input: 1, output: 5 } },
+      { canonicalID: 'openai/gpt-6-luna', family: 'gpt-luna', cost: { input: 0.1, output: 0.5 } },
+    ]);
+
+    const decision = resolveFastDecision({ providerID: 'openai', modelID: 'gpt-6.1-sol', variant: 'high' }, enabled, {
+      modelsDev,
+    });
+
+    expect(decision).toEqual({
+      rungs: [
+        { providerID: 'openai', modelID: 'gpt-6-luna', variant: 'low' },
+        { providerID: 'openai', modelID: 'gpt-6.1-terra', variant: 'low' },
+        { providerID: 'openai', modelID: 'gpt-6.1-sol', variant: 'low' },
+      ],
+      ladder: [
+        {
+          ref: { providerID: 'openai', modelID: 'gpt-6-luna', variant: 'low' },
+          tier: 'lookup',
+          costRatio: 0.05,
+          label: 'openai/gpt-6-luna#low',
+        },
+        {
+          ref: { providerID: 'openai', modelID: 'gpt-6.1-terra', variant: 'low' },
+          tier: 'bounded',
+          costRatio: 0.5,
+          label: 'openai/gpt-6.1-terra#low',
+        },
+        {
+          ref: { providerID: 'openai', modelID: 'gpt-6.1-sol', variant: 'low' },
+          tier: 'focused',
+          costRatio: 1,
+          label: 'openai/gpt-6.1-sol#low',
+        },
+      ],
+      reason: 'same_generation_cheaper',
+    });
+
+    // Without a base model present on the same provider, a service-tier variant stays usable even if another provider has the base.
+    const onlyFlex = [
+      ...enabled.filter((model) => model.modelID === 'gpt-6.1-sol' || model.modelID === 'gpt-6-luna-flex'),
+      enabledModel('openrouter', 'openai/gpt-6-luna', baseSchedule(0.1, 0.5), {
+        family: 'gpt-luna',
+        canonical: 'openai/gpt-6-luna',
+      }),
+    ];
+    expect(
+      resolveFast({ providerID: 'openai', modelID: 'gpt-6.1-sol', variant: 'high' }, onlyFlex, { modelsDev }),
+    ).toEqual({ providerID: 'openai', modelID: 'gpt-6-luna-flex', variant: 'low' });
+
+    // An ineligible same-provider base model still suppresses its service-tier variant.
+    const withIneligibleBase = [
+      enabledModel('openai', 'gpt-6.1-sol', baseSchedule(2, 10), {
+        family: 'gpt-sol',
+        canonical: 'openai/gpt-6.1-sol',
+      }),
+      enabledModel('openai', 'gpt-6-luna', baseSchedule(0.1, 0.5), {
+        family: 'gpt-luna',
+        canonical: 'openai/gpt-6-luna',
+        capabilities: { ...capabilities, toolCall: false },
+      }),
+      enabledModel('openai', 'gpt-6-luna-flex', baseSchedule(0.05, 0.25), {
+        family: 'gpt-luna',
+        canonical: 'openai/gpt-6-luna',
+      }),
+    ];
+    expect(
+      resolveFast({ providerID: 'openai', modelID: 'gpt-6.1-sol', variant: 'high' }, withIneligibleBase, {
+        modelsDev,
+      }),
+    ).toEqual({ providerID: 'openai', modelID: 'gpt-6.1-sol', variant: 'low' });
+
+    const legacyFlexOnly = enabled.filter(
+      (model) => model.modelID === 'gpt-6.1-sol' || model.modelID === 'gpt-6.1-sol-flex',
+    );
+    expect(resolveFast({ providerID: 'openai', modelID: 'gpt-6.1-sol' }, legacyFlexOnly)).toBeUndefined();
+    expect(
+      resolveFast({ providerID: 'openai', modelID: 'gpt-6.1-sol-fast' }, [
+        ...legacyFlexOnly,
+        enabledModel('openai', 'gpt-6.1-sol-fast', baseSchedule(4, 20), { family: 'gpt-sol' }),
+      ]),
+    ).toEqual({ providerID: 'openai', modelID: 'gpt-6.1-sol-flex', variant: 'low' });
+  });
+
+  test('does not let expensive newer models supersede cheaper same-family google gemini-4 models', () => {
+    const gemini = [
+      ['gemini-4-neon', 'gemini', 3, 15, '2026-11-18', 65_536],
+      ['gemini-4-hydrogen', 'gemini', 1.5, 7.5, '2026-11-12', 65_536],
+      ['gemini-4-carbon', 'gemini', 2, 10, '2026-11-10', 32_768],
+      ['gemini-4-argon', 'gemini', 2, 10, '2026-10-13', 65_536],
+    ] as const;
+
+    const enabled = gemini.map(([id, family, input, output, releaseDate, maxOut]) =>
+      enabledModel('google', id, baseSchedule(input, output), {
+        family,
+        releaseDate,
+        limits: { context: 1_048_576, output: maxOut },
+      }),
+    );
+    const modelsDev = syntheticCatalog(
+      gemini.map(([id, family, input, output, releaseDate]) => ({
+        canonicalID: `google/${id}`,
+        family,
+        cost: { input, output },
+        releaseDate,
+      })),
+    );
+
+    const highDecision = resolveFastDecision(
+      { providerID: 'google', modelID: 'gemini-4-neon', variant: 'high' },
+      enabled,
+      { modelsDev },
+    );
+    expect(highDecision).toEqual({
+      rungs: [
+        { providerID: 'google', modelID: 'gemini-4-hydrogen', variant: 'low' },
+        { providerID: 'google', modelID: 'gemini-4-neon', variant: 'low' },
+      ],
+      ladder: [
+        {
+          ref: { providerID: 'google', modelID: 'gemini-4-hydrogen', variant: 'low' },
+          tier: 'bounded',
+          costRatio: 0.5,
+          label: 'google/gemini-4-hydrogen#low',
+        },
+        {
+          ref: { providerID: 'google', modelID: 'gemini-4-neon', variant: 'low' },
+          tier: 'focused',
+          costRatio: 1,
+          label: 'google/gemini-4-neon#low',
+        },
+      ],
+      reason: 'same_generation_cheaper',
+      details: { superseded: 1 },
+    });
+
+    const mediumDecision = resolveFastDecision(
+      { providerID: 'google', modelID: 'gemini-4-neon', variant: 'medium' },
+      enabled,
+      { modelsDev },
+    );
+    expect(mediumDecision.ladder).toEqual([
+      {
+        ref: { providerID: 'google', modelID: 'gemini-4-hydrogen', variant: 'low' },
+        tier: 'lookup',
+        costRatio: 0.5,
+        label: 'google/gemini-4-hydrogen#low',
+      },
+    ]);
+  });
+
+  test('labels ladder rungs and formats model refs consistently', () => {
+    const parent: ModelRef = { providerID: 'openai', modelID: 'gpt-6.1-sol', variant: 'high' };
+    expect(formatModelRef(parent)).toBe('openai/gpt-6.1-sol#high');
+    expect(formatModelRef({ providerID: 'openai', modelID: 'gpt-6-luna' })).toBe('openai/gpt-6-luna');
+
+    const ratios = new Map<string, number>([
+      ['openai/gpt-6-luna', 0.05],
+      ['openai/gpt-6.1-terra', 0.5],
+    ]);
+    expect(
+      labelLadder(
+        parent,
+        [
+          { providerID: 'openai', modelID: 'gpt-6-luna', variant: 'low' },
+          { providerID: 'openai', modelID: 'gpt-6.1-terra', variant: 'low' },
+          { providerID: 'openai', modelID: 'gpt-6.1-sol', variant: 'low' },
+        ],
+        ratios,
+      ),
+    ).toEqual([
+      {
+        ref: { providerID: 'openai', modelID: 'gpt-6-luna', variant: 'low' },
+        tier: 'lookup',
+        costRatio: 0.05,
+        label: 'openai/gpt-6-luna#low',
+      },
+      {
+        ref: { providerID: 'openai', modelID: 'gpt-6.1-terra', variant: 'low' },
+        tier: 'bounded',
+        costRatio: 0.5,
+        label: 'openai/gpt-6.1-terra#low',
+      },
+      {
+        ref: { providerID: 'openai', modelID: 'gpt-6.1-sol', variant: 'low' },
+        tier: 'focused',
+        costRatio: 1,
+        label: 'openai/gpt-6.1-sol#low',
+      },
+    ]);
+
+    expect(
+      labelLadder(
+        parent,
+        [{ providerID: 'openai', modelID: 'gpt-6.1-terra' }],
+        new Map([['openai/gpt-6.1-terra', 0.5]]),
+      ),
+    ).toEqual([
+      {
+        ref: { providerID: 'openai', modelID: 'gpt-6.1-terra' },
+        tier: 'lookup',
+        costRatio: 0.5,
+        label: 'openai/gpt-6.1-terra',
+      },
+    ]);
   });
 });

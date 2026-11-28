@@ -1,7 +1,7 @@
 import { expect } from 'bun:test';
 
 import { Session } from '@opencode/schema/session';
-import { Effect, Logger, Option, References } from 'effect';
+import { Effect, Exit, Logger, Option, References, Scope, Stream } from 'effect';
 
 import { attachRouter, createPlugin } from '../src/index';
 import type { RouterDependencies, RouterHostContext } from '../src/index';
@@ -30,8 +30,11 @@ export type Setup = {
   caller?: { parentID?: string; model?: { providerID: string; id: string; variant?: string } };
   agentModel?: unknown;
   models?: ReadonlyArray<CatalogModel>;
+  loadModels?: () => Effect.Effect<{ readonly data: ReadonlyArray<CatalogModel> }, unknown>;
   modelsFail?: boolean;
   metadataFails?: boolean;
+  loadMetadata?: RouterDependencies['loadModelMetadata'];
+  events?: Stream.Stream<unknown, unknown>;
   sessionFails?: boolean;
   options?: RawRouterOptions;
   key?: string;
@@ -53,10 +56,14 @@ export async function setupPlugin(setup: Setup = {}) {
   const ctx: RouterHostContext = {
     options: setup.options ?? {},
     model: {
-      list: () =>
-        setup.modelsFail
+      list: () => {
+        if (setup.loadModels) {
+          return setup.loadModels();
+        }
+        return setup.modelsFail
           ? Effect.fail(new Error('models unavailable'))
-          : Effect.succeed({ data: setup.models ?? [opus] }),
+          : Effect.succeed({ data: setup.models ?? [opus] });
+      },
     },
     session: {
       get: () =>
@@ -71,6 +78,9 @@ export async function setupPlugin(setup: Setup = {}) {
         return Effect.succeed({ data: setup.agentModel === undefined ? {} : { model: setup.agentModel } });
       },
     },
+    event: {
+      subscribe: () => setup.events ?? Stream.empty,
+    },
     tool: {
       hook: (name, callback) =>
         Effect.sync(() => {
@@ -84,10 +94,12 @@ export async function setupPlugin(setup: Setup = {}) {
 
   const dependencies: Partial<RouterDependencies> = {
     apiKey: () => Effect.succeed(Option.fromNullishOr(setup.key)),
-    loadModelMetadata: () =>
-      setup.metadataFails
-        ? Effect.fail(modelMetadataLoadError(new Error('metadata unavailable')))
-        : Effect.succeed({ providers: {}, models: {} }),
+    loadModelMetadata:
+      setup.loadMetadata ??
+      (() =>
+        setup.metadataFails
+          ? Effect.fail(modelMetadataLoadError(new Error('metadata unavailable')))
+          : Effect.succeed({ providers: {}, models: {} })),
     ask: (request) => {
       asked.push(request);
       if (setup.askFails) {
@@ -99,12 +111,19 @@ export async function setupPlugin(setup: Setup = {}) {
   };
 
   expect(createPlugin(dependencies).id).toBe('opencode-subagent-router');
-  await Effect.runPromise(Effect.scoped(attachRouter(dependencies, ctx)));
-
+  const scope = Effect.runSync(Scope.make());
   const logger = Logger.make(({ message, fiber }) => {
     logs.push(String(Array.isArray(message) ? message[0] : message));
     transports.push(fiber.getRef(References.CurrentLogAnnotations).transport);
   });
+
+  await Effect.runPromise(
+    attachRouter(dependencies, ctx).pipe(
+      Scope.provide(scope),
+      Effect.provide(Logger.layer([logger])),
+      Effect.provideService(References.MinimumLogLevel, 'Debug'),
+    ),
+  );
 
   const run = async <T extends object>(tool: string, input: T): Promise<T> => {
     await Effect.runPromise(
@@ -117,5 +136,7 @@ export async function setupPlugin(setup: Setup = {}) {
     return input;
   };
 
-  return { run, logs, asked, agentLookups, transports };
+  const close = () => Effect.runPromise(Scope.close(scope, Exit.void));
+
+  return { run, close, logs, asked, agentLookups, transports };
 }

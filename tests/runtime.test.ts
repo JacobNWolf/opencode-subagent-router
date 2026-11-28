@@ -110,7 +110,12 @@ describe('catalogFromModels', () => {
         sourceID: 'anthropic/claude-haiku-5.5',
         family: 'claude-haiku',
         releaseDate: '2026-10-07',
-        cost: { bands: [{ fromContext: 0, price: { input: 0.1, output: 0.5 } }] },
+        cost: {
+          bands: [
+            { fromContext: 0, price: { input: 0.1, output: 0.5 } },
+            { fromContext: 200_000, price: { input: 0.2, output: 1 } },
+          ],
+        },
         variants: new Set(),
       },
     ]);
@@ -123,11 +128,37 @@ describe('catalogFromModels', () => {
           capabilities: { tools: true, input: ['text', 'smell'], output: ['text'] },
           limit: { context: Number.POSITIVE_INFINITY, output: 1000 },
         },
+        {
+          id: 'chat-with-canonical',
+          providerID: 'gateway',
+          canonical: 'openai/gpt-6-luna',
+          type: 'chat',
+          experimental: { speed: { base: 'gpt-6-luna', id: 'flex', faster: false } },
+          cost: [{ input: Number.NaN, output: 1 }],
+        },
+        {
+          id: 'image-gen',
+          providerID: 'openai',
+          type: 'image',
+        },
+        {
+          id: 'router-model',
+          providerID: 'openai',
+          type: 'decision',
+        },
       ]),
     ).toEqual([
       {
         providerID: 'acme',
         modelID: 'bad-modality',
+        variants: new Set(),
+      },
+      {
+        providerID: 'gateway',
+        modelID: 'chat-with-canonical',
+        canonical: 'openai/gpt-6-luna',
+        type: 'chat',
+        speedBase: 'gpt-6-luna',
         variants: new Set(),
       },
     ]);

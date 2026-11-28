@@ -2,13 +2,13 @@ import { readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 
-import type { Modality } from '@opencode-ai/models';
+import type { Modality, ModelCost } from '@opencode-ai/models';
 import type { Model } from '@opencode/schema/model';
 import { Effect, Option, Schema } from 'effect';
-import { compact as compactArray } from 'es-toolkit';
+import { compact as compactArray, partition } from 'es-toolkit';
 
 import { compact } from './compact';
-import { tokenPriceOf } from './routing/pricing';
+import { priceScheduleOf } from './routing/pricing';
 import type { EnabledModel, ModelCapabilities, ModelLimits, Route } from './routing/types';
 
 export type RouterOptions = {
@@ -156,6 +156,8 @@ export type CatalogModel = {
   readonly id: string | Model.Info['id'];
   readonly providerID: string | Model.Info['providerID'];
   readonly modelID?: string | Model.Info['modelID'] | undefined;
+  readonly canonical?: string | Model.Info['canonical'] | undefined;
+  readonly type?: string | Model.Info['type'] | undefined;
   readonly name?: string | undefined;
   readonly family?: string | Model.Info['family'] | undefined;
   readonly status?: string | undefined;
@@ -170,19 +172,54 @@ export type CatalogModel = {
     | Model.Info['capabilities']
     | undefined;
   readonly cost?:
-    | ReadonlyArray<{ readonly tier?: unknown; readonly input: number; readonly output: number }>
+    | ReadonlyArray<{
+        readonly tier?: { readonly type: 'context'; readonly size: number } | undefined;
+        readonly input: number;
+        readonly output: number;
+      }>
     | Model.Info['cost']
     | undefined;
   readonly limit?: SourceModel['limit'] | Model.Info['limit'] | undefined;
+  readonly experimental?:
+    | {
+        readonly speed?:
+          | {
+              readonly base: string;
+              readonly id: string;
+              readonly faster: boolean;
+            }
+          | undefined;
+      }
+    | Model.Info['experimental']
+    | undefined;
   readonly variants?:
     | ReadonlyArray<{ readonly id: string | Model.Info['variants'][number]['id'] }>
     | Model.Info['variants']
     | undefined;
 };
 
+type CostEntry = NonNullable<CatalogModel['cost']>[number];
+type TieredCostEntry = CostEntry & { readonly tier: { readonly type: 'context'; readonly size: number } };
+
+function isTieredCost(entry: CostEntry): entry is TieredCostEntry {
+  return entry.tier !== undefined;
+}
+
+function costOf(cost: CatalogModel['cost']): ModelCost | undefined {
+  const [tiers, [base]] = partition(cost ?? [], isTieredCost);
+  if (!base) {
+    return undefined;
+  }
+
+  return compact({
+    input: base.input,
+    output: base.output,
+    tiers: tiers.length > 0 ? tiers.map(({ tier, input, output }) => ({ tier, input, output })) : undefined,
+  });
+}
+
 function sourceModelOf(model: CatalogModel): SourceModel {
   const released = model.time?.released;
-  const base = model.cost?.find((tier) => tier.tier === undefined);
   return compact({
     id: model.modelID,
     name: model.name,
@@ -191,7 +228,6 @@ function sourceModelOf(model: CatalogModel): SourceModel {
     release_date: released ? new Date(released).toISOString().slice(0, 10) : undefined,
     tool_call: model.capabilities?.tools,
     modalities: model.capabilities && compact({ input: model.capabilities.input, output: model.capabilities.output }),
-    cost: base && { input: base.input, output: base.output },
     limit: model.limit,
     variants: Object.fromEntries((model.variants ?? []).map((variant) => [variant.id, variant])),
   });
@@ -200,23 +236,23 @@ function sourceModelOf(model: CatalogModel): SourceModel {
 /** Normalizes the V2 `ctx.model.list()` catalog for route resolution. */
 export function catalogFromModels(models: ReadonlyArray<CatalogModel> | undefined): Array<EnabledModel> {
   return (models ?? [])
-    .filter((model) => model.enabled !== false)
+    .filter((model) => model.enabled !== false && (model.type === undefined || model.type === 'chat'))
     .map((model) => {
       const rawModel = sourceModelOf(model);
-      const price = tokenPriceOf({
-        input: rawModel.cost?.input ?? Number.NaN,
-        output: rawModel.cost?.output ?? Number.NaN,
-      });
+      const cost = priceScheduleOf(costOf(model.cost));
 
       return compact({
         providerID: model.providerID,
         modelID: model.id,
         sourceID: rawModel.id,
+        canonical: model.canonical,
+        type: model.type,
+        speedBase: model.experimental?.speed?.base,
         name: rawModel.name,
         family: rawModel.family,
         releaseDate: rawModel.release_date,
         status: rawModel.status,
-        cost: price ? { bands: [{ fromContext: 0, price }] } : undefined,
+        cost,
         capabilities: capabilitiesOf(rawModel),
         limits: limitsOf(rawModel.limit),
         variants: new Set(Object.keys(rawModel.variants ?? {})),

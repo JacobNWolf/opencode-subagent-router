@@ -1,6 +1,6 @@
 import { Agent } from '@opencode/plugin/effect';
 import type { Plugin as V2 } from '@opencode/plugin/effect';
-import { Cause, Effect, Option, Schema } from 'effect';
+import { Cause, Duration, Effect, Exit, Option, Schema, Stream } from 'effect';
 import type { Scope } from 'effect';
 
 import { decide } from './decide';
@@ -9,7 +9,7 @@ import type { OpenCodeError } from './errors';
 import { askJev } from './jev';
 import type { JevAnswers } from './jev';
 import { loadModelMetadata } from './models-dev';
-import { resolveFastDecision } from './routing/resolve-fast';
+import { formatModelRef, resolveFastDecision } from './routing/resolve-fast';
 import type { FastResolution, ModelRef, ResolutionDetails } from './routing/resolve-fast';
 import type { EnabledModel } from './routing/types';
 import { catalogFromModels, getOpenRouterApiKey, parseOptions } from './runtime';
@@ -56,31 +56,35 @@ function makeRouter(
   log: Log,
   catalogLoad: Effect.Effect<ReadonlyArray<EnabledModel>, OpenCodeError>,
 ) {
-  const getCatalog = Effect.runSync(
-    Effect.cached(
-      withOperationTimeout(catalogLoad, 'catalog_load', options.timeoutMs).pipe(
-        Effect.catchCause((cause) =>
-          log('warn', 'catalog_load_failed', { error: Cause.pretty(cause) }).pipe(
-            Effect.map((): ReadonlyArray<EnabledModel> => []),
-          ),
-        ),
+  const [cachedCatalog, invalidateCatalog] = Effect.runSync(
+    Effect.cachedInvalidateWithTTL(withOperationTimeout(catalogLoad, 'catalog_load', options.timeoutMs), (exit) =>
+      Exit.isSuccess(exit) ? Duration.infinity : 0,
+    ),
+  );
+  const getCatalog = cachedCatalog.pipe(
+    Effect.catchCause((cause) =>
+      log('warn', 'catalog_load_failed', { error: Cause.pretty(cause) }).pipe(
+        Effect.map((): ReadonlyArray<EnabledModel> => []),
       ),
     ),
   );
-  const getModelMetadata = Effect.runSync(
-    Effect.cached(
-      dependencies
-        .loadModelMetadata(options.timeoutMs)
-        .pipe(
-          Effect.catchCause((cause) =>
-            log('warn', 'model_metadata_load_failed', { error: Cause.pretty(cause) }).pipe(Effect.as(undefined)),
-          ),
-        ),
+
+  const [cachedMetadata, invalidateMetadata] = Effect.runSync(
+    Effect.cachedInvalidateWithTTL(
+      Effect.suspend(() => dependencies.loadModelMetadata()),
+      (exit) => (Exit.isSuccess(exit) ? Duration.infinity : 0),
     ),
   );
-  const getApiKey = Effect.runSync(Effect.cached(dependencies.apiKey()));
+  const getModelMetadata = cachedMetadata.pipe(
+    Effect.catchCause((cause) =>
+      log('warn', 'model_metadata_load_failed', { error: Cause.pretty(cause) }).pipe(Effect.as(undefined)),
+    ),
+  );
 
-  return (parent: ModelRef, task: { readonly agent?: string | undefined; readonly prompt: string }) =>
+  const getApiKey = Effect.runSync(Effect.cached(dependencies.apiKey()));
+  const invalidate = Effect.all([invalidateCatalog, invalidateMetadata], { discard: true });
+
+  const route = (parent: ModelRef, task: { readonly agent?: string | undefined; readonly prompt: string }) =>
     Effect.gen(function* () {
       const [catalog, modelsDev] = yield* Effect.all([getCatalog, getModelMetadata], { concurrency: 2 });
       const resolution = resolveFastDecision(
@@ -125,6 +129,8 @@ function makeRouter(
 
       return { fast, verdict };
     });
+
+  return { route, invalidate };
 }
 
 type SubagentInput = {
@@ -190,6 +196,11 @@ export type RouterHostContext = {
       readonly agentID: Agent.ID;
     }) => Effect.Effect<{ readonly data: { readonly model?: unknown } }, unknown>;
   };
+  readonly event: {
+    readonly subscribe: (input?: {
+      readonly types?: ReadonlyArray<'model.updated' | 'models-dev.refreshed'>;
+    }) => Stream.Stream<unknown, unknown>;
+  };
   readonly tool: {
     readonly hook: (
       name: 'execute.before',
@@ -209,11 +220,20 @@ export function attachRouter(
   const dependencies = withDefaults(overrides);
 
   return Effect.gen(function* () {
-    const route = makeRouter(
+    const { route, invalidate } = makeRouter(
       dependencies,
       parseOptions(ctx.options),
       hostLog,
-      hostRequest('model.list', ctx.model.list()).pipe(Effect.map((response) => catalogFromModels(response.data))),
+      hostRequest(
+        'model.list',
+        Effect.suspend(() => ctx.model.list()),
+      ).pipe(Effect.map((response) => catalogFromModels(response.data))),
+    );
+
+    yield* ctx.event.subscribe({ types: ['model.updated', 'models-dev.refreshed'] }).pipe(
+      Stream.runForEach(() => invalidate),
+      Effect.catchCause((cause) => hostLog('warn', 'event_subscribe_failed', { error: Cause.pretty(cause) })),
+      Effect.forkScoped,
     );
 
     yield* ctx.tool.hook('execute.before', (event) => {
@@ -280,7 +300,7 @@ export function attachRouter(
 
         const { fast } = routed;
         if (target.kind === 'native') {
-          target.input.model = `${fast.providerID}/${fast.modelID}${fast.variant ? `#${fast.variant}` : ''}`;
+          target.input.model = formatModelRef(fast);
           return;
         }
 
