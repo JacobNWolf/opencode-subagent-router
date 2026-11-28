@@ -72,6 +72,34 @@ export const RoutingRunSettleSchema = Schema.Struct({
 });
 export type RoutingRunSettle = typeof RoutingRunSettleSchema.Type;
 
+export const PromptVectorInsertSchema = Schema.Struct({
+  runId: Schema.String,
+  modelName: Schema.String,
+  canonicalModel: Schema.String,
+  dims: Schema.Int,
+  vec: Schema.Uint8Array,
+});
+export type PromptVectorInsert = typeof PromptVectorInsertSchema.Type;
+
+export const SettledVectorQuerySchema = Schema.Struct({
+  modelName: Schema.String,
+  dims: Schema.Int,
+  canonicalModel: Schema.String,
+  agent: Schema.NullOr(Schema.String),
+  limit: Schema.Int,
+});
+export type SettledVectorQuery = typeof SettledVectorQuerySchema.Type;
+
+export const SettledVectorRowSchema = Schema.Struct({
+  runId: Schema.String,
+  agent: Schema.NullOr(Schema.String),
+  chosenModel: Schema.String,
+  outcome: OutcomeSchema,
+  dims: Schema.Int,
+  vec: Schema.Uint8Array,
+});
+export type SettledVectorRow = typeof SettledVectorRowSchema.Type;
+
 export const telemetryRepo = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
 
@@ -110,7 +138,38 @@ export const telemetryRepo = Effect.gen(function* () {
     `,
   });
 
-  return { insertRun, settleRun, markRetried };
+  const insertVector = SqlSchema.void({
+    Request: PromptVectorInsertSchema,
+    execute: (req) => sql`
+      INSERT OR REPLACE INTO prompt_vectors (run_id, model_name, canonical_model, dims, vec)
+      VALUES (${req.runId}, ${req.modelName}, ${req.canonicalModel}, ${req.dims}, ${req.vec})
+    `,
+  });
+
+  const findSettledVectors = SqlSchema.findAll({
+    Request: SettledVectorQuerySchema,
+    Result: SettledVectorRowSchema,
+    execute: (req) => sql`
+      SELECT
+        rr.id AS runId,
+        rr.agent AS agent,
+        pv.canonical_model AS chosenModel,
+        rr.outcome AS outcome,
+        pv.dims AS dims,
+        pv.vec AS vec
+      FROM prompt_vectors pv
+      INNER JOIN routing_runs rr ON rr.id = pv.run_id
+      WHERE pv.model_name = ${req.modelName}
+        AND pv.dims = ${req.dims}
+        AND pv.canonical_model = ${req.canonicalModel}
+        AND rr.agent IS ${req.agent}
+        AND rr.outcome IS NOT NULL
+      ORDER BY rr.created_at DESC
+      LIMIT ${req.limit}
+    `,
+  });
+
+  return { insertRun, settleRun, markRetried, insertVector, findSettledVectors };
 });
 
 export const makeTelemetryRepo = telemetryRepo;

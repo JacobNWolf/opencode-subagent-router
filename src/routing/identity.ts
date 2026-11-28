@@ -1,11 +1,13 @@
 import type { Catalog, ModelMetadata } from '@opencode-ai/models';
 import { regex } from 'arkregex';
-import { uniq } from 'es-toolkit';
+import { Match } from 'effect';
+import { compact, uniq } from 'es-toolkit';
 
-import type { CanonicalIdentity, EnabledModel } from './types';
+import type { CanonicalIdentity, EnabledModel, ModelRef } from './types';
 
 const nonAlphanumeric = regex('[^a-z0-9]+', 'g');
 const trailingDate = regex.as<string>(String.raw`[-_.](?:19|20)\d{2}(?:[-_.]?\d{2}){0,2}$`);
+const dottedVersion = regex.as<string, { flags: 'g' }>(String.raw`(\d+)\.(\d+)`, 'g');
 const idSeparator = regex('[-_.]');
 const majorVersionToken = regex.as<string, { captures: [string]; flags: 'i' }>(String.raw`^(\d+)(?:[a-z]+)?$`, 'i');
 
@@ -31,10 +33,25 @@ function directCanonicalIDs(model: EnabledModel, catalog: Catalog): Array<string
   return uniq(keys.filter((key): key is string => key !== undefined && catalog.models[key] !== undefined));
 }
 
-function prefixedCanonicalIDs(model: EnabledModel, catalog: Catalog): Array<string> {
-  const keys = [model.modelID, model.sourceID].filter((key): key is string => key !== undefined);
+function stripRouteSuffix(id: string): string {
+  const colon = id.indexOf(':');
+  return colon > 0 ? id.slice(0, colon) : id;
+}
 
-  return uniq(keys.filter((key) => catalog.models[key] !== undefined));
+function prefixedCanonicalIDs(model: EnabledModel, catalog: Catalog): Array<string> {
+  const keys = compact([model.modelID, model.sourceID]).map(stripRouteSuffix);
+
+  const exact = uniq(keys.filter((key) => catalog.models[key] !== undefined));
+  if (exact.length > 0) {
+    return exact;
+  }
+
+  return uniq(
+    keys.flatMap((key) => {
+      const normalized = key.replaceAll(dottedVersion, '$1-$2');
+      return catalog.models[normalized] === undefined ? [] : [normalized];
+    }),
+  );
 }
 
 export function normalizedName(value?: string): string | undefined {
@@ -138,6 +155,42 @@ export function lineageOf(family?: string): string | undefined {
 
 export function stripTrailingDate(value: string): string {
   return value.replace(trailingDate, '');
+}
+
+function normalizeGatewayModelID(modelID: string): string {
+  const base = stripRouteSuffix(modelID);
+  return base.startsWith('anthropic/') ? base.replaceAll(dottedVersion, '$1-$2') : base;
+}
+
+/**
+ * Normalizes a provider-qualified `ModelRef` (e.g. `openrouter/openai/gpt-6-luna#low`, `openai/gpt-6-luna#low`,
+ * `claude-agent/haiku#low`, `openrouter/anthropic/claude-haiku-4.5#low`) into a consistent canonical model key
+ * (`<lab>/<model>[#<variant>]`) so telemetry and vector escalation match across providers.
+ */
+export function canonicalModelKey(ref: ModelRef, catalog?: ReadonlyArray<EnabledModel>, modelsDev?: Catalog): string {
+  const enabled: EnabledModel = catalog?.find(
+    (model) => model.providerID === ref.providerID && model.modelID === ref.modelID,
+  ) ?? {
+    providerID: ref.providerID,
+    modelID: ref.modelID,
+    variants: new Set<string>(),
+  };
+
+  const resolved = Match.value(modelsDev).pipe(
+    Match.when(Match.defined, (metadata) => resolveCanonicalID(enabled, metadata)),
+    Match.orElse(() => undefined),
+  );
+
+  const canonical = enabled.canonical?.includes('/') ? enabled.canonical : undefined;
+  const fallback = ref.modelID.includes('/')
+    ? normalizeGatewayModelID(ref.modelID)
+    : `${ref.providerID}/${ref.modelID}`;
+  const normalized = stripTrailingDate(resolved ?? canonical ?? fallback).toLowerCase();
+
+  return Match.value(ref.variant).pipe(
+    Match.when(Match.string, (variant) => `${normalized}#${variant.toLowerCase()}`),
+    Match.orElse(() => normalized),
+  );
 }
 
 export function majorGenerationOf(canonicalID: string): number | undefined {

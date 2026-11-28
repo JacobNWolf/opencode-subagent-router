@@ -4,6 +4,7 @@ import type { Catalog, ModelMetadata } from '@opencode-ai/models';
 
 import {
   canonicalIdentityOf,
+  canonicalModelKey,
   generationKeyOf,
   majorGenerationOf,
   preservesCapabilities,
@@ -75,13 +76,21 @@ describe('resolveCanonicalID', () => {
     );
   });
 
-  test('resolves canonically prefixed gateway IDs', () => {
-    expect(
-      resolveCanonicalID(
-        enabled('openrouter', 'openai/gpt-6-luna'),
-        catalog([metadata('openai/gpt-6-luna', 'gpt-luna')]),
-      ),
-    ).toBe('openai/gpt-6-luna');
+  test('resolves canonically prefixed gateway IDs including OpenRouter dotted versions and route suffixes', () => {
+    const models = catalog([
+      metadata('openai/gpt-6-luna', 'gpt-luna'),
+      metadata('openai/gpt-4.1-mini', 'gpt-mini'),
+      metadata('anthropic/claude-haiku-4-5', 'claude-haiku'),
+    ]);
+    expect(resolveCanonicalID(enabled('openrouter', 'openai/gpt-6-luna'), models)).toBe('openai/gpt-6-luna');
+    expect(resolveCanonicalID(enabled('openrouter', 'openai/gpt-6-luna:free'), models)).toBe('openai/gpt-6-luna');
+    expect(resolveCanonicalID(enabled('openrouter', 'openai/gpt-4.1-mini'), models)).toBe('openai/gpt-4.1-mini');
+    expect(resolveCanonicalID(enabled('openrouter', 'anthropic/claude-haiku-4.5'), models)).toBe(
+      'anthropic/claude-haiku-4-5',
+    );
+    expect(resolveCanonicalID(enabled('openrouter', 'anthropic/claude-haiku-4.5:nitro'), models)).toBe(
+      'anthropic/claude-haiku-4-5',
+    );
   });
 
   test('resolves a unique exact fingerprint', () => {
@@ -167,6 +176,70 @@ describe('resolveCanonicalID', () => {
     expect(resolveCanonicalID(claudeAgent('mystery', 'Mystery 1'), models)).toBeUndefined();
     expect(resolveCanonicalID(claudeAgent('unnamed'), models)).toBeUndefined();
     expect(resolveCanonicalID(enabled('claude-agent', 'claude-sonnet-5'), models)).toBe('anthropic/claude-sonnet-5');
+  });
+
+  test('normalizes canonicalModelKey consistently across OpenAI, OpenRouter, Anthropic, and Claude Agent', () => {
+    const models = catalog([
+      metadata('openai/gpt-6-luna', 'gpt-luna', { name: 'GPT-6 Luna' }),
+      metadata('openai/gpt-4.1-mini', 'gpt-mini', { name: 'GPT-4.1 Mini' }),
+      metadata('anthropic/claude-haiku-4-5', 'claude-haiku', { name: 'Claude Haiku 4.5 (latest)' }),
+      metadata('anthropic/claude-haiku-4-5-20251001', 'claude-haiku', { name: 'Claude Haiku 4.5' }),
+    ]);
+    const enabledList = [
+      enabled('openai', 'gpt-6-luna'),
+      enabled('openrouter', 'openai/gpt-6-luna'),
+      enabled('openrouter', 'openai/gpt-6-luna:free'),
+      claudeAgent('haiku', 'Haiku 4.5'),
+      enabled('openrouter', 'anthropic/claude-haiku-4.5'),
+      enabled('anthropic', 'claude-haiku-4-5'),
+      enabled('gateway', 'custom-haiku', { canonical: 'anthropic/claude-haiku-4-5' }),
+    ];
+
+    // OpenAI official <-> OpenRouter OpenAI (with and without modelsDev)
+    expect(
+      canonicalModelKey({ providerID: 'openai', modelID: 'gpt-6-luna', variant: 'low' }, enabledList, models),
+    ).toBe('openai/gpt-6-luna#low');
+    expect(
+      canonicalModelKey(
+        { providerID: 'openrouter', modelID: 'openai/gpt-6-luna', variant: 'low' },
+        enabledList,
+        models,
+      ),
+    ).toBe('openai/gpt-6-luna#low');
+    expect(
+      canonicalModelKey(
+        { providerID: 'openrouter', modelID: 'openai/gpt-6-luna:free', variant: 'low' },
+        enabledList,
+        models,
+      ),
+    ).toBe('openai/gpt-6-luna#low');
+    expect(canonicalModelKey({ providerID: 'openrouter', modelID: 'openai/gpt-6-luna', variant: 'low' })).toBe(
+      'openai/gpt-6-luna#low',
+    );
+    expect(canonicalModelKey({ providerID: 'openai', modelID: 'gpt-6-luna', variant: 'low' })).toBe(
+      'openai/gpt-6-luna#low',
+    );
+
+    // Claude Agent <-> OpenRouter Anthropic <-> Anthropic direct (including dated ID stripping)
+    expect(
+      canonicalModelKey({ providerID: 'claude-agent', modelID: 'haiku', variant: 'low' }, enabledList, models),
+    ).toBe('anthropic/claude-haiku-4-5#low');
+    expect(
+      canonicalModelKey(
+        { providerID: 'openrouter', modelID: 'anthropic/claude-haiku-4.5', variant: 'low' },
+        enabledList,
+        models,
+      ),
+    ).toBe('anthropic/claude-haiku-4-5#low');
+    expect(
+      canonicalModelKey({ providerID: 'anthropic', modelID: 'claude-haiku-4-5', variant: 'low' }, enabledList, models),
+    ).toBe('anthropic/claude-haiku-4-5#low');
+    expect(canonicalModelKey({ providerID: 'openrouter', modelID: 'anthropic/claude-haiku-4.5', variant: 'low' })).toBe(
+      'anthropic/claude-haiku-4-5#low',
+    );
+    expect(canonicalModelKey({ providerID: 'gateway', modelID: 'custom-haiku' }, enabledList)).toBe(
+      'anthropic/claude-haiku-4-5',
+    );
   });
 });
 

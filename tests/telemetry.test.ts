@@ -455,6 +455,7 @@ describe('telemetry tracker reducer', () => {
         noopTelemetryTracker.recordChildEvent({ type: 'session.step.ended', childSession: 'c' }),
         noopTelemetryTracker.forgetChildSession('c'),
         noopTelemetryTracker.recordEnd({ id: 'call_noop', status: 'completed', childSession: undefined }),
+        noopTelemetryTracker.checkEscalation({ chosenModel: 'c', agent: 'explore', prompt: 'noop' }),
       ]),
     );
   });

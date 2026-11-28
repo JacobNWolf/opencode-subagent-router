@@ -1,7 +1,7 @@
 import type { Modality, ModelCost } from '@opencode-ai/models';
 import type { Model } from '@opencode/schema/model';
 import { Option, Schema } from 'effect';
-import { compact as compactArray, partition } from 'es-toolkit';
+import { compact as compactArray, isPlainObject, partition } from 'es-toolkit';
 
 import { compact } from './compact';
 import { parseModelSpec } from './instructions';
@@ -12,6 +12,20 @@ export type RoutingMode = 'hybrid' | 'parent' | 'classifier';
 
 export type EvaluatorConfig = 'lowest' | 'none' | ModelRef;
 
+export type VectorBackend = 'model2vec' | 'ngram';
+
+export type VectorsConfig = {
+  readonly enabled: boolean;
+  readonly backend: VectorBackend;
+  readonly model: string;
+};
+
+export const DEFAULT_VECTORS_CONFIG: VectorsConfig = {
+  enabled: false,
+  backend: 'model2vec',
+  model: 'minishlab/potion-base-2M',
+};
+
 export type RouterOptions = {
   readonly mode: RoutingMode;
   readonly evaluator: EvaluatorConfig;
@@ -20,6 +34,7 @@ export type RouterOptions = {
   readonly routes: ReadonlyArray<Route>;
   readonly telemetry: boolean;
   readonly telemetryPath?: string;
+  readonly vectors: VectorsConfig;
 };
 
 type SourceModel = {
@@ -90,6 +105,19 @@ const decodeConfidence = Schema.decodeUnknownOption(Probability);
 const decodeRoute = Schema.decodeUnknownOption(RouteSchema);
 const decodeTelemetry = Schema.decodeUnknownOption(Schema.Boolean);
 const decodeTelemetryPath = Schema.decodeUnknownOption(NonEmptyTrimmedString);
+const decodeVectorBackend = Schema.decodeUnknownOption(Schema.Literals(['model2vec', 'ngram']));
+
+function parseVectorsConfig(raw: unknown): VectorsConfig {
+  if (!isPlainObject(raw)) {
+    return DEFAULT_VECTORS_CONFIG;
+  }
+
+  return {
+    enabled: Option.getOrElse(decodeTelemetry(raw.enabled), () => DEFAULT_VECTORS_CONFIG.enabled),
+    backend: Option.getOrElse(decodeVectorBackend(raw.backend), () => DEFAULT_VECTORS_CONFIG.backend),
+    model: Option.getOrElse(decodeTelemetryPath(raw.model), () => DEFAULT_VECTORS_CONFIG.model),
+  };
+}
 
 function decodeEvaluator(raw: unknown): Option.Option<EvaluatorConfig> {
   if (typeof raw === 'string') {
@@ -106,6 +134,7 @@ export type RawRouterOptions = {
   readonly routes?: unknown;
   readonly telemetry?: unknown;
   readonly telemetryPath?: unknown;
+  readonly vectors?: unknown;
 };
 
 export function parseOptions(options?: RawRouterOptions): RouterOptions {
@@ -121,6 +150,7 @@ export function parseOptions(options?: RawRouterOptions): RouterOptions {
     confidenceMin: Option.getOrElse(decodeConfidence(options?.confidenceMin), () => 0.6),
     routes,
     telemetry: Option.getOrElse(decodeTelemetry(options?.telemetry), () => true),
+    vectors: parseVectorsConfig(options?.vectors),
   };
 
   return telemetryPath === undefined ? base : { ...base, telemetryPath };

@@ -30,4 +30,17 @@ export const telemetryMigrations = Migrator.fromRecord({
     yield* sql`CREATE INDEX IF NOT EXISTS idx_runs_model_outcome ON routing_runs(chosen_model, outcome)`;
     yield* sql`CREATE INDEX IF NOT EXISTS idx_runs_parent_session ON routing_runs(parent_session, created_at)`;
   }),
+  '0002_create_prompt_vectors': Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    yield* sql`
+      CREATE TABLE IF NOT EXISTS prompt_vectors (
+        run_id          TEXT PRIMARY KEY REFERENCES routing_runs(id) ON DELETE CASCADE,
+        model_name      TEXT NOT NULL,
+        canonical_model TEXT NOT NULL,
+        dims            INTEGER NOT NULL,
+        vec             BLOB NOT NULL
+      )
+    `;
+    yield* sql`CREATE INDEX IF NOT EXISTS idx_vectors_lookup ON prompt_vectors(model_name, canonical_model)`;
+  }),
 });
