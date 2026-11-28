@@ -68,7 +68,6 @@ describe('catalogFromModelsJson', () => {
       'gpt-6.1-sol': minimal,
     });
     const emptyProvider = provider('empty', {});
-    delete (emptyProvider as { models?: unknown }).models;
 
     const catalog = catalogFromModelsJson({
       keln: gatewayProvider,
@@ -92,6 +91,16 @@ describe('catalogFromModelsJson', () => {
       type: 'decision',
     });
     expect(catalog.providers.openai).toBe(openaiProvider);
+  });
+
+  test('rejects invalid provider or model maps', () => {
+    const missingModels = provider('broken', {});
+    delete (missingModels as { models?: unknown }).models;
+    expect(() => catalogFromModelsJson({ broken: missingModels })).toThrow('Invalid provider entry');
+
+    const badModel = provider('broken', {});
+    Object.assign(badModel.models, { 'gpt-6': null });
+    expect(() => catalogFromModelsJson({ broken: badModel })).toThrow('Invalid model entry');
   });
 
   test('does not let gateway entries overwrite already-indexed canonical models', () => {
@@ -140,20 +149,27 @@ describe('loadModelMetadata', () => {
   test('falls back to live data or the package snapshot when local cache is missing or invalid', async () => {
     const missingDir = mkdtempSync(join(tmpdir(), 'opencode-missing-'));
     const emptyDir = mkdtempSync(join(tmpdir(), 'opencode-empty-'));
+    const malformedDir = mkdtempSync(join(tmpdir(), 'opencode-malformed-'));
+    const emptyModelsDir = mkdtempSync(join(tmpdir(), 'opencode-empty-models-'));
     mkdirSync(join(emptyDir, 'opencode'));
+    mkdirSync(join(malformedDir, 'opencode'));
+    mkdirSync(join(emptyModelsDir, 'opencode'));
     writeFileSync(join(emptyDir, 'opencode', 'models.json'), '{}');
+    writeFileSync(join(malformedDir, 'opencode', 'models.json'), JSON.stringify({ openai: { id: 'openai' } }));
+    writeFileSync(join(emptyModelsDir, 'opencode', 'models.json'), JSON.stringify({ openai: provider('openai', {}) }));
 
     try {
-      const fromMissing = await Effect.runPromise(loadModelMetadata(1, { XDG_CACHE_HOME: missingDir }));
-      expect(typeof fromMissing.models).toBe('object');
-      expect(typeof fromMissing.providers).toBe('object');
-
-      const fromEmpty = await Effect.runPromise(loadModelMetadata(1, { XDG_CACHE_HOME: emptyDir }));
-      expect(typeof fromEmpty.models).toBe('object');
-      expect(typeof fromEmpty.providers).toBe('object');
+      for (const dir of [missingDir, emptyDir, malformedDir, emptyModelsDir]) {
+        const catalog = await Effect.runPromise(loadModelMetadata(1, { XDG_CACHE_HOME: dir }));
+        expect(typeof catalog.models).toBe('object');
+        expect(typeof catalog.providers).toBe('object');
+        expect(Object.keys(catalog.models).length).toBeGreaterThan(0);
+      }
     } finally {
       rmSync(missingDir, { recursive: true });
       rmSync(emptyDir, { recursive: true });
+      rmSync(malformedDir, { recursive: true });
+      rmSync(emptyModelsDir, { recursive: true });
     }
   });
 });

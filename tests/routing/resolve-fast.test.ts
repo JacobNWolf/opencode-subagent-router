@@ -1002,11 +1002,39 @@ describe('resolveFast', () => {
       reason: 'same_generation_cheaper',
     });
 
-    // Without a base model present, a service-tier variant stays usable and excludes itself from legacy sibling fallback.
-    const onlyFlex = enabled.filter((model) => model.modelID === 'gpt-6.1-sol' || model.modelID === 'gpt-6-luna-flex');
+    // Without a base model present on the same provider, a service-tier variant stays usable even if another provider has the base.
+    const onlyFlex = [
+      ...enabled.filter((model) => model.modelID === 'gpt-6.1-sol' || model.modelID === 'gpt-6-luna-flex'),
+      enabledModel('openrouter', 'openai/gpt-6-luna', baseSchedule(0.1, 0.5), {
+        family: 'gpt-luna',
+        canonical: 'openai/gpt-6-luna',
+      }),
+    ];
     expect(
       resolveFast({ providerID: 'openai', modelID: 'gpt-6.1-sol', variant: 'high' }, onlyFlex, { modelsDev }),
     ).toEqual({ providerID: 'openai', modelID: 'gpt-6-luna-flex', variant: 'low' });
+
+    // An ineligible same-provider base model still suppresses its service-tier variant.
+    const withIneligibleBase = [
+      enabledModel('openai', 'gpt-6.1-sol', baseSchedule(2, 10), {
+        family: 'gpt-sol',
+        canonical: 'openai/gpt-6.1-sol',
+      }),
+      enabledModel('openai', 'gpt-6-luna', baseSchedule(0.1, 0.5), {
+        family: 'gpt-luna',
+        canonical: 'openai/gpt-6-luna',
+        capabilities: { ...capabilities, toolCall: false },
+      }),
+      enabledModel('openai', 'gpt-6-luna-flex', baseSchedule(0.05, 0.25), {
+        family: 'gpt-luna',
+        canonical: 'openai/gpt-6-luna',
+      }),
+    ];
+    expect(
+      resolveFast({ providerID: 'openai', modelID: 'gpt-6.1-sol', variant: 'high' }, withIneligibleBase, {
+        modelsDev,
+      }),
+    ).toEqual({ providerID: 'openai', modelID: 'gpt-6.1-sol', variant: 'low' });
 
     const legacyFlexOnly = enabled.filter(
       (model) => model.modelID === 'gpt-6.1-sol' || model.modelID === 'gpt-6.1-sol-flex',

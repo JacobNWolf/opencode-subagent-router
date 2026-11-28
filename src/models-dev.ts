@@ -27,7 +27,15 @@ type CachedModel = Model & { readonly canonical_model_id?: string | undefined };
 export function catalogFromModelsJson(providers: Readonly<Record<string, Provider>>): Catalog {
   const models: Record<string, ModelMetadata> = {};
   for (const [providerID, provider] of Object.entries(providers)) {
-    for (const [modelID, model] of Object.entries(provider.models ?? {})) {
+    if (!isPlainObject(provider) || !isPlainObject(provider.models)) {
+      throw new Error(`Invalid provider entry in models.json: ${providerID}`);
+    }
+
+    for (const [modelID, model] of Object.entries(provider.models)) {
+      if (!isPlainObject(model)) {
+        throw new Error(`Invalid model entry in models.json: ${providerID}/${modelID}`);
+      }
+
       const cached = model as CachedModel;
       const providerModelID = `${providerID}/${modelID}`;
       const id = cached.canonical_model_id ?? providerModelID;
@@ -62,7 +70,12 @@ const loadOpenCodeCache = (
         throw new Error('Invalid OpenCode models.json cache');
       }
 
-      return catalogFromModelsJson(parsed);
+      const catalog = catalogFromModelsJson(parsed);
+      if (isEmptyObject(catalog.models)) {
+        throw new Error('Empty OpenCode models.json cache');
+      }
+
+      return catalog;
     },
     catch: modelMetadataLoadError,
   });

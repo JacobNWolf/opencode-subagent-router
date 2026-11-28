@@ -353,23 +353,25 @@ function candidateSkip(parent: ResolvedProfile, candidate: ModelProfile, parentR
   return undefined;
 }
 
-function isServiceTierAlias(profile: ModelProfile, pool: ReadonlyArray<ModelProfile>): boolean {
+function isServiceTierAlias(profile: ModelProfile, profiles: ReadonlyArray<ModelProfile>): boolean {
   const hasSuffix = SERVICE_TIER_SUFFIX.test(profile.enabled.modelID);
   const { speedBase } = profile.enabled;
   if (!hasSuffix && speedBase === undefined) {
     return false;
   }
 
-  return pool.some((other) => {
-    if (other === profile || SERVICE_TIER_SUFFIX.test(other.enabled.modelID) || other.enabled.speedBase !== undefined) {
+  return profiles.some((other) => {
+    if (
+      other === profile ||
+      other.enabled.providerID !== profile.enabled.providerID ||
+      SERVICE_TIER_SUFFIX.test(other.enabled.modelID) ||
+      other.enabled.speedBase !== undefined
+    ) {
       return false;
     }
     const matchesCanonical =
       hasSuffix && profile.canonical !== undefined && other.canonical?.id === profile.canonical.id;
-    const matchesSpeedBase =
-      speedBase !== undefined &&
-      other.enabled.providerID === profile.enabled.providerID &&
-      other.enabled.modelID === speedBase;
+    const matchesSpeedBase = speedBase !== undefined && other.enabled.modelID === speedBase;
     return matchesCanonical || matchesSpeedBase;
   });
 }
@@ -422,8 +424,7 @@ function resolveCrossModel(
       isResolvedProfile(candidate),
   );
 
-  const pool = [parent, ...eligible];
-  const baseEligible = eligible.filter((candidate) => !isServiceTierAlias(candidate, pool));
+  const baseEligible = eligible.filter((candidate) => !isServiceTierAlias(candidate, profiles));
   const currentPool = [parent, ...baseEligible];
   const current = baseEligible.filter(
     (candidate) => !isSuperseded(candidate, currentPool, parent.enabled.limits.context),
@@ -435,7 +436,7 @@ function resolveCrossModel(
     const excluded = profiles.filter(
       (profile) =>
         candidateSkip(parent, profile, parentRef) === 'capabilities' ||
-        isServiceTierAlias(profile, pool) ||
+        isServiceTierAlias(profile, profiles) ||
         (isResolvedProfile(profile) && baseEligible.includes(profile) && !current.includes(profile)),
     );
     const legacyModels = enabledModels.filter(
