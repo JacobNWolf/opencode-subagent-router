@@ -62,6 +62,9 @@ describe('buildEvalPrompt', () => {
     expect(prompt).toContain('  0: openai/gpt-6-luna#low (lookup)');
     expect(prompt).toContain('  1: openai/gpt-6.1-terra#low (bounded)');
     expect(prompt).toContain('  2: openai/gpt-6.1-sol#low (focused)');
+    expect(prompt).toContain(
+      '"kind": <"search"|"research"|"mechanical"|"review"|"implementation"|"architecture"|"diagnosis">',
+    );
     expect(prompt).toContain('Subagent: explore');
     expect(prompt).toContain(`Prompt:\n${'x'.repeat(2000)}`);
     expect(prompt).not.toContain('x'.repeat(2001));

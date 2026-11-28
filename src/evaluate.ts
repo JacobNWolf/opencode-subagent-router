@@ -82,7 +82,7 @@ export function buildEvalPrompt(
     'Rules:',
     '- Prefer "keep" for architecture, subtle root-cause debugging, race conditions, security, or when uncertain.',
     '- Do NOT force complex multi-file research onto rung 0; use a higher rung or "keep" when synthesis is required.',
-    '- Reply with ONLY a JSON object: {"choice": <index|"keep">, "confidence": <0..1>, "kind": "<category>"}',
+    `- Reply with ONLY a JSON object: {"choice": <index|"keep">, "confidence": <0..1>, "kind": <${EVAL_KINDS.map((kind) => `"${kind}"`).join('|')}>}`,
     '',
     `Subagent: ${task.agent ?? 'unknown'}`,
     `Prompt:\n${task.prompt.slice(0, 2000)}`,
