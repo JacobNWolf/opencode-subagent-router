@@ -110,7 +110,9 @@ works. The last matching route wins. Omitting `parent.variant` matches every var
 
 ## Contributing
 
-Issues and PRs are welcome. CI runs these same checks:
+Issues and PRs are welcome. For user-facing changes, run `bun run changeset` and commit the generated release note with your PR. See [the release guide](.changeset/README.md) for choosing a version bump and preparing a release through the existing tag-triggered npm staged-publishing workflow.
+
+CI runs these same checks:
 
 ```bash
 bun install
