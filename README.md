@@ -6,9 +6,9 @@ Route simple OpenCode subagent tasks onto a faster, cheaper model. Hard work sta
 
 OpenCode is a fantastic tool, with one flaw: Subagents [inherit the calling agent's model](https://opencode.ai/docs/agents/#model) unless you pin one. This leads to unnecessarily expensive and slow sessions. Why does a frontier, high-reasoning model like Astra or Fable need to run a grep command or query a MCP for documentation? Pinning a cheap model on every subagent is too coarse: the same `@general` does both.
 
-This plugin classifies each **direct child** task with [TypeSafe Jev](https://openrouter.ai/typesafe/jev-1.13) and downgrades only when the work looks cheap **and** a fast target exists. Ambiguous, low-confidence, and high-reasoning tasks keep the parent.
+This plugin injects a capability-labeled downgrade ladder into root sessions via OpenCode V2's keyed instructions API so the parent model can pick a cheaper subagent model directly. When a **direct child** call omits `model`, a stateless fallback evaluator runs on the lowest model in the parent's same generation via OpenCode's native `experimental.generate.text` API and downgrades only when the work looks cheap **and** a fast target exists. Ambiguous, low-confidence, and high-reasoning tasks keep the parent.
 
-It never upgrades a model, never overrides a subagent that already has an explicit model or variant, and does not route nested subagents. Missing credentials, timeouts, and API errors fail open to the inherited parent model.
+It never upgrades a model, never overrides a subagent that already has an explicit valid model or variant, and does not route nested subagents. Timeouts and provider errors fail open to the inherited parent model.
 
 ## Install
 
@@ -47,9 +47,9 @@ Alternatively, add it to `opencode.json` manually:
 }
 ```
 
-Jev runs on OpenRouter. The router reads `OPENROUTER_API_KEY`, then `$XDG_DATA_HOME/opencode/auth.json` (or `~/.local/share/opencode/auth.json`) for `openrouter.key`.
+No separate API key or third-party classifier service is required — the fallback evaluator runs through OpenCode's already-authenticated provider.
 
-Every outcome is logged under the `jev-router` service in the OpenCode server log.
+Every outcome is logged under the `subagent-router` service in the OpenCode server log.
 
 The router fills the `subagent` tool's `model` before the child session starts. It skips follow-ups to an existing subagent and tasks whose call or agent already sets a model.
 
@@ -71,12 +71,9 @@ Cross-model selection stays on the same enabled OpenCode provider. It infers lab
 
 A Models.dev network failure uses the package snapshot. If metadata is missing entirely, the router falls back to same-model `low` and the older exact-family rule.
 
-Jev is only called after a fast target exists. Higher reasoning scores pick a more capable rung, except read-only
-research, which starts at the cheapest rung. Search, mechanical
-edits, review, and bounded implementation can downgrade. Architecture, diagnosis, and anything that needs deep reasoning
-stay on the parent.
+The fallback evaluator is only called when the parent omits a model and a fast target exists. Search, read-only research, mechanical edits, review, and bounded implementation can downgrade to a matching rung. Architecture, diagnosis, low-confidence results, and anything that needs deep reasoning stay on the parent.
 
-Optional overrides remain the escape hatch when metadata is incomplete:
+Optional settings and route overrides remain the escape hatch when metadata is incomplete:
 
 ```json
 {
@@ -84,8 +81,10 @@ Optional overrides remain the escape hatch when metadata is incomplete:
     {
       "package": "@jacobwolf/opencode-subagent-router",
       "options": {
-        "timeoutMs": 2000,
-        "confidenceMin": 0.5,
+        "mode": "hybrid",
+        "evaluator": "lowest",
+        "timeoutMs": 3000,
+        "confidenceMin": 0.6,
         "routes": [
           {
             "parent": {
@@ -101,8 +100,9 @@ Optional overrides remain the escape hatch when metadata is incomplete:
 }
 ```
 
-Routes use `provider/model` identifiers. `fast` is one target, or a ladder ordered cheapest first; a single object still
-works. The last matching route wins. Omitting `parent.variant` matches every variant of that parent model.
+- `mode`: `"hybrid"` (default — parent instructions + fallback evaluator), `"parent"` (instructions + validation only), or `"classifier"` (fallback evaluator only).
+- `evaluator`: `"lowest"` (default — uses the cheapest rung on the ladder), `"none"` (disables the fallback evaluator), or an explicit model spec such as `"openai/gpt-6-luna#low"`.
+- Routes use `provider/model` identifiers. `fast` is one target, or a ladder ordered cheapest first; a single object still works. The last matching route wins. Omitting `parent.variant` matches every variant of that parent model.
 
 ## Contributing
 

@@ -1,14 +1,15 @@
 import { describe, expect, test } from 'bun:test';
 
+import { Model } from '@opencode/plugin/effect';
 import type { Plugin as V2 } from '@opencode/plugin/effect';
 import { Deferred, Effect, Queue, Stream } from 'effect';
 
+import type { EvalResult } from '../src/evaluate';
 import plugin from '../src/index';
 import type { RouterHostContext } from '../src/index';
 import { INSTRUCTION_KEY } from '../src/instructions';
-import type { JevAnswers } from '../src/jev';
 import type { CatalogModel } from '../src/runtime';
-import { cheapAnswers, opus, parentCaller, setupPlugin, sonnet } from './plugin-fixture';
+import { cheapEval, opus, parentCaller, setupPlugin, sonnet } from './plugin-fixture';
 import type { CallerSession } from './plugin-fixture';
 
 type Assert<T extends true> = T;
@@ -22,7 +23,7 @@ type TaskInput = {
   sessionID?: string;
 };
 
-const hardAnswers: JevAnswers = { ...cheapAnswers, kind: { type: 'choice', choice: 'diagnosis', confidence: 1 } };
+const hardEval: EvalResult = { ...cheapEval, choice: 'keep', kind: 'diagnosis' };
 const task = (overrides: TaskInput = {}): TaskInput => ({ agent: 'explore', prompt: 'find files', ...overrides });
 
 describe('subagent routing', () => {
@@ -33,7 +34,7 @@ describe('subagent routing', () => {
   });
 
   test('ignores other tools, follow-ups, and pinned models', async () => {
-    const fixture = await setupPlugin({ key: 'key', models: [opus, sonnet] });
+    const fixture = await setupPlugin({ models: [opus, sonnet] });
     expect(await fixture.run('read', { filePath: 'x' })).toEqual({ filePath: 'x' });
     expect(await fixture.run('subagent', { malformed: true })).toEqual({ malformed: true });
     expect(fixture.logs).toEqual([]);
@@ -46,14 +47,14 @@ describe('subagent routing', () => {
     );
     expect(fixture.logs.at(-1)).toBe('pinned_model');
 
-    const agentPinned = await setupPlugin({ key: 'key', agentModel: { providerID: 'claude-agent', id: 'sonnet' } });
+    const agentPinned = await setupPlugin({ agentModel: { providerID: 'claude-agent', id: 'sonnet' } });
     expect(await agentPinned.run('subagent', task())).toEqual(task());
     expect(agentPinned.logs.at(-1)).toBe('pinned_model');
-    expect(fixture.asked).toEqual([]);
+    expect(fixture.generated).toEqual([]);
   });
 
   test('validates parent-chosen models and strips invalid ones', async () => {
-    const fixture = await setupPlugin({ key: 'key', models: [opus, sonnet] });
+    const fixture = await setupPlugin({ models: [opus, sonnet] });
 
     expect(await fixture.run('subagent', task({ model: 'claude-agent/opus#high' }))).toEqual(
       task({ model: 'claude-agent/opus#high' }),
@@ -67,13 +68,13 @@ describe('subagent routing', () => {
 
     expect(await fixture.run('subagent', task({ model: 'claude-agent/nonexistent' }))).toEqual(task());
     expect(fixture.logs.at(-1)).toBe('invalid_parent_model');
-    expect(fixture.asked).toEqual([]);
+    expect(fixture.generated).toEqual([]);
 
-    const emptyCatalog = await setupPlugin({ key: 'key', models: [] });
+    const emptyCatalog = await setupPlugin({ models: [] });
     expect(await emptyCatalog.run('subagent', task({ model: 'claude-agent/sonnet' }))).toEqual(task());
     expect(emptyCatalog.logs.at(-1)).toBe('invalid_parent_model');
 
-    const unavailableCatalog = await setupPlugin({ key: 'key', modelsFail: true });
+    const unavailableCatalog = await setupPlugin({ modelsFail: true });
     expect(await unavailableCatalog.run('subagent', task({ model: 'claude-agent/sonnet' }))).toEqual(
       task({ model: 'claude-agent/sonnet' }),
     );
@@ -81,35 +82,46 @@ describe('subagent routing', () => {
     expect(unavailableCatalog.logs.at(-1)).toBe('pinned_model');
   });
 
-  test('skips fallback classifier when mode is parent and model is omitted', async () => {
-    const fixture = await setupPlugin({ key: 'key', options: { mode: 'parent' } });
-    expect(await fixture.run('subagent', task())).toEqual(task());
-    expect(fixture.logs.at(-1)).toBe('parent_omitted');
-    expect(fixture.asked).toEqual([]);
+  test('skips fallback evaluator when mode is parent or evaluator is none', async () => {
+    const parentMode = await setupPlugin({ options: { mode: 'parent' } });
+    expect(await parentMode.run('subagent', task())).toEqual(task());
+    expect(parentMode.logs.at(-1)).toBe('parent_omitted');
+    expect(parentMode.generated).toEqual([]);
+
+    const disabled = await setupPlugin({ options: { evaluator: 'none' } });
+    expect(await disabled.run('subagent', task())).toEqual(task());
+    expect(disabled.logs.at(-1)).toBe('evaluator_disabled');
+    expect(disabled.generated).toEqual([]);
   });
 
   test('skips nested callers and callers without a model', async () => {
-    const nested = await setupPlugin({ key: 'key', caller: { parentID: 'root', ...parentCaller } });
+    const nested = await setupPlugin({ caller: { parentID: 'root', ...parentCaller } });
     await nested.run('subagent', task());
     expect(nested.logs.at(-1)).toBe('not_primary_child');
 
-    const unknown = await setupPlugin({ key: 'key', caller: {} });
+    const unknown = await setupPlugin({ caller: {} });
     await unknown.run('subagent', task());
     expect(unknown.logs.at(-1)).toBe('parent_model_unavailable');
   });
 
-  test('sets the fast model and variant for cheap work', async () => {
-    const fixture = await setupPlugin({ key: 'key', options: { timeoutMs: 321 } });
+  test('sets the fast model and variant for cheap work using lowest rung as evaluator', async () => {
+    const fixture = await setupPlugin({ options: { timeoutMs: 321 } });
     expect(await fixture.run('subagent', task())).toEqual(task({ model: 'claude-agent/opus#low' }));
-    expect(fixture.asked).toEqual([
-      { apiKey: 'key', state: { subagent_type: 'explore', prompt: 'find files' }, timeoutMs: 321 },
-    ]);
+    expect(fixture.generated).toHaveLength(1);
+    expect(fixture.generated[0]?.model).toEqual(Model.Ref.parse('claude-agent/opus#low'));
+    expect(fixture.generated[0]?.prompt).toContain('Subagent: explore');
+    expect(fixture.generated[0]?.prompt).toContain('find files');
     expect(fixture.logs.at(-1)).toBe('cheap_task');
+  });
+
+  test('uses an explicit evaluator model when configured', async () => {
+    const fixture = await setupPlugin({ options: { evaluator: 'claude-agent/sonnet#low' } });
+    expect(await fixture.run('subagent', task())).toEqual(task({ model: 'claude-agent/opus#low' }));
+    expect(fixture.generated[0]?.model).toEqual(Model.Ref.parse('claude-agent/sonnet#low'));
   });
 
   test('writes a target without a variant from an explicit route', async () => {
     const fixture = await setupPlugin({
-      key: 'key',
       caller: { model: { providerID: 'claude-agent', id: 'opus' } },
       options: { routes: [{ parent: { model: 'claude-agent/opus' }, fast: { model: 'claude-agent/sonnet' } }] },
     });
@@ -117,34 +129,34 @@ describe('subagent routing', () => {
   });
 
   test('keeps the parent for hard work or without a target', async () => {
-    const hard = await setupPlugin({ key: 'key', answers: hardAnswers });
+    const hard = await setupPlugin({ evaluation: hardEval });
     expect(await hard.run('subagent', task())).toEqual(task());
     expect(hard.logs.at(-1)).toBe('hard_task');
 
-    const noTarget = await setupPlugin({ key: 'key', caller: { model: { providerID: 'claude-agent', id: 'opus' } } });
+    const noTarget = await setupPlugin({ caller: { model: { providerID: 'claude-agent', id: 'opus' } } });
     expect(await noTarget.run('subagent', task())).toEqual(task());
     expect(noTarget.logs.at(-1)).toBe('no_fast_target');
   });
 
-  test('fails open on OpenCode and classifier errors', async () => {
-    const session = await setupPlugin({ key: 'key', sessionFails: true });
+  test('fails open on OpenCode and evaluator errors', async () => {
+    const session = await setupPlugin({ sessionFails: true });
     expect(await session.run('subagent', task())).toEqual(task());
     expect(session.logs.at(-1)).toBe('routing_failed');
 
-    const catalog = await setupPlugin({ key: 'key', modelsFail: true });
+    const catalog = await setupPlugin({ modelsFail: true });
     expect(await catalog.run('subagent', task())).toEqual(task());
     expect(catalog.logs).toContain('catalog_load_failed');
 
-    const metadata = await setupPlugin({ key: 'key', metadataFails: true });
+    const metadata = await setupPlugin({ metadataFails: true });
     await metadata.run('subagent', task());
     expect(metadata.logs).toContain('model_metadata_load_failed');
 
-    const classifier = await setupPlugin({ key: 'key', askFails: true });
-    expect(await classifier.run('subagent', task())).toEqual(task());
-    expect(classifier.logs.at(-1)).toBe('routing_failed');
+    const evaluator = await setupPlugin({ generateFails: true });
+    expect(await evaluator.run('subagent', task())).toEqual(task());
+    expect(evaluator.logs.at(-1)).toBe('routing_failed');
   });
 
-  test('picks the middle rung of an explicit route ladder', async () => {
+  test('picks the chosen rung of an explicit route ladder', async () => {
     const routes = [
       {
         parent: { model: 'claude-agent/opus' },
@@ -154,12 +166,12 @@ describe('subagent routing', () => {
         ],
       },
     ];
-    const { run } = await setupPlugin({
-      key: 'key',
+    const { run, generated } = await setupPlugin({
       options: { routes },
-      answers: { ...cheapAnswers, reasoning: { type: 'score', score: 1, confidence: 1 } },
+      evaluation: { choice: 1, confidence: 0.9, kind: 'implementation' },
     });
     expect((await run('subagent', task())).model).toBe('claude-agent/sonnet#low');
+    expect(generated[0]?.model).toEqual(Model.Ref.parse('claude-agent/haiku#low'));
   });
 
   test('invalidates cached catalog and metadata on model refresh events', async () => {
@@ -169,7 +181,6 @@ describe('subagent routing', () => {
     let currentModels: ReadonlyArray<CatalogModel> = [{ ...opus, variants: [{ id: 'high' }] }];
 
     const fixture = await setupPlugin({
-      key: 'key',
       events: Stream.fromQueue(queue),
       loadModels: () => {
         modelLoads += 1;
@@ -204,7 +215,6 @@ describe('subagent routing', () => {
 
   test('logs when the event stream fails', async () => {
     const fixture = await setupPlugin({
-      key: 'key',
       events: Stream.fail(new Error('stream down')),
     });
     try {
@@ -224,7 +234,6 @@ describe('subagent routing', () => {
     let currentCaller: CallerSession = parentCaller;
 
     const fixture = await setupPlugin({
-      key: 'key',
       events,
       getCaller: () => currentCaller,
     });
@@ -265,25 +274,24 @@ describe('subagent routing', () => {
   });
 
   test('skips instruction sync in classifier mode, for nested sessions, or without a model, and fails open on errors', async () => {
-    const classifier = await setupPlugin({ key: 'key', options: { mode: 'classifier' } });
+    const classifier = await setupPlugin({ options: { mode: 'classifier' } });
     await classifier.prompt();
     expect(classifier.instructionPuts).toEqual([]);
     expect(classifier.instructionRemoves).toEqual([]);
 
-    const nested = await setupPlugin({ key: 'key', caller: { parentID: 'root', ...parentCaller } });
+    const nested = await setupPlugin({ caller: { parentID: 'root', ...parentCaller } });
     await nested.prompt();
     expect(nested.instructionPuts).toEqual([]);
 
-    const noModel = await setupPlugin({ key: 'key', caller: {} });
+    const noModel = await setupPlugin({ caller: {} });
     await noModel.prompt();
     expect(noModel.instructionPuts).toEqual([]);
 
-    const failing = await setupPlugin({ key: 'key', instructionFails: true });
+    const failing = await setupPlugin({ instructionFails: true });
     await failing.prompt();
     expect(failing.logs).toContain('instruction_sync_failed');
 
     const failingRemove = await setupPlugin({
-      key: 'key',
       caller: { model: { providerID: 'claude-agent', id: 'opus' } },
       instructionFails: true,
     });

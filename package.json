@@ -1,9 +1,8 @@
 {
   "name": "@jacobwolf/opencode-subagent-router",
   "version": "0.5.0",
-  "description": "Route simple OpenCode subagent tasks to faster models with Jev.",
+  "description": "Route simple OpenCode subagent tasks to faster, cheaper models.",
   "keywords": [
-    "jev",
     "opencode",
     "plugin",
     "routing",

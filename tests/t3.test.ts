@@ -1,8 +1,10 @@
 import { describe, expect, test } from 'bun:test';
 
+import { Model } from '@opencode/plugin/effect';
+
 import type { RouteTarget } from '../src/routing/types';
 import type { CatalogModel } from '../src/runtime';
-import { cheapAnswers, opus, setupPlugin } from './plugin-fixture';
+import { cheapEval, opus, setupPlugin } from './plugin-fixture';
 import type { Setup } from './plugin-fixture';
 
 type T3TaskInput = {
@@ -37,7 +39,6 @@ const routeTo = (fast: RouteTarget) => ({
 
 const setupT3 = (setup: Setup = {}) =>
   setupPlugin({
-    key: 'key',
     caller: { model: { providerID: 'openai', id: 'gpt-6.1-sol', variant: 'high' } },
     models: [sol],
     ...setup,
@@ -61,13 +62,10 @@ describe('V2 T3 delegation routing', () => {
     expect(await fixture.run(tool, t3Task())).toEqual(
       t3Task({ target: { model: 'openai/gpt-6.1-sol', options: [low] } }),
     );
-    expect(fixture.asked).toEqual([
-      {
-        apiKey: 'key',
-        state: { subagent_type: 'research', prompt: t3Task().task },
-        timeoutMs: 2000,
-      },
-    ]);
+    expect(fixture.generated).toHaveLength(1);
+    expect(fixture.generated[0]?.model).toEqual(Model.Ref.parse('openai/gpt-6.1-sol#low'));
+    expect(fixture.generated[0]?.prompt).toContain('Subagent: research');
+    expect(fixture.generated[0]?.prompt).toContain('Explain this workspace project from its source files');
     expect(fixture.agentLookups).toEqual([]);
     expect(fixture.transports).toContain('t3');
   });
@@ -126,7 +124,8 @@ describe('V2 T3 delegation routing', () => {
       task: 'find files',
       target: { model: 'openai/gpt-6.1-sol', options: [low] },
     });
-    expect(fixture.asked).toEqual([{ apiKey: 'key', state: { prompt: 'find files' }, timeoutMs: 2000 }]);
+    expect(fixture.generated[0]?.prompt).toContain('Subagent: unknown');
+    expect(fixture.generated[0]?.prompt).toContain('find files');
   });
 
   test.each([
@@ -139,7 +138,7 @@ describe('V2 T3 delegation routing', () => {
     const fixture = await setupT3();
     await expectUnchanged(fixture, t3Task({ target }));
     expect(fixture.logs.at(-1)).toBe('pinned_model');
-    expect(fixture.asked).toEqual([]);
+    expect(fixture.generated).toEqual([]);
   });
 
   test.each([
@@ -152,7 +151,7 @@ describe('V2 T3 delegation routing', () => {
     const fixture = await setupT3();
     await expectUnchanged(fixture, t3Task({ target }));
     expect(fixture.logs.at(-1)).toBe('unsupported_target');
-    expect(fixture.asked).toEqual([]);
+    expect(fixture.generated).toEqual([]);
   });
 
   test.each([
@@ -170,7 +169,7 @@ describe('V2 T3 delegation routing', () => {
     const original = structuredClone(input);
     expect(await fixture.run(tool, input)).toEqual(original);
     expect(fixture.logs).toEqual([]);
-    expect(fixture.asked).toEqual([]);
+    expect(fixture.generated).toEqual([]);
   });
 
   test.each([
@@ -184,12 +183,12 @@ describe('V2 T3 delegation routing', () => {
     const fixture = await setupT3();
     await expectUnchanged(fixture, t3Task(overrides));
     expect(fixture.logs.at(-1)).toBe('invalid_delegation_input');
-    expect(fixture.asked).toEqual([]);
+    expect(fixture.generated).toEqual([]);
   });
 
   test('keeps the parent for architecture work', async () => {
     const fixture = await setupT3({
-      answers: { ...cheapAnswers, kind: { type: 'choice', choice: 'architecture', confidence: 1 } },
+      evaluation: { ...cheapEval, choice: 'keep', kind: 'architecture' },
     });
     await expectUnchanged(fixture, t3Task());
     expect(fixture.logs.at(-1)).toBe('hard_task');
@@ -207,10 +206,10 @@ describe('V2 T3 delegation routing', () => {
     });
     await expectUnchanged(fixture, t3Task());
     expect(fixture.logs.at(-1)).toBe('not_primary_child');
-    expect(fixture.asked).toEqual([]);
+    expect(fixture.generated).toEqual([]);
   });
 
-  test.each([{ sessionFails: true }, { modelsFail: true }, { askFails: true }])(
+  test.each([{ sessionFails: true }, { modelsFail: true }, { generateFails: true }])(
     'leaves T3 input unchanged on routing failure: %j',
     async (setup) => {
       const fixture = await setupT3(setup);
@@ -219,14 +218,11 @@ describe('V2 T3 delegation routing', () => {
     },
   );
 
-  test('leaves T3 input unchanged without classifier credentials', async () => {
-    const fixture = await setupPlugin({
-      caller: { model: { providerID: 'openai', id: 'gpt-6.1-sol', variant: 'high' } },
-      models: [sol],
-    });
+  test('leaves T3 input unchanged when evaluator is disabled', async () => {
+    const fixture = await setupT3({ options: { evaluator: 'none' } });
     await expectUnchanged(fixture, t3Task());
-    expect(fixture.logs.at(-1)).toBe('missing_openrouter_api_key');
-    expect(fixture.asked).toEqual([]);
+    expect(fixture.logs.at(-1)).toBe('evaluator_disabled');
+    expect(fixture.generated).toEqual([]);
   });
 
   test('validates parent-chosen T3 models and strips invalid targets', async () => {
@@ -264,13 +260,13 @@ describe('V2 T3 delegation routing', () => {
       ),
     ).toEqual(t3Task({ target: { options: { agent: 'plan' } } }));
     expect(fixture.logs.at(-1)).toBe('invalid_parent_model');
-    expect(fixture.asked).toEqual([]);
+    expect(fixture.generated).toEqual([]);
   });
 
-  test('skips fallback classifier on T3 when mode is parent and model is omitted', async () => {
+  test('skips fallback evaluator on T3 when mode is parent and model is omitted', async () => {
     const fixture = await setupT3({ options: { mode: 'parent' } });
     await expectUnchanged(fixture, t3Task());
     expect(fixture.logs.at(-1)).toBe('parent_omitted');
-    expect(fixture.asked).toEqual([]);
+    expect(fixture.generated).toEqual([]);
   });
 });

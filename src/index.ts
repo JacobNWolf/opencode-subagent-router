@@ -4,22 +4,21 @@ import { Cause, Duration, Effect, Exit, Option, Schema, Stream } from 'effect';
 import type { Scope } from 'effect';
 
 import { compact } from './compact';
-import { decide } from './decide';
 import { openCodeError, withOperationTimeout } from './errors';
 import type { OpenCodeError } from './errors';
+import { evaluateWithModel, selectEvaluator, verdictFromEval } from './evaluate';
+import type { EvalResult, GenerateText } from './evaluate';
 import { buildRoutingInstruction, classifyParentModel, INSTRUCTION_KEY, ParentChoiceKind } from './instructions';
-import { askJev } from './jev';
-import type { JevAnswers } from './jev';
 import { loadModelMetadata } from './models-dev';
 import { formatModelRef, resolveFastDecision } from './routing/resolve-fast';
 import type { FastResolution, ModelRef, ResolutionDetails } from './routing/resolve-fast';
 import type { EnabledModel } from './routing/types';
-import { catalogFromModels, getOpenRouterApiKey, parseOptions } from './runtime';
+import { catalogFromModels, parseOptions } from './runtime';
 import type { CatalogModel, RouterOptions } from './runtime';
 import { isT3DelegateTool, readT3Delegation } from './t3';
 
 const ID = 'opencode-subagent-router';
-const SERVICE = 'jev-router';
+const SERVICE = 'subagent-router';
 
 type SessionID = Parameters<V2.Context['session']['get']>[0]['sessionID'];
 
@@ -27,7 +26,8 @@ type LogExtra = {
   readonly error?: string;
   readonly parent?: ModelRef;
   readonly reason?: FastResolution['reason'];
-  readonly answers?: JevAnswers;
+  readonly evaluation?: EvalResult;
+  readonly evaluator?: ModelRef;
   readonly fast?: ModelRef;
   readonly routing?: ResolutionDetails & {
     readonly reason: FastResolution['reason'];
@@ -40,15 +40,13 @@ type LogExtra = {
 type Log = (level: 'debug' | 'info' | 'warn' | 'error', message: string, extra?: LogExtra) => Effect.Effect<void>;
 
 export type RouterDependencies = {
-  readonly ask: typeof askJev;
-  readonly apiKey: () => Effect.Effect<Option.Option<string>>;
+  readonly evaluate: typeof evaluateWithModel;
   readonly loadModelMetadata: typeof loadModelMetadata;
 };
 
 function withDefaults(overrides: Partial<RouterDependencies>): RouterDependencies {
   return {
-    ask: overrides.ask ?? askJev,
-    apiKey: overrides.apiKey ?? getOpenRouterApiKey,
+    evaluate: overrides.evaluate ?? evaluateWithModel,
     loadModelMetadata: overrides.loadModelMetadata ?? loadModelMetadata,
   };
 }
@@ -75,6 +73,7 @@ function makeRouter(
   options: RouterOptions,
   log: Log,
   catalogLoad: Effect.Effect<ReadonlyArray<EnabledModel>, OpenCodeError>,
+  generateText: GenerateText,
 ) {
   const [cachedCatalog, invalidateCatalog] = Effect.runSync(
     Effect.cachedInvalidateWithTTL(withOperationTimeout(catalogLoad, 'catalog_load', options.timeoutMs), (exit) =>
@@ -99,7 +98,6 @@ function makeRouter(
     ),
   );
 
-  const getApiKey = Effect.runSync(Effect.cached(dependencies.apiKey()));
   const invalidate = Effect.all([invalidateCatalog, invalidateMetadata], { discard: true });
 
   const resolve = (parent: ModelRef) =>
@@ -119,35 +117,37 @@ function makeRouter(
     resolution: FastResolution,
   ) =>
     Effect.gen(function* () {
-      const { rungs } = resolution;
-      const [cheapest] = rungs;
+      const { ladder, rungs } = resolution;
+      const [cheapest] = ladder;
       if (!cheapest) {
         yield* log('debug', 'no_fast_target', { parent, reason: resolution.reason });
         return undefined;
       }
 
-      const apiKey = yield* getApiKey;
-      if (Option.isNone(apiKey)) {
-        yield* log('warn', 'missing_openrouter_api_key');
+      const evaluator = selectEvaluator(options.evaluator, ladder);
+      if (!evaluator) {
+        yield* log('info', 'evaluator_disabled', { parent });
         return undefined;
       }
 
-      const answers = yield* dependencies.ask({
-        apiKey: apiKey.value,
-        state: task.agent === undefined ? { prompt: task.prompt } : { subagent_type: task.agent, prompt: task.prompt },
+      const evaluation = yield* dependencies.evaluate(generateText, {
+        evaluator,
+        parent,
+        ladder,
+        task,
         timeoutMs: options.timeoutMs,
       });
 
-      const verdict = decide(answers, rungs.length, options.confidenceMin);
-      const rung = verdict.action === 'downgrade' ? verdict.rung : 0;
-      const fast = rungs[rung] ?? cheapest;
+      const verdict = verdictFromEval(evaluation, ladder, options.confidenceMin);
+      const fast = verdict.action === 'downgrade' ? verdict.rung.ref : cheapest.ref;
 
       const routing: NonNullable<LogExtra['routing']> =
         verdict.action === 'downgrade'
-          ? { reason: resolution.reason, rungs, rung: verdict.rung, ...resolution.details }
+          ? { reason: resolution.reason, rungs, rung: verdict.index, ...resolution.details }
           : { reason: resolution.reason, rungs, ...resolution.details };
       yield* log('info', verdict.reason, {
-        answers,
+        evaluation,
+        evaluator,
         fast,
         parent,
         routing,
@@ -242,6 +242,11 @@ export type RouterHostContext = {
       readonly types?: ReadonlyArray<'model.updated' | 'models-dev.refreshed' | 'session.deleted'>;
     }) => Stream.Stream<unknown, unknown>;
   };
+  readonly experimental: {
+    readonly generate: {
+      readonly text: GenerateText;
+    };
+  };
   readonly tool: {
     readonly hook: (
       name: 'execute.before',
@@ -270,6 +275,7 @@ export function attachRouter(
         'model.list',
         Effect.suspend(() => ctx.model.list()),
       ).pipe(Effect.map((response) => catalogFromModels(response.data))),
+      ctx.experimental.generate.text,
     );
 
     const syncedInstructions = new Map<string, string | null>();
