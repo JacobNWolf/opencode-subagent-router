@@ -29,6 +29,7 @@ export type Setup = {
   agentModel?: unknown;
   models?: readonly CatalogModel[];
   modelsFail?: boolean;
+  metadataFails?: boolean;
   sessionFails?: boolean;
   options?: Record<string, unknown>;
   key?: string;
@@ -79,7 +80,10 @@ export async function setupPlugin(setup: Setup = {}) {
 
   const instance = createPlugin({
     apiKey: () => Effect.succeed(Option.fromNullishOr(setup.key)),
-    loadModelMetadata: () => Effect.succeed({ providers: {}, models: {} } as Catalog),
+    loadModelMetadata: () =>
+      setup.metadataFails
+        ? Effect.fail({ _tag: 'ModelMetadataLoadError', cause: new Error('metadata unavailable') })
+        : Effect.succeed({ providers: {}, models: {} } as Catalog),
     ask: (request) => {
       asked.push(request);
       if (setup.askFails) return Effect.fail(jevTransportError('request', new Error('Jev unavailable')));

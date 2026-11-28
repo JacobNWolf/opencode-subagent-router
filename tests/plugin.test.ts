@@ -79,6 +79,10 @@ describe('subagent routing', () => {
     expect(await catalog.run('subagent', task())).toEqual(task());
     expect(catalog.logs).toContain('catalog_load_failed');
 
+    const metadata = await setupPlugin({ key: 'key', metadataFails: true });
+    await metadata.run('subagent', task());
+    expect(metadata.logs).toContain('model_metadata_load_failed');
+
     const classifier = await setupPlugin({ key: 'key', askFails: true });
     expect(await classifier.run('subagent', task())).toEqual(task());
     expect(classifier.logs.at(-1)).toBe('routing_failed');

@@ -24,9 +24,7 @@ type SourceModel = {
   readonly release_date?: string;
   readonly status?: string;
   readonly tool_call?: boolean;
-  readonly attachment?: boolean;
-  readonly reasoning?: boolean;
-  readonly structured_output?: boolean;
+
   readonly cost?: {
     readonly input?: number;
     readonly output?: number;
@@ -54,13 +52,6 @@ type SourceModel = {
     readonly output?: readonly string[];
   };
   readonly variants?: Readonly<Record<string, unknown>>;
-  readonly capabilities?: {
-    readonly attachment?: boolean;
-    readonly reasoning?: boolean;
-    readonly toolcall?: boolean;
-    readonly input?: Readonly<Record<string, boolean>>;
-    readonly output?: Readonly<Record<string, boolean>>;
-  };
 };
 
 const RouteTargetSchema = Schema.Struct({
@@ -105,53 +96,31 @@ export function parseOptions(options?: Readonly<Record<string, unknown>>): Route
 
 const MODALITIES = new Set<Modality>(['text', 'audio', 'image', 'video', 'pdf']);
 
-function modalitySet(
-  raw?: readonly string[],
-  flags?: Readonly<Record<string, boolean>>,
-): ReadonlySet<Modality> | undefined {
-  if (raw) {
-    const items = raw.filter((item): item is Modality => MODALITIES.has(item as Modality));
-    if (items.length !== raw.length) return undefined;
-    return new Set(items);
-  }
+function modalitySet(raw?: readonly string[]): ReadonlySet<Modality> | undefined {
+  if (!raw) return undefined;
 
-  if (!flags) return undefined;
-
-  return new Set(
-    Object.entries(flags)
-      .filter(([, enabled]) => enabled)
-      .map(([item]) => item)
-      .filter((item): item is Modality => MODALITIES.has(item as Modality)),
-  );
+  const items = raw.filter((item): item is Modality => MODALITIES.has(item as Modality));
+  if (items.length !== raw.length) return undefined;
+  return new Set(items);
 }
 
 function capabilitiesOf(rawModel: SourceModel): ModelCapabilities | undefined {
-  const toolCall = rawModel.tool_call ?? rawModel.capabilities?.toolcall;
-  const attachment = rawModel.attachment ?? rawModel.capabilities?.attachment;
-  const reasoning = rawModel.reasoning ?? rawModel.capabilities?.reasoning;
-
-  const structuredOutput = rawModel.structured_output;
-  const input = modalitySet(rawModel.modalities?.input, rawModel.capabilities?.input);
-  const output = modalitySet(rawModel.modalities?.output, rawModel.capabilities?.output);
+  const toolCall = rawModel.tool_call;
+  const input = modalitySet(rawModel.modalities?.input);
+  const output = modalitySet(rawModel.modalities?.output);
 
   const malformedModalities =
     (rawModel.modalities?.input !== undefined && input === undefined) ||
     (rawModel.modalities?.output !== undefined && output === undefined);
-  if (
-    toolCall === undefined &&
-    attachment === undefined &&
-    reasoning === undefined &&
-    structuredOutput === undefined &&
-    (malformedModalities || (input === undefined && output === undefined))
-  ) {
+  if (malformedModalities || (toolCall === undefined && input === undefined && output === undefined)) {
     return undefined;
   }
 
   return {
-    attachment: attachment ?? false,
-    reasoning: reasoning ?? false,
+    attachment: false,
+    reasoning: false,
     toolCall: toolCall ?? false,
-    structuredOutput: structuredOutput ?? false,
+    structuredOutput: false,
     input: input ?? new Set(),
     output: output ?? new Set(),
   };
