@@ -5,8 +5,8 @@ export type ModelRef = { readonly providerID: string; readonly modelID: string; 
 export type RouteTarget = { readonly model: string; readonly variant?: string };
 
 export type Route = {
-  readonly parent: { readonly model: string; readonly variant?: string | readonly string[] };
-  readonly fast: RouteTarget | readonly RouteTarget[];
+  readonly parent: { readonly model: string; readonly variant?: string | ReadonlyArray<string> };
+  readonly fast: RouteTarget | ReadonlyArray<RouteTarget>;
 };
 
 export type TokenPrice = Pick<ModelCost, 'input' | 'output'>;
@@ -17,7 +17,7 @@ export type PriceBand = {
 };
 
 export type PriceSchedule = {
-  readonly bands: readonly PriceBand[];
+  readonly bands: ReadonlyArray<PriceBand>;
 };
 
 export type ProviderPriceSchedule = {
@@ -75,6 +75,6 @@ export type ModelProfile = {
 };
 
 export type ResolveContext = {
-  readonly routes?: readonly Route[];
+  readonly routes?: ReadonlyArray<Route>;
   readonly modelsDev?: Catalog;
 };

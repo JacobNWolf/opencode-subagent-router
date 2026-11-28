@@ -1,17 +1,17 @@
-import { Models, type Catalog } from '@opencode-ai/models';
-import { Effect } from 'effect';
+import { Models } from '@opencode-ai/models';
+import type { Catalog } from '@opencode-ai/models';
+import { Effect, Schema } from 'effect';
 
 import { withOperationTimeout } from './errors';
 
-export type ModelMetadataLoadError = {
-  readonly _tag: 'ModelMetadataLoadError';
-  readonly cause: unknown;
-};
-
-export const modelMetadataLoadError = (cause: unknown): ModelMetadataLoadError => ({
-  _tag: 'ModelMetadataLoadError',
-  cause,
+export const ModelMetadataLoadErrorSchema = Schema.TaggedStruct('ModelMetadataLoadError', {
+  cause: Schema.Unknown,
 });
+
+export type ModelMetadataLoadError = typeof ModelMetadataLoadErrorSchema.Type;
+
+export const modelMetadataLoadError = (cause: unknown): ModelMetadataLoadError =>
+  ModelMetadataLoadErrorSchema.make({ cause });
 
 const loadModelsDevCatalog: Effect.Effect<Catalog, ModelMetadataLoadError> = Effect.tryPromise({
   try: (signal) => Models.make().catalog({ signal }),

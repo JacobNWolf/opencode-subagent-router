@@ -1,12 +1,14 @@
 import { expect } from 'bun:test';
 
-import type { Catalog } from '@opencode-ai/models';
-import type { Plugin as V2 } from '@opencode/plugin/effect';
+import { Session } from '@opencode/schema/session';
 import { Effect, Logger, Option, References } from 'effect';
 
-import { createPlugin } from '../src/index';
-import { jevTransportError, type JevAnswers } from '../src/jev';
-import type { CatalogModel } from '../src/runtime';
+import { attachRouter, createPlugin } from '../src/index';
+import type { RouterDependencies, RouterHostContext } from '../src/index';
+import { jevTransportError } from '../src/jev';
+import type { JevAnswers } from '../src/jev';
+import { modelMetadataLoadError } from '../src/models-dev';
+import type { CatalogModel, RawRouterOptions } from '../src/runtime';
 
 export const cheapAnswers: JevAnswers = {
   kind: { type: 'choice', choice: 'search', confidence: 1 },
@@ -27,26 +29,28 @@ export const opus: CatalogModel = {
 export type Setup = {
   caller?: { parentID?: string; model?: { providerID: string; id: string; variant?: string } };
   agentModel?: unknown;
-  models?: readonly CatalogModel[];
+  models?: ReadonlyArray<CatalogModel>;
   modelsFail?: boolean;
   metadataFails?: boolean;
   sessionFails?: boolean;
-  options?: Record<string, unknown>;
+  options?: RawRouterOptions;
   key?: string;
   answers?: JevAnswers;
   askFails?: boolean;
 };
 
+type HookCallback = Parameters<RouterHostContext['tool']['hook']>[1];
+
 export const parentCaller = { model: { providerID: 'claude-agent', id: 'opus', variant: 'high' } };
 
 export async function setupPlugin(setup: Setup = {}) {
-  const logs: string[] = [];
-  const asked: unknown[] = [];
-  const agentLookups: unknown[] = [];
-  const transports: unknown[] = [];
-  let hook: ((event: unknown) => Effect.Effect<void, unknown>) | undefined;
+  const logs: Array<string> = [];
+  const asked: Array<unknown> = [];
+  const agentLookups: Array<unknown> = [];
+  const transports: Array<unknown> = [];
+  let hook!: HookCallback;
 
-  const ctx = {
+  const ctx: RouterHostContext = {
     options: setup.options ?? {},
     model: {
       list: () =>
@@ -61,14 +65,14 @@ export async function setupPlugin(setup: Setup = {}) {
           : Effect.succeed(setup.caller ?? parentCaller),
     },
     agent: {
-      get: (input: unknown) => {
+      get: (input) => {
         agentLookups.push(input);
 
         return Effect.succeed({ data: setup.agentModel === undefined ? {} : { model: setup.agentModel } });
       },
     },
     tool: {
-      hook: (name: string, callback: typeof hook) =>
+      hook: (name, callback) =>
         Effect.sync(() => {
           expect(name).toBe('execute.before');
           hook = callback;
@@ -76,33 +80,35 @@ export async function setupPlugin(setup: Setup = {}) {
           return { dispose: Effect.void };
         }),
     },
-  } as unknown as V2.Context;
+  };
 
-  const instance = createPlugin({
+  const dependencies: Partial<RouterDependencies> = {
     apiKey: () => Effect.succeed(Option.fromNullishOr(setup.key)),
     loadModelMetadata: () =>
       setup.metadataFails
-        ? Effect.fail({ _tag: 'ModelMetadataLoadError', cause: new Error('metadata unavailable') })
-        : Effect.succeed({ providers: {}, models: {} } as Catalog),
+        ? Effect.fail(modelMetadataLoadError(new Error('metadata unavailable')))
+        : Effect.succeed({ providers: {}, models: {} }),
     ask: (request) => {
       asked.push(request);
-      if (setup.askFails) return Effect.fail(jevTransportError('request', new Error('Jev unavailable')));
+      if (setup.askFails) {
+        return Effect.fail(jevTransportError('request', new Error('Jev unavailable')));
+      }
 
       return Effect.succeed(setup.answers ?? cheapAnswers);
     },
-  });
+  };
 
-  expect(instance.id).toBe('opencode-subagent-router');
-  await Effect.runPromise(Effect.scoped(instance.effect(ctx)));
+  expect(createPlugin(dependencies).id).toBe('opencode-subagent-router');
+  await Effect.runPromise(Effect.scoped(attachRouter(dependencies, ctx)));
 
   const logger = Logger.make(({ message, fiber }) => {
     logs.push(String(Array.isArray(message) ? message[0] : message));
     transports.push(fiber.getRef(References.CurrentLogAnnotations).transport);
   });
 
-  const run = async (tool: string, input: Record<string, unknown>) => {
+  const run = async <T extends object>(tool: string, input: T): Promise<T> => {
     await Effect.runPromise(
-      hook!({ tool, sessionID: 'parent', input }).pipe(
+      hook({ tool, sessionID: Session.ID.make('ses_parent'), input }).pipe(
         Effect.provide(Logger.layer([logger])),
         Effect.provideService(References.MinimumLogLevel, 'Debug'),
       ),

@@ -4,8 +4,15 @@ import plugin from '../src/index';
 import type { JevAnswers } from '../src/jev';
 import { cheapAnswers, parentCaller, setupPlugin } from './plugin-fixture';
 
+type TaskInput = {
+  agent?: string;
+  prompt?: string;
+  model?: string;
+  sessionID?: string;
+};
+
 const hardAnswers: JevAnswers = { ...cheapAnswers, kind: { type: 'choice', choice: 'diagnosis', confidence: 1 } };
-const task = (overrides: Record<string, unknown> = {}) => ({ agent: 'explore', prompt: 'find files', ...overrides });
+const task = (overrides: TaskInput = {}): TaskInput => ({ agent: 'explore', prompt: 'find files', ...overrides });
 
 describe('subagent routing', () => {
   test('exports the plugin definition', () => {
@@ -16,6 +23,7 @@ describe('subagent routing', () => {
   test('ignores other tools, follow-ups, and pinned models', async () => {
     const fixture = await setupPlugin({ key: 'key' });
     expect(await fixture.run('read', { filePath: 'x' })).toEqual({ filePath: 'x' });
+    expect(await fixture.run('subagent', { malformed: true })).toEqual({ malformed: true });
     expect(fixture.logs).toEqual([]);
 
     expect(await fixture.run('subagent', task({ sessionID: 'child' }))).toEqual(task({ sessionID: 'child' }));

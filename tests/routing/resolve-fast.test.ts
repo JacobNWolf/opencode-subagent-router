@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 
-import type { Catalog, Model, ModelCost, ModelFamily, ModelMetadata } from '@opencode-ai/models';
+import type { Catalog, Model, ModelCost, ModelMetadata } from '@opencode-ai/models';
 import { omit } from 'es-toolkit';
 
 import { matchRoute, resolveFast, resolveFastDecision } from '../../src/routing/resolve-fast';
@@ -65,22 +65,21 @@ const self = legacyModel('openai', 'gpt-sol', {
 
 function metadata(id: string, family: string): ModelMetadata {
   const name = id.slice(id.indexOf('/') + 1);
-  return {
+  const base: ModelMetadata = {
     id,
     name,
     description: id,
-    family: family as ModelFamily,
     release_date: '2030-01-01',
     limit: { context: 100_000 },
   };
+  return Object.assign(base, { family });
 }
 
 function providerModel(id: string, family: string, cost: ModelCost, overrides: Partial<Model> = {}): Model {
-  return {
+  const base: Model = {
     id,
     name: id,
     description: id,
-    family: family as ModelFamily,
     attachment: true,
     reasoning: true,
     tool_call: true,
@@ -93,17 +92,29 @@ function providerModel(id: string, family: string, cost: ModelCost, overrides: P
     cost,
     ...overrides,
   };
+  return Object.assign(base, { family });
+}
+
+function claudeAgentModel(modelID: string, name: string) {
+  return omit(enabledModel('claude-agent', modelID, baseSchedule(0, 0), { name }), ['cost', 'family', 'releaseDate']);
+}
+
+function nebulaCatalog(modelID: string, cost: ModelCost) {
+  return syntheticCatalog([
+    { canonicalID: 'acme/nebula-9-grand', family: 'nebula-grand', cost: { input: 12, output: 48 } },
+    { canonicalID: `acme/${modelID}`, family: 'nebula-small', cost },
+  ]);
 }
 
 function syntheticCatalog(
-  entries: readonly {
+  entries: ReadonlyArray<{
     readonly canonicalID: string;
     readonly family: string;
     readonly cost: ModelCost;
     readonly releaseDate?: string;
     readonly providerID?: string;
     readonly modelID?: string;
-  }[],
+  }>,
 ): Catalog {
   const models: Record<string, ModelMetadata> = {};
   const providers: Catalog['providers'] = {};
@@ -130,7 +141,7 @@ function syntheticCatalog(
 
 describe('matchRoute', () => {
   test('uses the last wildcard or variant match', () => {
-    const routes: Route[] = [
+    const routes: Array<Route> = [
       { parent: { model: 'openai/gpt-sol' }, fast: { model: 'openai/gpt-luna', variant: 'low' } },
       {
         parent: { model: 'openai/gpt-sol', variant: ['high', 'max'] },
@@ -162,7 +173,7 @@ describe('matchRoute', () => {
   });
 
   test('ignores unrelated and malformed targets', () => {
-    const routes: Route[] = [
+    const routes: Array<Route> = [
       { parent: { model: 'other/gpt-sol' }, fast: { model: 'openai/gpt-luna' } },
       { parent: { model: 'openai/gpt-sol' }, fast: { model: '/missing-provider' } },
       { parent: { model: 'openai/gpt-sol' }, fast: { model: 'missing-model/' } },
@@ -171,7 +182,7 @@ describe('matchRoute', () => {
   });
 
   test('falls back past malformed targets without changing the configured route order', () => {
-    const routes: Route[] = [
+    const routes: Array<Route> = [
       { parent: { model: 'openai/gpt-sol' }, fast: { model: 'openai/gpt-luna' } },
       { parent: { model: 'openai/gpt-sol' }, fast: [{ model: '/missing-provider' }] },
     ];
@@ -214,7 +225,7 @@ describe('resolveFast', () => {
   });
 
   test('chooses the cheapest eligible same-family sibling', () => {
-    const catalog: EnabledModel[] = [
+    const catalog: Array<EnabledModel> = [
       self,
       legacyModel('other', 'wrong-provider', { family: 'gpt', cost: baseSchedule(0, 0) }),
       legacyModel('openai', 'wrong-family', { family: 'other', cost: baseSchedule(0, 0) }),
@@ -371,9 +382,11 @@ describe('resolveFast', () => {
     ] as const) {
       modelsDev.models[id] = { ...modelsDev.models[id]!, name };
     }
-    const agent = (modelID: string, name: string) =>
-      omit(enabledModel('claude-agent', modelID, baseSchedule(0, 0), { name }), ['cost', 'family', 'releaseDate']);
-    const enabled = [agent('fable', 'Fable 5.1'), agent('opus', 'Opus 5.5'), agent('haiku', 'Haiku 5.5')];
+    const enabled = [
+      claudeAgentModel('fable', 'Fable 5.1'),
+      claudeAgentModel('opus', 'Opus 5.5'),
+      claudeAgentModel('haiku', 'Haiku 5.5'),
+    ];
 
     expect(resolveFastDecision({ providerID: 'claude-agent', modelID: 'fable' }, enabled, { modelsDev })).toEqual({
       rungs: [
@@ -418,11 +431,6 @@ describe('resolveFast', () => {
 
   test('rejects missing tools, smaller context, deprecated status, and inverted prices', () => {
     const parent = enabledModel('acme', 'nebula-9-grand', baseSchedule(12, 48), { family: 'nebula-grand' });
-    const modelsDev = (modelID: string, cost: ModelCost) =>
-      syntheticCatalog([
-        { canonicalID: 'acme/nebula-9-grand', family: 'nebula-grand', cost: { input: 12, output: 48 } },
-        { canonicalID: `acme/${modelID}`, family: 'nebula-small', cost },
-      ]);
 
     const noTools = enabledModel('acme', 'nebula-9-small', baseSchedule(1, 4), {
       family: 'nebula-small',
@@ -430,17 +438,17 @@ describe('resolveFast', () => {
     });
     expect(
       resolveFast({ providerID: 'acme', modelID: 'nebula-9-grand', variant: 'high' }, [parent, noTools], {
-        modelsDev: modelsDev('nebula-9-small', { input: 1, output: 4 }),
+        modelsDev: nebulaCatalog('nebula-9-small', { input: 1, output: 4 }),
       }),
     ).toEqual({ providerID: 'acme', modelID: 'nebula-9-grand', variant: 'low' });
 
     const smallContext = enabledModel('acme', 'nebula-9-small', baseSchedule(1, 4), {
       family: 'nebula-small',
-      limits: { context: 1_000, output: 16_000 },
+      limits: { context: 1000, output: 16_000 },
     });
     expect(
       resolveFast({ providerID: 'acme', modelID: 'nebula-9-grand', variant: 'high' }, [parent, smallContext], {
-        modelsDev: modelsDev('nebula-9-small', { input: 1, output: 4 }),
+        modelsDev: nebulaCatalog('nebula-9-small', { input: 1, output: 4 }),
       }),
     ).toEqual({ providerID: 'acme', modelID: 'nebula-9-grand', variant: 'low' });
 
@@ -450,14 +458,14 @@ describe('resolveFast', () => {
     });
     expect(
       resolveFast({ providerID: 'acme', modelID: 'nebula-9-grand', variant: 'high' }, [parent, deprecated], {
-        modelsDev: modelsDev('nebula-9-small', { input: 1, output: 4 }),
+        modelsDev: nebulaCatalog('nebula-9-small', { input: 1, output: 4 }),
       }),
     ).toEqual({ providerID: 'acme', modelID: 'nebula-9-grand', variant: 'low' });
 
     const inverted = enabledModel('acme', 'nebula-9-small', baseSchedule(1, 80), { family: 'nebula-small' });
     expect(
       resolveFast({ providerID: 'acme', modelID: 'nebula-9-grand', variant: 'high' }, [parent, inverted], {
-        modelsDev: modelsDev('nebula-9-small', { input: 1, output: 80 }),
+        modelsDev: nebulaCatalog('nebula-9-small', { input: 1, output: 80 }),
       }),
     ).toEqual({ providerID: 'acme', modelID: 'nebula-9-grand', variant: 'low' });
   });
@@ -641,7 +649,7 @@ describe('resolveFast', () => {
       },
     ]);
     const older = enabledModel('acme', 'nebula-9-small', baseSchedule(1, 4), { releaseDate: '2029-01-01' });
-    const incompatible = { ...older, limits: { context: 1_000, output: 16_000 } };
+    const incompatible = { ...older, limits: { context: 1000, output: 16_000 } };
 
     for (const candidate of [older, incompatible]) {
       const enabled = [parent, candidate];
@@ -660,7 +668,7 @@ describe('resolveFast', () => {
   test('preserves legacy fallback for siblings without supersession or capability exclusions', () => {
     const parent = enabledModel('acme', 'nebula-9-grand', baseSchedule(12, 48));
     const incompatible = enabledModel('acme', 'nebula-9-small', baseSchedule(1, 4), {
-      limits: { context: 1_000, output: 16_000 },
+      limits: { context: 1000, output: 16_000 },
     });
     const legacy = enabledModel('acme', 'nebula-8-small', baseSchedule(2, 8));
     const modelsDev = syntheticCatalog([
@@ -721,7 +729,7 @@ describe('resolveFast', () => {
   });
 
   test('keeps explicit route order and drops invalid rungs', () => {
-    const routes: Route[] = [
+    const routes: Array<Route> = [
       {
         parent: { model: 'openai/gpt-sol' },
         fast: [
@@ -741,13 +749,77 @@ describe('resolveFast', () => {
   });
 
   test('falls through when every explicit rung is invalid', () => {
-    const routes: Route[] = [
+    const routes: Array<Route> = [
       { parent: { model: 'openai/gpt-sol' }, fast: [{ model: 'openai/gpt-sol', variant: 'max' }] },
     ];
     expect(resolveFastDecision(sol, [self], { routes })).toEqual({
       rungs: [{ ...sol, variant: 'low' }],
       reason: 'same_model_low',
       details: { crossModel: 'models_dev_unavailable' },
+    });
+  });
+
+  test('skips decision parents and incomplete candidates cleanly', () => {
+    const modelsDev = syntheticCatalog([
+      { canonicalID: 'acme/nebula-9-grand', family: 'nebula-grand', cost: { input: 12, output: 48 } },
+      { canonicalID: 'acme/nebula-9-free', family: 'nebula-small', cost: { input: 0, output: 0 } },
+      { canonicalID: 'acme/nebula-9-router', family: 'nebula-router', cost: { input: 1, output: 4 } },
+    ]);
+    const routerSource = modelsDev.providers.acme?.models['nebula-9-router'];
+    if (routerSource) {
+      modelsDev.providers.acme!.models['nebula-9-router'] = { ...routerSource, type: 'decision' };
+    }
+    const decisionCatalog = syntheticCatalog([
+      { canonicalID: 'acme/nebula-9-grand', family: 'nebula-grand', cost: { input: 12, output: 48 } },
+    ]);
+    const grandSource = decisionCatalog.providers.acme?.models['nebula-9-grand'];
+    if (grandSource) {
+      decisionCatalog.providers.acme!.models['nebula-9-grand'] = { ...grandSource, type: 'decision' };
+    }
+    const parent = enabledModel('acme', 'nebula-9-grand', baseSchedule(12, 48), { family: 'nebula-grand' });
+    expect(
+      resolveFastDecision({ providerID: 'acme', modelID: 'nebula-9-grand' }, [parent], { modelsDev: decisionCatalog }),
+    ).toEqual({
+      rungs: [],
+      reason: 'no_fast_target',
+      details: { crossModel: 'parent_decision_model' },
+    });
+
+    const ambiguousSource = enabledModel('acme', 'nebula-9-grand', baseSchedule(12, 48), {
+      sourceID: 'nebula-9-free',
+      family: 'nebula-grand',
+    });
+    const noCanonical = enabledModel('acme', 'unknown-model', baseSchedule(1, 4));
+    const noCost = omit(enabledModel('acme', 'nebula-9-free', baseSchedule(1, 4), { family: 'nebula-small' }), [
+      'cost',
+    ]);
+    const noMarketCost = enabledModel('acme', 'nebula-9-free', baseSchedule(1, 4), { family: 'nebula-small' });
+    const decisionCandidate = enabledModel('acme', 'nebula-9-router', baseSchedule(1, 4), { family: 'nebula-router' });
+    delete modelsDev.providers.acme?.models['nebula-9-free'];
+
+    expect(
+      resolveFastDecision(
+        { providerID: 'acme', modelID: 'nebula-9-grand' },
+        [parent, noCanonical, noCost, noMarketCost, decisionCandidate],
+        { modelsDev },
+      ),
+    ).toEqual({
+      rungs: [],
+      reason: 'no_fast_target',
+      details: { crossModel: 'no_eligible_candidate' },
+    });
+
+    const clearedCost = omit(enabledModel('acme', 'nebula-9-grand', baseSchedule(12, 48), { family: 'nebula-grand' }), [
+      'cost',
+    ]);
+    expect(
+      resolveFastDecision({ providerID: 'acme', modelID: 'nebula-9-grand' }, [ambiguousSource, clearedCost], {
+        modelsDev,
+      }),
+    ).toEqual({
+      rungs: [],
+      reason: 'no_fast_target',
+      details: { crossModel: 'parent_unresolved', missing: ['canonical', 'market_cost'] },
     });
   });
 });

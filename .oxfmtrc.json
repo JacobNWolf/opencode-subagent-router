@@ -8,5 +8,5 @@
   "trailingComma": "all",
   "arrowParens": "always",
   "sortImports": true,
-  "ignorePatterns": ["dist/**", "out/**", "coverage/**"]
+  "ignorePatterns": ["dist/**", "out/**", "coverage/**", "tools/oxlint/anti-slop/**"]
 }

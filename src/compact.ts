@@ -9,6 +9,7 @@ type Compact<T> = Omit<T, UndefinedKey<T>> &
     [K in UndefinedKey<T>]: Exclude<T[K], undefined>;
   }>;
 
-export function compact<T extends Record<PropertyKey, unknown>>(value: T): Compact<T> {
-  return omitBy(value, isUndefined) as Compact<T>;
+export function compact<T extends Record<PropertyKey, unknown>>(value: T): Compact<T>;
+export function compact<T extends Record<PropertyKey, unknown>>(value: T): Partial<T> {
+  return omitBy(value, isUndefined);
 }

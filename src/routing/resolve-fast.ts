@@ -1,5 +1,5 @@
 import type { Catalog, Model as ModelsDevModel } from '@opencode-ai/models';
-import { compact as compactArray, isEqual, minBy, omit, sortBy, uniqBy, uniqWith } from 'es-toolkit';
+import { compact as compactArray, isEqual, minBy, sortBy, uniqBy, uniqWith } from 'es-toolkit';
 
 import { compact } from '../compact';
 import {
@@ -11,8 +11,10 @@ import {
 } from './identity';
 import { cheapestChain, marketCost, priceScheduleOf, scheduleIsStrictlyCheaper } from './pricing';
 import type {
+  CanonicalIdentity,
   CostEstimate,
   EnabledModel,
+  ModelLimits,
   ModelProfile,
   ModelRef,
   PriceSchedule,
@@ -24,48 +26,59 @@ import type {
 export type { EnabledModel, ModelRef, ResolveContext, Route } from './types';
 
 const EFFORT = ['none', 'low', 'medium', 'high', 'xhigh', 'max'] as const;
-type Effort = (typeof EFFORT)[number];
+const EFFORT_RANK = new Map<string, number>(EFFORT.map((level, index) => [level, index]));
+const DEFAULT_EFFORT_RANK = EFFORT.indexOf('medium');
 
 const marketCostsByCatalog = new WeakMap<Catalog, Map<string, CostEstimate>>();
 
 function parseModel(id: string): ModelRef | undefined {
   const separator = id.indexOf('/');
-  if (separator <= 0 || separator === id.length - 1) return undefined;
+  if (separator <= 0 || separator === id.length - 1) {
+    return undefined;
+  }
 
   return { providerID: id.slice(0, separator), modelID: id.slice(separator + 1) };
 }
 
-function variantMatches(routeVariant: string | readonly string[] | undefined, parentVariant?: string): boolean {
-  if (routeVariant === undefined) return true;
+function variantMatches(routeVariant: string | ReadonlyArray<string> | undefined, parentVariant?: string): boolean {
+  if (routeVariant === undefined) {
+    return true;
+  }
 
   const actual = parentVariant ?? 'default';
-  if (typeof routeVariant === 'string') return routeVariant === actual;
+  if (typeof routeVariant === 'string') {
+    return routeVariant === actual;
+  }
   return routeVariant.includes(actual);
 }
 
 function routeRung(target: RouteTarget): ModelRef | undefined {
   const fast = parseModel(target.model);
-  if (!fast || target.variant === undefined) return fast;
+  if (!fast || target.variant === undefined) {
+    return fast;
+  }
   return { ...fast, variant: target.variant };
 }
 
 /** Last matching route with at least one parseable target wins. Omit `parent.variant` to match every variant. */
-export function matchRoute(parent: ModelRef, routes: readonly Route[]): readonly ModelRef[] {
+export function matchRoute(parent: ModelRef, routes: ReadonlyArray<Route>): ReadonlyArray<ModelRef> {
   const parentId = `${parent.providerID}/${parent.modelID}`;
   for (const route of routes.toReversed()) {
-    if (route.parent.model !== parentId || !variantMatches(route.parent.variant, parent.variant)) continue;
+    if (route.parent.model !== parentId || !variantMatches(route.parent.variant, parent.variant)) {
+      continue;
+    }
 
     const targets = 'model' in route.fast ? [route.fast] : route.fast;
     const rungs = compactArray(targets.map(routeRung));
-    if (rungs.length > 0) return rungs;
+    if (rungs.length > 0) {
+      return rungs;
+    }
   }
   return [];
 }
 
 function effortRank(value?: string): number {
-  const rank = EFFORT.indexOf((value ?? 'medium') as Effort);
-  if (rank === -1) return EFFORT.indexOf('medium');
-  return rank;
+  return EFFORT_RANK.get(value ?? 'medium') ?? DEFAULT_EFFORT_RANK;
 }
 
 function sameSelectableModel(enabled: EnabledModel, ref: ModelRef): boolean {
@@ -78,23 +91,26 @@ function isValidOverride(parent: ModelRef, override: ModelRef): boolean {
 }
 
 function targetRef(enabled: EnabledModel): ModelRef {
-  return {
-    providerID: enabled.providerID,
-    modelID: enabled.modelID,
-    ...(enabled.variants.has('low') ? { variant: 'low' } : {}),
-  };
+  if (enabled.variants.has('low')) {
+    return { providerID: enabled.providerID, modelID: enabled.modelID, variant: 'low' };
+  }
+  return { providerID: enabled.providerID, modelID: enabled.modelID };
 }
 
 function uniqueSourceModel(enabled: EnabledModel, catalog: Catalog): ModelsDevModel | undefined {
   const provider = catalog.providers[enabled.providerID];
-  if (!provider) return undefined;
+  if (!provider) {
+    return undefined;
+  }
 
   const hits = uniqBy(
     compactArray([provider.models[enabled.modelID], enabled.sourceID ? provider.models[enabled.sourceID] : undefined]),
     (model) => model.id,
   );
 
-  if (hits.length !== 1) return undefined;
+  if (hits.length !== 1) {
+    return undefined;
+  }
   return hits[0];
 }
 
@@ -105,7 +121,9 @@ function upstreamSourceModel(
   catalog: Catalog,
 ): ModelsDevModel | undefined {
   const upstream = upstreamProviderOf(enabled.providerID);
-  if (!upstream || !canonicalID) return undefined;
+  if (!upstream || !canonicalID) {
+    return undefined;
+  }
   return catalog.providers[upstream]?.models[canonicalID.slice(upstream.length + 1)];
 }
 
@@ -124,39 +142,47 @@ function listedCostAgrees(openCode: PriceSchedule, listed: PriceSchedule): boole
 function actualCost(enabled: EnabledModel, source: ModelsDevModel | undefined): PriceSchedule | undefined {
   const openCode = enabled.cost;
   const listed = source ? priceScheduleOf(source.cost) : undefined;
-  if (openCode && listed && listedCostAgrees(openCode, listed)) return listed;
+  if (openCode && listed && listedCostAgrees(openCode, listed)) {
+    return listed;
+  }
   return listed ?? openCode;
 }
 
 function withActualCost(enabled: EnabledModel, cost: PriceSchedule | undefined): EnabledModel {
-  if (cost === enabled.cost) return enabled;
-  if (!cost) return omit(enabled, ['cost']);
+  if (cost === undefined || cost === enabled.cost) {
+    return enabled;
+  }
   return { ...enabled, cost };
 }
 
 function offeringAsEnabled(providerID: string, modelID: string, source: ModelsDevModel): EnabledModel {
-  return {
+  const base: EnabledModel = {
     providerID,
     modelID,
     sourceID: source.id,
     name: source.name,
-    ...(source.family === undefined ? {} : { family: source.family }),
     releaseDate: source.release_date,
     limits: source.limit,
     variants: new Set(),
   };
+  if (source.family !== undefined) {
+    return { ...base, family: source.family };
+  }
+  return base;
 }
 
 function indexMarketCosts(catalog: Catalog): Map<string, CostEstimate> {
-  const grouped = new Map<string, Map<string, PriceSchedule[]>>();
+  const grouped = new Map<string, Map<string, Array<PriceSchedule>>>();
 
   for (const provider of Object.values(catalog.providers)) {
     for (const [modelID, source] of Object.entries(provider.models)) {
       const canonicalID = resolveCanonicalID(offeringAsEnabled(provider.id, modelID, source), catalog);
       const schedule = priceScheduleOf(source.cost);
-      if (!canonicalID || !schedule) continue;
+      if (!canonicalID || !schedule) {
+        continue;
+      }
 
-      const providers = grouped.get(canonicalID) ?? new Map<string, PriceSchedule[]>();
+      const providers = grouped.get(canonicalID) ?? new Map<string, Array<PriceSchedule>>();
       const aliases = providers.get(provider.id) ?? [];
       aliases.push(schedule);
       providers.set(provider.id, aliases);
@@ -167,7 +193,9 @@ function indexMarketCosts(catalog: Catalog): Map<string, CostEstimate> {
   const estimates = new Map<string, CostEstimate>();
   for (const [canonicalID, providers] of grouped) {
     const estimate = marketCost(providers);
-    if (estimate) estimates.set(canonicalID, estimate);
+    if (estimate) {
+      estimates.set(canonicalID, estimate);
+    }
   }
   return estimates;
 }
@@ -178,13 +206,19 @@ function familyOf(
   canonicalID: string | undefined,
   catalog: Catalog,
 ): string | undefined {
-  if (enabled.family !== undefined) return enabled.family;
-  if (source?.family !== undefined) return source.family;
-  if (!canonicalID) return undefined;
+  if (enabled.family !== undefined) {
+    return enabled.family;
+  }
+  if (source?.family !== undefined) {
+    return source.family;
+  }
+  if (!canonicalID) {
+    return undefined;
+  }
   return catalog.models[canonicalID]?.family;
 }
 
-function buildProfiles(enabledModels: readonly EnabledModel[], catalog: Catalog): ModelProfile[] {
+function buildProfiles(enabledModels: ReadonlyArray<EnabledModel>, catalog: Catalog): Array<ModelProfile> {
   let market = marketCostsByCatalog.get(catalog);
 
   if (!market) {
@@ -209,43 +243,99 @@ function buildProfiles(enabledModels: readonly EnabledModel[], catalog: Catalog)
   });
 }
 
-function parentUnresolved(parent: ModelProfile | undefined): Readonly<Record<string, unknown>> | undefined {
-  if (!parent) return { crossModel: 'parent_not_in_catalog' };
+export type ResolutionDetails = {
+  readonly crossModel?:
+    | 'models_dev_unavailable'
+    | 'parent_not_in_catalog'
+    | 'parent_decision_model'
+    | 'parent_unresolved'
+    | 'no_eligible_candidate'
+    | 'no_unique_cheapest'
+    | 'incomparable_candidates';
+  readonly missing?: ReadonlyArray<'canonical' | 'cost' | 'limits' | 'market_cost'>;
+  readonly superseded?: number;
+  readonly dropped?: number;
+};
 
-  if (parent.source?.type === 'decision') return { crossModel: 'parent_decision_model' };
+type ResolvedProfile = ModelProfile & {
+  readonly canonical: CanonicalIdentity;
+  readonly marketCost: CostEstimate;
+  readonly enabled: EnabledModel & {
+    readonly cost: PriceSchedule;
+    readonly limits: ModelLimits;
+  };
+};
+
+type CrossModelResolution = {
+  readonly rungs: ReadonlyArray<ModelRef>;
+  readonly legacyModels?: ReadonlyArray<EnabledModel>;
+  readonly details?: ResolutionDetails;
+};
+
+function isResolvedProfile(profile: ModelProfile): profile is ResolvedProfile {
+  return (
+    profile.canonical !== undefined &&
+    profile.marketCost !== undefined &&
+    profile.enabled.cost !== undefined &&
+    profile.enabled.limits !== undefined
+  );
+}
+
+function parentUnresolved(parent: ModelProfile | undefined): ResolutionDetails | undefined {
+  if (!parent) {
+    return { crossModel: 'parent_not_in_catalog' };
+  }
+
+  if (parent.source?.type === 'decision') {
+    return { crossModel: 'parent_decision_model' };
+  }
 
   const missing = compactArray([
-    parent.canonical ? undefined : 'canonical',
-    parent.enabled.cost ? undefined : 'cost',
-    parent.enabled.limits ? undefined : 'limits',
-    parent.marketCost ? undefined : 'market_cost',
+    parent.canonical ? undefined : ('canonical' as const),
+    parent.enabled.cost ? undefined : ('cost' as const),
+    parent.enabled.limits ? undefined : ('limits' as const),
+    parent.marketCost ? undefined : ('market_cost' as const),
   ]);
-  if (missing.length === 0) return undefined;
+  if (missing.length === 0) {
+    return undefined;
+  }
 
   return { crossModel: 'parent_unresolved', missing };
 }
 
-function candidateSkip(parent: ModelProfile, candidate: ModelProfile, parentRef: ModelRef): string | undefined {
-  if (sameSelectableModel(candidate.enabled, parentRef)) return undefined;
-  if (candidate.enabled.providerID !== parent.enabled.providerID) return 'different_provider';
+function candidateSkip(parent: ResolvedProfile, candidate: ModelProfile, parentRef: ModelRef): string | undefined {
+  if (sameSelectableModel(candidate.enabled, parentRef)) {
+    return undefined;
+  }
+  if (candidate.enabled.providerID !== parent.enabled.providerID) {
+    return 'different_provider';
+  }
 
-  if (!candidate.canonical) return 'missing_canonical';
-  if (!candidate.enabled.cost) return 'missing_cost';
-  if (!candidate.marketCost) return 'missing_market_cost';
-  if (candidate.source?.type === 'decision') return 'decision_model';
+  if (!candidate.canonical) {
+    return 'missing_canonical';
+  }
+  if (!candidate.enabled.cost) {
+    return 'missing_cost';
+  }
+  if (!candidate.marketCost) {
+    return 'missing_market_cost';
+  }
+  if (candidate.source?.type === 'decision') {
+    return 'decision_model';
+  }
 
-  if (!sameGeneration(candidate.canonical, parent.canonical!)) return 'different_generation';
-  if (!preservesCapabilities(parent.enabled, candidate.enabled)) return 'capabilities';
+  if (!sameGeneration(candidate.canonical, parent.canonical)) {
+    return 'different_generation';
+  }
+  if (!preservesCapabilities(parent.enabled, candidate.enabled)) {
+    return 'capabilities';
+  }
 
-  if (!scheduleIsStrictlyCheaper(candidate.enabled.cost, parent.enabled.cost!, parent.enabled.limits!.context)) {
+  if (!scheduleIsStrictlyCheaper(candidate.enabled.cost, parent.enabled.cost, parent.enabled.limits.context)) {
     return 'actual_cost';
   }
   if (
-    !scheduleIsStrictlyCheaper(
-      candidate.marketCost.schedule,
-      parent.marketCost!.schedule,
-      parent.enabled.limits!.context,
-    )
+    !scheduleIsStrictlyCheaper(candidate.marketCost.schedule, parent.marketCost.schedule, parent.enabled.limits.context)
   ) {
     return 'market_cost';
   }
@@ -257,55 +347,55 @@ function releaseOf(profile: ModelProfile): string {
   return profile.source?.release_date ?? profile.enabled.releaseDate ?? '';
 }
 
-function isSuperseded(candidate: ModelProfile, pool: readonly ModelProfile[]): boolean {
+function isSuperseded(candidate: ResolvedProfile, pool: ReadonlyArray<ResolvedProfile>): boolean {
   return pool.some(
-    (other) => other.canonical!.family === candidate.canonical!.family && releaseOf(other) > releaseOf(candidate),
+    (other) => other.canonical.family === candidate.canonical.family && releaseOf(other) > releaseOf(candidate),
   );
 }
 
-function isBaseID(profile: ModelProfile): boolean {
-  return profile.canonical!.id.endsWith(`/${profile.enabled.modelID}`);
+function isBaseID(profile: ResolvedProfile): boolean {
+  return profile.canonical.id.endsWith(`/${profile.enabled.modelID}`);
 }
 
-function collapseAliases(candidates: readonly ModelProfile[]): ModelProfile[] {
+function collapseAliases(candidates: ReadonlyArray<ResolvedProfile>): Array<ResolvedProfile> {
   const preferred = sortBy(candidates, [(profile) => !isBaseID(profile), (profile) => profile.enabled.modelID.length]);
 
   // Equal-price aliases fail the ladder's strict price ordering.
   return uniqWith(
     preferred,
-    (left, right) => left.canonical!.id === right.canonical!.id && isEqual(left.enabled.cost, right.enabled.cost),
+    (left, right) => left.canonical.id === right.canonical.id && isEqual(left.enabled.cost, right.enabled.cost),
   );
 }
 
 function resolveCrossModel(
   parentRef: ModelRef,
-  enabledModels: readonly EnabledModel[],
+  enabledModels: ReadonlyArray<EnabledModel>,
   catalog: Catalog,
-): {
-  readonly rungs: readonly ModelRef[];
-  readonly legacyModels?: readonly EnabledModel[];
-  readonly details?: Readonly<Record<string, unknown>>;
-} {
+): CrossModelResolution {
   const profiles = buildProfiles(enabledModels, catalog);
   const parent = profiles.find((profile) => sameSelectableModel(profile.enabled, parentRef));
   const unresolved = parentUnresolved(parent);
-  if (unresolved || !parent) return { rungs: [], details: unresolved ?? { crossModel: 'parent_not_in_catalog' } };
+  if (unresolved || !parent || !isResolvedProfile(parent)) {
+    return { rungs: [], details: unresolved ?? { crossModel: 'parent_not_in_catalog' } };
+  }
 
   const eligible = profiles.filter(
-    (candidate) =>
-      candidateSkip(parent, candidate, parentRef) === undefined && !sameSelectableModel(candidate.enabled, parentRef),
+    (candidate): candidate is ResolvedProfile =>
+      candidateSkip(parent, candidate, parentRef) === undefined &&
+      !sameSelectableModel(candidate.enabled, parentRef) &&
+      isResolvedProfile(candidate),
   );
 
   const pool = [parent, ...eligible];
   const current = eligible.filter((candidate) => !isSuperseded(candidate, pool));
   const candidates = collapseAliases(current);
 
-  const chain = cheapestChain(candidates, parent.enabled.limits!.context);
+  const chain = cheapestChain(candidates, parent.enabled.limits.context);
   if (chain.length === 0) {
     const excluded = profiles.filter(
       (profile) =>
         candidateSkip(parent, profile, parentRef) === 'capabilities' ||
-        (eligible.includes(profile) && !current.includes(profile)),
+        (isResolvedProfile(profile) && eligible.includes(profile) && !current.includes(profile)),
     );
     const legacyModels = enabledModels.filter(
       (model) => !excluded.some((profile) => sameSelectableModel(model, profile.enabled)),
@@ -321,21 +411,25 @@ function resolveCrossModel(
   const superseded = eligible.length - current.length;
   const dropped = candidates.length - chain.length;
   const rungs = chain.map((candidate) => targetRef(candidate.enabled));
-  if (superseded === 0 && dropped === 0) return { rungs };
-
-  const details: Record<string, unknown> = {};
-  if (superseded > 0) details.superseded = superseded;
-  if (dropped > 0) {
-    details.crossModel = 'incomparable_candidates';
-    details.dropped = dropped;
+  if (superseded === 0 && dropped === 0) {
+    return { rungs };
   }
+
+  const details: ResolutionDetails =
+    superseded > 0 && dropped > 0
+      ? { superseded, crossModel: 'incomparable_candidates', dropped }
+      : superseded > 0
+        ? { superseded }
+        : { crossModel: 'incomparable_candidates', dropped };
 
   return { rungs, details };
 }
 
-function resolveLowEffort(parent: ModelRef, enabledModels: readonly EnabledModel[]): ModelRef | undefined {
+function resolveLowEffort(parent: ModelRef, enabledModels: ReadonlyArray<EnabledModel>): ModelRef | undefined {
   const self = enabledModels.find((model) => sameSelectableModel(model, parent));
-  if (effortRank(parent.variant) < effortRank('high') || !self?.variants.has('low')) return undefined;
+  if (effortRank(parent.variant) < effortRank('high') || !self?.variants.has('low')) {
+    return undefined;
+  }
   return { ...parent, variant: 'low' };
 }
 
@@ -343,9 +437,11 @@ function legacyInputCost(model: EnabledModel): number {
   return model.cost?.bands[0]?.price.input ?? Number.POSITIVE_INFINITY;
 }
 
-function resolveLegacySibling(parent: ModelRef, enabledModels: readonly EnabledModel[]): ModelRef | undefined {
+function resolveLegacySibling(parent: ModelRef, enabledModels: ReadonlyArray<EnabledModel>): ModelRef | undefined {
   const self = enabledModels.find((model) => sameSelectableModel(model, parent));
-  if (!self?.family) return undefined;
+  if (!self?.family) {
+    return undefined;
+  }
 
   const cheap = minBy(
     enabledModels.filter(
@@ -358,31 +454,35 @@ function resolveLegacySibling(parent: ModelRef, enabledModels: readonly EnabledM
     ),
     legacyInputCost,
   );
-  if (!cheap) return undefined;
+  if (!cheap) {
+    return undefined;
+  }
   return targetRef(cheap);
 }
 
 export type FastResolution = {
   /** Cheapest first; empty when no fast target exists. */
-  readonly rungs: readonly ModelRef[];
+  readonly rungs: ReadonlyArray<ModelRef>;
   readonly reason:
     | 'explicit_route'
     | 'same_generation_cheaper'
     | 'same_model_low'
     | 'exact_family_sibling'
     | 'no_fast_target';
-  readonly details?: Readonly<Record<string, unknown>>;
+  readonly details?: ResolutionDetails;
 };
 
 export function resolveFastDecision(
   parent: ModelRef,
-  enabledModels: readonly EnabledModel[],
+  enabledModels: ReadonlyArray<EnabledModel>,
   context: ResolveContext = {},
 ): FastResolution {
   const override = matchRoute(parent, context.routes ?? []).filter((rung) => isValidOverride(parent, rung));
-  if (override.length > 0) return { rungs: override, reason: 'explicit_route' };
+  if (override.length > 0) {
+    return { rungs: override, reason: 'explicit_route' };
+  }
 
-  const crossModel = context.modelsDev
+  const crossModel: CrossModelResolution = context.modelsDev
     ? resolveCrossModel(parent, enabledModels, context.modelsDev)
     : { rungs: [], legacyModels: enabledModels, details: { crossModel: 'models_dev_unavailable' } };
   const details = crossModel.details === undefined ? {} : { details: crossModel.details };
@@ -391,17 +491,21 @@ export function resolveFastDecision(
   }
 
   const lowEffort = resolveLowEffort(parent, enabledModels);
-  if (lowEffort) return { rungs: [lowEffort], reason: 'same_model_low', ...details };
+  if (lowEffort) {
+    return { rungs: [lowEffort], reason: 'same_model_low', ...details };
+  }
 
   const sibling = resolveLegacySibling(parent, crossModel.legacyModels ?? enabledModels);
-  if (sibling) return { rungs: [sibling], reason: 'exact_family_sibling', ...details };
+  if (sibling) {
+    return { rungs: [sibling], reason: 'exact_family_sibling', ...details };
+  }
 
   return { rungs: [], reason: 'no_fast_target', ...details };
 }
 
 export function resolveFast(
   parent: ModelRef,
-  enabledModels: readonly EnabledModel[],
+  enabledModels: ReadonlyArray<EnabledModel>,
   context: ResolveContext = {},
 ): ModelRef | undefined {
   return resolveFastDecision(parent, enabledModels, context).rungs[0];
