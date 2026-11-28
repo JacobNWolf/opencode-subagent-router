@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 
-import type { Catalog, ModelFamily, ModelMetadata } from '@opencode-ai/models';
+import type { Catalog, ModelMetadata } from '@opencode-ai/models';
 
 import {
   canonicalIdentityOf,
@@ -42,7 +42,7 @@ function enabled(
   };
 }
 
-function catalog(models: readonly ModelMetadata[]): Catalog {
+function catalog(models: ReadonlyArray<ModelMetadata>): Catalog {
   return {
     providers: {},
     models: Object.fromEntries(models.map((model) => [model.id, model])),
@@ -50,13 +50,20 @@ function catalog(models: readonly ModelMetadata[]): Catalog {
 }
 
 function metadata(id: string, family: string, overrides: Partial<ModelMetadata> = {}): ModelMetadata {
-  return {
+  const base: ModelMetadata = {
     id,
     name: overrides.name ?? id.slice(id.indexOf('/') + 1),
     description: id,
-    family: family as ModelFamily,
     ...overrides,
   };
+  return Object.assign(base, { family });
+}
+
+function claudeAgent(modelID: string, name?: string): EnabledModel {
+  if (name) {
+    return enabled('claude-agent', modelID, { sourceID: modelID, name });
+  }
+  return enabled('claude-agent', modelID, { sourceID: modelID });
 }
 
 describe('resolveCanonicalID', () => {
@@ -136,14 +143,14 @@ describe('resolveCanonicalID', () => {
       metadata('anthropic/claude-haiku-4-5-20251001', 'claude-haiku', { name: 'Claude Haiku 4.5' }),
       metadata('openrouter/opus-5-5', 'claude-opus', { name: 'Opus 5.5' }),
     ]);
-    const agent = (modelID: string, name?: string) =>
-      enabled('claude-agent', modelID, { sourceID: modelID, ...(name ? { name } : {}) });
-
-    expect(resolveCanonicalID(agent('claude-sonnet-5', 'Sonnet 5'), models)).toBe('anthropic/claude-sonnet-5');
-    expect(resolveCanonicalID(agent('opus', 'Opus 5.5'), models)).toBe('anthropic/claude-opus-5-5');
-    expect(resolveCanonicalID(agent('haiku-alias', 'Haiku 4.5'), models)).toBe('anthropic/claude-haiku-4-5-20251001');
-    expect(resolveCanonicalID(agent('mystery', 'Mystery 1'), models)).toBeUndefined();
-    expect(resolveCanonicalID(agent('unnamed'), models)).toBeUndefined();
+    expect(resolveCanonicalID(claudeAgent('claude-sonnet-5', 'Sonnet 5'), models)).toBe('anthropic/claude-sonnet-5');
+    expect(resolveCanonicalID(claudeAgent('opus', 'Opus 5.5'), models)).toBe('anthropic/claude-opus-5-5');
+    expect(resolveCanonicalID(claudeAgent('haiku-alias', 'Haiku 4.5'), models)).toBe(
+      'anthropic/claude-haiku-4-5-20251001',
+    );
+    expect(resolveCanonicalID(claudeAgent('mystery', 'Mystery 1'), models)).toBeUndefined();
+    expect(resolveCanonicalID(claudeAgent('unnamed'), models)).toBeUndefined();
+    expect(resolveCanonicalID(enabled('claude-agent', 'claude-sonnet-5'), models)).toBe('anthropic/claude-sonnet-5');
   });
 });
 
@@ -155,6 +162,8 @@ describe('generation inference', () => {
     expect(majorGenerationOf('anthropic/claude-sonnet-5')).toBe(5);
     expect(majorGenerationOf('anthropic/claude-3-5-sonnet-20241022')).toBe(3);
     expect(majorGenerationOf('acme/nebula')).toBeUndefined();
+    expect(majorGenerationOf('acme/nebula-99999999999999999999')).toBeUndefined();
+    expect(canonicalIdentityOf('acme/nebula-9', undefined)).toBeUndefined();
   });
 
   test('builds keys from invented names rather than known brands', () => {
@@ -248,6 +257,37 @@ describe('preservesCapabilities', () => {
       preservesCapabilities(
         parent,
         enabled('acme', 'old', { status: 'deprecated', capabilities: capabilities(), limits: limits() }),
+      ),
+    ).toBeFalse();
+  });
+
+  test('rejects missing metadata, output modalities, attachments, and structured output', () => {
+    expect(preservesCapabilities(parent, enabled('acme', 'bare'))).toBeFalse();
+    expect(
+      preservesCapabilities(
+        enabled('acme', 'audio-out', {
+          capabilities: capabilities({ output: new Set(['text', 'audio']) }),
+          limits: limits(),
+        }),
+        enabled('acme', 'text-out', { capabilities: capabilities(), limits: limits() }),
+      ),
+    ).toBeFalse();
+    expect(
+      preservesCapabilities(
+        enabled('acme', 'files', { capabilities: capabilities({ attachment: true }), limits: limits() }),
+        enabled('acme', 'no-files', { capabilities: capabilities({ attachment: false }), limits: limits() }),
+      ),
+    ).toBeFalse();
+    expect(
+      preservesCapabilities(
+        enabled('acme', 'json', { capabilities: capabilities({ structuredOutput: true }), limits: limits() }),
+        enabled('acme', 'no-json', { capabilities: capabilities({ structuredOutput: false }), limits: limits() }),
+      ),
+    ).toBeFalse();
+    expect(
+      preservesCapabilities(
+        parent,
+        enabled('acme', 'small-out', { capabilities: capabilities(), limits: limits({ output: 1000 }) }),
       ),
     ).toBeFalse();
   });

@@ -3,19 +3,21 @@ import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSyn
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { parseToValueStrict } from 'jsonc-morph';
-
-const parse = (source: string) => parseToValueStrict(source, { allowComments: true, allowTrailingCommas: true });
+const parse = (source: string) => Bun.JSONC.parse(source);
 
 const cli = join(import.meta.dir, '../bin/install.mjs');
 const node = Bun.which('node');
-if (!node) throw new Error('Node.js is required to test the installer.');
+if (!node) {
+  throw new Error('Node.js is required to test the installer.');
+}
 
 const packageName = '@jacobwolf/opencode-subagent-router';
-const directories: string[] = [];
+const directories: Array<string> = [];
 
 afterEach(() => {
-  for (const directory of directories.splice(0)) rmSync(directory, { recursive: true, force: true });
+  for (const directory of directories.splice(0)) {
+    rmSync(directory, { recursive: true, force: true });
+  }
 });
 
 function setup(source?: string) {
@@ -23,9 +25,11 @@ function setup(source?: string) {
   directories.push(directory);
 
   const config = join(directory, 'opencode.jsonc');
-  if (source !== undefined) writeFileSync(config, source);
+  if (source !== undefined) {
+    writeFileSync(config, source);
+  }
 
-  function runWithEnv(env: Record<string, string>, ...args: string[]) {
+  function runWithEnv(env: Record<string, string>, ...args: Array<string>) {
     const result = Bun.spawnSync([node!, cli, ...args], {
       cwd: directory,
       env: { ...process.env, OPENCODE_CONFIG: config, XDG_CONFIG_HOME: directory, ...env },
@@ -37,7 +41,7 @@ function setup(source?: string) {
     return { status: result.exitCode, stdout: result.stdout.toString(), stderr: result.stderr.toString() };
   }
 
-  const run = (...args: string[]) => runWithEnv({}, ...args);
+  const run = (...args: Array<string>) => runWithEnv({}, ...args);
 
   return { directory, config, run, runWithEnv };
 }
@@ -120,7 +124,7 @@ for (const source of [
   '{"temperature": .5}',
   '{"temperature": Infinity}',
   '{"model": "one" "plugins": []}',
-  '{"model": "\\x41"}',
+  String.raw`{"model": "\x41"}`,
 ]) {
   test(`refuses malformed config without changing it: ${source}`, () => {
     const { config, directory, run } = setup(source);
@@ -145,7 +149,7 @@ test('project ignores OPENCODE_CONFIG and prefers existing JSONC', () => {
   expect(
     runWithEnv({ OPENCODE_CONFIG: join(directory, 'ignored.json') }, '--project', '--opencode-version', '2').status,
   ).toBe(0);
-  expect(parse(readFileSync(config, 'utf8')).plugins).toEqual([packageName]);
+  expect(parse(readFileSync(config, 'utf8'))).toMatchObject({ plugins: [packageName] });
   expect(readdirSync(directory)).not.toContain('opencode.json');
   expect(readdirSync(directory)).not.toContain('ignored.json');
 });

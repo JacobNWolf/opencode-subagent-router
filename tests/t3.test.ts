@@ -1,10 +1,21 @@
 import { describe, expect, test } from 'bun:test';
 
+import type { RouteTarget } from '../src/routing/types';
 import type { CatalogModel } from '../src/runtime';
-import { cheapAnswers, opus, setupPlugin, type Setup } from './plugin-fixture';
+import { cheapAnswers, opus, setupPlugin } from './plugin-fixture';
+import type { Setup } from './plugin-fixture';
+
+type T3TaskInput = {
+  task?: unknown;
+  role?: string;
+  title?: string;
+  isolation?: string;
+  mode?: string;
+  target?: unknown;
+};
 
 const t3Tool = 't3-code-544c1eaf-e4af-483b-a4c5-4ea7a38b93d8_delegate_task';
-const t3Task = (overrides: Record<string, unknown> = {}) => ({
+const t3Task = (overrides: T3TaskInput = {}): T3TaskInput => ({
   task: 'Explain this workspace project from its source files',
   role: 'research',
   title: 'Explain project',
@@ -20,7 +31,7 @@ const sol: CatalogModel = {
 };
 const low = { id: 'variant', value: 'low' };
 const plan = { id: 'agent', value: 'plan' };
-const routeTo = (fast: Record<string, unknown>) => ({
+const routeTo = (fast: RouteTarget) => ({
   options: { routes: [{ parent: { model: 'openai/gpt-6.1-sol' }, fast }] },
 });
 
@@ -32,7 +43,7 @@ const setupT3 = (setup: Setup = {}) =>
     ...setup,
   });
 
-const expectUnchanged = async (fixture: Awaited<ReturnType<typeof setupT3>>, input: Record<string, unknown>) => {
+const expectUnchanged = async (fixture: Awaited<ReturnType<typeof setupT3>>, input: T3TaskInput) => {
   const original = structuredClone(input);
   expect(await fixture.run(t3Tool, input)).toEqual(original);
 };
@@ -85,9 +96,13 @@ describe('V2 T3 delegation routing', () => {
           [{ options: [plan] }, [plan, ...routed]],
           [{ options: { agent: 'plan' } }, [plan, ...routed]],
         ] as const) {
+          const callerModel =
+            variant === undefined
+              ? { providerID: 'openai', id: 'gpt-6.1-sol' }
+              : { providerID: 'openai', id: 'gpt-6.1-sol', variant };
           const fixture = await setupT3({
             ...routeTo(fast),
-            caller: { model: { providerID: 'openai', id: 'gpt-6.1-sol', ...(variant ? { variant } : {}) } },
+            caller: { model: callerModel },
           });
           const input = t3Task(target === undefined ? {} : { target });
           expect(await fixture.run(t3Tool, input)).toEqual(
@@ -106,7 +121,8 @@ describe('V2 T3 delegation routing', () => {
 
   test('classifies tasks without a role', async () => {
     const fixture = await setupT3();
-    expect(await fixture.run(t3Tool, { task: 'find files' })).toEqual({
+    const input: T3TaskInput = { task: 'find files' };
+    expect(await fixture.run(t3Tool, input)).toEqual({
       task: 'find files',
       target: { model: 'openai/gpt-6.1-sol', options: [low] },
     });

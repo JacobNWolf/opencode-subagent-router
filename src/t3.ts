@@ -5,7 +5,7 @@ import { isNotNil } from 'es-toolkit';
 import type { ModelRef } from './routing/resolve-fast';
 
 const DELEGATE_TOOL = regex.as<string, { flags: 'i' }>(
-  '^(?:mcp__)?t3[-_]code(?:[-_][\\da-f]{8}(?:[-_][\\da-f]{4}){3}[-_][\\da-f]{12})?(?:__|_)delegate_task$',
+  String.raw`^(?:mcp__)?t3[-_]code(?:[-_][\da-f]{8}(?:[-_][\da-f]{4}){3}[-_][\da-f]{12})?(?:__|_)delegate_task$`,
   'i',
 );
 
@@ -49,14 +49,22 @@ type T3Delegation =
 
 export const isT3DelegateTool = (tool: string) => DELEGATE_TOOL.test(tool);
 
-function optionsWithVariant(selections: Selection[], variant?: string): Selection[] {
-  if (variant === undefined) return selections;
+function optionsWithVariant(selections: Array<Selection>, variant?: string): Array<Selection> {
+  if (variant === undefined) {
+    return selections;
+  }
   return [...selections, { id: 'variant', value: variant }];
+}
+
+function isMutableDelegationInput(value: unknown): value is { target?: object } {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
 export function readT3Delegation(input: unknown): T3Delegation {
   const delegation = Option.getOrUndefined(decodeInput(input));
-  if (!delegation) return { level: 'warn', skip: 'invalid_delegation_input' };
+  if (!delegation || !isMutableDelegationInput(input)) {
+    return { level: 'warn', skip: 'invalid_delegation_input' };
+  }
 
   const {
     model,
@@ -87,11 +95,13 @@ export function readT3Delegation(input: unknown): T3Delegation {
       const sameModel = fast.providerID === parent.providerID && fast.modelID === parent.modelID;
 
       // Same-model inheritance cannot clear just the variant without discarding other inherited options.
-      if (sameModel && fast.variant === undefined) return { level: 'info', skip: 'inherited_variant' };
+      if (sameModel && fast.variant === undefined) {
+        return { level: 'info', skip: 'inherited_variant' };
+      }
 
-      const raw = input as { target?: Record<string, unknown> };
-      raw.target = {
-        ...raw.target,
+      const existingTarget = typeof input.target === 'object' && input.target !== null ? input.target : undefined;
+      input.target = {
+        ...existingTarget,
         model: `${fast.providerID}/${fast.modelID}`,
         options: optionsWithVariant(selections, fast.variant),
       };

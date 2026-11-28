@@ -54,11 +54,14 @@
   },
   "devDependencies": {
     "@changesets/cli": "^3.1.0",
+    "@cloudflare/oxlint-config": "^0.2.0",
     "@opencode/plugin": "^2.3.2",
+    "@oxlint/plugins": "1.95.0",
     "@types/bun": "latest",
     "oxfmt": "^0.68.0",
-    "oxlint": "^1.83.0",
-    "oxlint-tsgolint": "^7.0.2002",
+    "oxlint": "^1.94.0",
+    "oxlint-tsgolint": "^7.0.2009",
+    "tsrs": "^7.1.0-beta.tsrs2",
     "typescript": "^7"
   },
   "engines": {

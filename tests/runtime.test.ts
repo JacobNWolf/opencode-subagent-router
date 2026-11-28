@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { Effect, Option } from 'effect';
+import { Effect, Exit, Option } from 'effect';
 
 import { catalogFromModels, getOpenRouterApiKey, parseOptions, readOpenCodeOpenRouterKey } from '../src/runtime';
 
@@ -115,6 +115,22 @@ describe('catalogFromModels', () => {
       },
     ]);
     expect(catalogFromModels(undefined)).toEqual([]);
+    expect(
+      catalogFromModels([
+        {
+          id: 'bad-modality',
+          providerID: 'acme',
+          capabilities: { tools: true, input: ['text', 'smell'], output: ['text'] },
+          limit: { context: Number.POSITIVE_INFINITY, output: 1000 },
+        },
+      ]),
+    ).toEqual([
+      {
+        providerID: 'acme',
+        modelID: 'bad-modality',
+        variants: new Set(),
+      },
+    ]);
   });
 });
 
@@ -187,7 +203,7 @@ describe('OpenRouter credentials', () => {
   test('provides safe defaults for the process environment and file reader', async () => {
     const authExit = await Effect.runPromise(Effect.exit(readOpenCodeOpenRouterKey()));
     const keyExit = await Effect.runPromise(Effect.exit(getOpenRouterApiKey()));
-    expect(authExit._tag === 'Success' || authExit._tag === 'Failure').toBeTrue();
-    expect(keyExit._tag).toBe('Success');
+    expect(Exit.isSuccess(authExit) || Exit.isFailure(authExit)).toBeTrue();
+    expect(Exit.isSuccess(keyExit)).toBeTrue();
   });
 });

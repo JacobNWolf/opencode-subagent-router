@@ -10,7 +10,9 @@ const KEEP_NOUL = 0.55;
 const STEP_UP_NOUL = 0.35;
 
 function reasoningBand(answers: JevAnswers, rungCount: number): number {
-  if (answers.kind.choice === 'research') return 0;
+  if (answers.kind.choice === 'research') {
+    return 0;
+  }
   return Math.floor((answers.reasoning.score * rungCount) / HARD_SCORE);
 }
 

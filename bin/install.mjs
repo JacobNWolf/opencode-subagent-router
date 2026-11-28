@@ -23,7 +23,7 @@ import { isPlainObject } from 'es-toolkit';
 import { parseStrict } from 'jsonc-morph';
 
 const PACKAGE = '@jacobwolf/opencode-subagent-router';
-const opencodeVersion = regex('^v?([12])[.]\\d+[.]\\d+(?:[-+][\\w.-]+)?$');
+const opencodeVersion = regex(String.raw`^v?([12])[.]\d+[.]\d+(?:[-+][\w.-]+)?$`);
 const V1_UPGRADE_MESSAGE = 'OpenCode V1 is unsupported. Upgrade to OpenCode v0.5.0 or later.';
 const HELP = `Usage: npx ${PACKAGE} [install] [options]
 
@@ -37,8 +37,12 @@ Default: OPENCODE_CONFIG, or $XDG_CONFIG_HOME/opencode/opencode.json(c),
 falling back to ~/.config/opencode/opencode.json(c).`;
 
 function packageSpecifier(entry) {
-  if (Array.isArray(entry)) return entry[0];
-  if (isPlainObject(entry)) return entry.package;
+  if (Array.isArray(entry)) {
+    return entry[0];
+  }
+  if (isPlainObject(entry)) {
+    return entry.package;
+  }
 
   return entry;
 }
@@ -55,7 +59,7 @@ function detectMajorVersion() {
   try {
     version = execFileSync('opencode', ['--version'], {
       encoding: 'utf8',
-      timeout: 10000,
+      timeout: 10_000,
       stdio: ['ignore', 'pipe', 'pipe'],
     }).trim();
   } catch {
@@ -66,8 +70,12 @@ function detectMajorVersion() {
 }
 
 function configPath(values) {
-  if (values.config) return resolve(values.config);
-  if (!values.project && process.env.OPENCODE_CONFIG) return resolve(process.env.OPENCODE_CONFIG);
+  if (values.config) {
+    return resolve(values.config);
+  }
+  if (!values.project && process.env.OPENCODE_CONFIG) {
+    return resolve(process.env.OPENCODE_CONFIG);
+  }
 
   let directory = process.cwd();
 
@@ -76,7 +84,9 @@ function configPath(values) {
   }
 
   const jsonc = join(directory, 'opencode.jsonc');
-  if (existsSync(jsonc)) return jsonc;
+  if (existsSync(jsonc)) {
+    return jsonc;
+  }
 
   return join(directory, 'opencode.json');
 }
@@ -119,11 +129,15 @@ function writeConfig(path, source, output, existed) {
   try {
     writeFileSync(temporary, output, { flag: 'wx', mode: statSync(path).mode & 0o777 });
 
-    if (readFileSync(path, 'utf8') !== source) throw new Error('Config changed during install; retry.');
+    if (readFileSync(path, 'utf8') !== source) {
+      throw new Error('Config changed during install; retry.');
+    }
 
     renameSync(temporary, path);
   } finally {
-    if (existsSync(temporary)) unlinkSync(temporary);
+    if (existsSync(temporary)) {
+      unlinkSync(temporary);
+    }
   }
 
   console.log(`Backup: ${backup}`);
@@ -146,18 +160,28 @@ function install() {
     return;
   }
 
-  if (positionals.length > 1 || (positionals[0] && positionals[0] !== 'install')) throw new Error(HELP);
-  if (values.project && values.config) throw new Error('Use either --project or --config, not both.');
+  if (positionals.length > 1 || (positionals[0] && positionals[0] !== 'install')) {
+    throw new Error(HELP);
+  }
+  if (values.project && values.config) {
+    throw new Error('Use either --project or --config, not both.');
+  }
 
   const major = values['opencode-version'] ?? detectMajorVersion();
-  if (major === '1') throw new Error(V1_UPGRADE_MESSAGE);
-  if (major !== '2') throw new Error('Supported OpenCode version: 2.');
+  if (major === '1') {
+    throw new Error(V1_UPGRADE_MESSAGE);
+  }
+  if (major !== '2') {
+    throw new Error('Supported OpenCode version: 2.');
+  }
 
   const key = 'plugins';
   let path = configPath(values);
   const existed = existsSync(path);
 
-  if (existed) path = realpathSync(path);
+  if (existed) {
+    path = realpathSync(path);
+  }
 
   const source = existed ? readFileSync(path, 'utf8') : '{\n  "$schema": "https://opencode.ai/config.json"\n}\n';
   const { root, config } = readConfig(source, path);

@@ -2,7 +2,8 @@ import { describe, expect, test } from 'bun:test';
 
 import { cartesianProduct } from 'es-toolkit';
 
-import { decide, type Verdict } from '../src/decide';
+import { decide } from '../src/decide';
+import type { Verdict } from '../src/decide';
 import type { JevAnswers } from '../src/jev';
 
 const answers = (overrides: Partial<JevAnswers> = {}): JevAnswers => ({
@@ -15,6 +16,8 @@ const answers = (overrides: Partial<JevAnswers> = {}): JevAnswers => ({
 const at = (score: number, noul = 0.1) =>
   answers({ reasoning: { type: 'score', score, confidence: 0.9 }, keep_parent: { type: 'noul', noul } });
 const rungOf = (verdict: Verdict) => (verdict.action === 'downgrade' ? verdict.rung : verdict.reason);
+const research = (score: number, noul: number) =>
+  rungOf(decide({ ...at(score, noul), kind: { type: 'choice', choice: 'research', confidence: 1 } }, 2));
 
 describe('decide', () => {
   test('keeps low-confidence tasks', () => {
@@ -83,7 +86,9 @@ describe('decide', () => {
       const verdict = decide(input, 1);
 
       expect(verdict.action).toBe(legacy);
-      if (verdict.action === 'downgrade') expect(verdict.rung).toBe(0);
+      if (verdict.action === 'downgrade') {
+        expect(verdict.rung).toBe(0);
+      }
     }
   });
 
@@ -93,9 +98,6 @@ describe('decide', () => {
   });
 
   test('starts research at the cheapest rung and still steps up on a keep-parent signal', () => {
-    const research = (score: number, noul: number) =>
-      rungOf(decide({ ...at(score, noul), kind: { type: 'choice', choice: 'research', confidence: 1 } }, 2));
-
     expect([research(1.42, 0.23), research(1.42, 0.35), research(1.91, 0.1)]).toEqual([0, 1, 'hard_task']);
   });
 

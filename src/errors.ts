@@ -1,28 +1,24 @@
-import { Effect } from 'effect';
+import { Effect, Schema } from 'effect';
 
-export type OpenCodeError = {
-  readonly _tag: 'OpenCodeError';
-  readonly operation: string;
-  readonly cause: unknown;
-};
-
-export const openCodeError = (operation: string, cause: unknown): OpenCodeError => ({
-  _tag: 'OpenCodeError',
-  operation,
-  cause,
+const OpenCodeErrorSchema = Schema.TaggedStruct('OpenCodeError', {
+  operation: Schema.String,
+  cause: Schema.Unknown,
 });
 
-export type OperationTimeoutError = {
-  readonly _tag: 'OperationTimeoutError';
-  readonly operation: string;
-  readonly timeoutMs: number;
-};
+export type OpenCodeError = typeof OpenCodeErrorSchema.Type;
 
-const operationTimeoutError = (operation: string, timeoutMs: number): OperationTimeoutError => ({
-  _tag: 'OperationTimeoutError',
-  operation,
-  timeoutMs,
+export const openCodeError = (operation: string, cause: unknown): OpenCodeError =>
+  OpenCodeErrorSchema.make({ operation, cause });
+
+const OperationTimeoutErrorSchema = Schema.TaggedStruct('OperationTimeoutError', {
+  operation: Schema.String,
+  timeoutMs: Schema.Number,
 });
+
+export type OperationTimeoutError = typeof OperationTimeoutErrorSchema.Type;
+
+const operationTimeoutError = (operation: string, timeoutMs: number): OperationTimeoutError =>
+  OperationTimeoutErrorSchema.make({ operation, timeoutMs });
 
 export function withOperationTimeout<A, E, R>(
   effect: Effect.Effect<A, E, R>,

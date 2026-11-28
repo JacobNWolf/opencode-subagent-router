@@ -3,37 +3,47 @@ import { compact, median as calculateMedian, uniq } from 'es-toolkit';
 
 import type { CostEstimate, ModelProfile, PriceBand, PriceSchedule, TokenPrice } from './types';
 
-export function median(values: readonly number[]): number | undefined {
+export function median(values: ReadonlyArray<number>): number | undefined {
   const finite = values.filter((value) => Number.isFinite(value) && value > 0);
 
-  if (finite.length === 0) return undefined;
+  if (finite.length === 0) {
+    return undefined;
+  }
   return calculateMedian(finite);
 }
 
 export function tokenPriceOf(cost: Pick<ModelCost, 'input' | 'output'>): TokenPrice | undefined {
-  if (!Number.isFinite(cost.input) || !Number.isFinite(cost.output)) return undefined;
-  if (cost.input < 0 || cost.output < 0) return undefined;
+  if (!Number.isFinite(cost.input) || !Number.isFinite(cost.output)) {
+    return undefined;
+  }
+  if (cost.input < 0 || cost.output < 0) {
+    return undefined;
+  }
 
   return { input: cost.input, output: cost.output };
 }
 
 export function priceScheduleOf(cost?: ModelCost): PriceSchedule | undefined {
-  if (!cost) return undefined;
+  if (!cost) {
+    return undefined;
+  }
 
   const base = tokenPriceOf(cost);
-  if (!base) return undefined;
+  if (!base) {
+    return undefined;
+  }
 
-  const tiers = (cost.tiers ?? []).map((tier): PriceBand | undefined => {
+  const tiers: Array<PriceBand> = [];
+  for (const tier of cost.tiers ?? []) {
     const price = tokenPriceOf(tier);
-    if (!price) return undefined;
-    return { fromContext: tier.tier.size, price };
-  });
-  if (tiers.some((tier) => tier === undefined)) return undefined;
+    if (!price) {
+      return undefined;
+    }
+    tiers.push({ fromContext: tier.tier.size, price });
+  }
 
   return {
-    bands: [{ fromContext: 0, price: base }, ...(tiers as PriceBand[])].toSorted(
-      (left, right) => left.fromContext - right.fromContext,
-    ),
+    bands: [{ fromContext: 0, price: base }, ...tiers].toSorted((left, right) => left.fromContext - right.fromContext),
   };
 }
 
@@ -41,34 +51,41 @@ export function priceAt(schedule: PriceSchedule, contextTokens: number): TokenPr
   let selected: PriceBand | undefined;
 
   for (const band of schedule.bands) {
-    if (band.fromContext > contextTokens) break;
+    if (band.fromContext > contextTokens) {
+      break;
+    }
     selected = band;
   }
 
   return selected?.price;
 }
 
-export function medianPrice(prices: readonly TokenPrice[]): TokenPrice | undefined {
+export function medianPrice(prices: ReadonlyArray<TokenPrice>): TokenPrice | undefined {
   const input = median(prices.map((price) => price.input));
   const output = median(prices.map((price) => price.output));
 
-  if (input === undefined || output === undefined) return undefined;
+  if (input === undefined || output === undefined) {
+    return undefined;
+  }
 
   return { input, output };
 }
 
-export function scheduleThresholds(schedules: readonly PriceSchedule[]): number[] {
+export function scheduleThresholds(schedules: ReadonlyArray<PriceSchedule>): Array<number> {
   return uniq(schedules.flatMap((schedule) => schedule.bands.map((band) => band.fromContext))).toSorted(
     (left, right) => left - right,
   );
 }
 
-export function marketCost(providerSchedules: ReadonlyMap<string, readonly PriceSchedule[]>): CostEstimate | undefined {
+export function marketCost(
+  providerSchedules: ReadonlyMap<string, ReadonlyArray<PriceSchedule>>,
+): CostEstimate | undefined {
   const allSchedules = [...providerSchedules.values()].flat();
   const thresholds = scheduleThresholds(allSchedules);
   let providerSamples = Number.POSITIVE_INFINITY;
 
-  const bands = thresholds.map((fromContext): PriceBand | undefined => {
+  const bands: Array<PriceBand> = [];
+  for (const fromContext of thresholds) {
     const representatives = compact(
       [...providerSchedules.values()].map((aliases) =>
         medianPrice(compact(aliases.map((schedule) => priceAt(schedule, fromContext)))),
@@ -77,16 +94,19 @@ export function marketCost(providerSchedules: ReadonlyMap<string, readonly Price
 
     providerSamples = Math.min(providerSamples, representatives.length);
     const price = medianPrice(representatives);
+    if (price === undefined) {
+      return undefined;
+    }
 
-    if (price === undefined) return undefined;
+    bands.push({ fromContext, price });
+  }
 
-    return { fromContext, price };
-  });
-
-  if (bands.length === 0 || bands.some((band) => band === undefined)) return undefined;
+  if (bands.length === 0) {
+    return undefined;
+  }
 
   return {
-    schedule: { bands: bands as PriceBand[] },
+    schedule: { bands },
     providerSamples,
   };
 }
@@ -110,8 +130,12 @@ export function scheduleIsStrictlyCheaper(
   for (const point of points) {
     const candidatePrice = priceAt(candidate, point);
     const parentPrice = priceAt(parent, point);
-    if (!candidatePrice || !parentPrice || !isCheaperOrEqual(candidatePrice, parentPrice)) return false;
-    if (isStrictlyCheaper(candidatePrice, parentPrice)) foundStrictSaving = true;
+    if (!candidatePrice || !parentPrice || !isCheaperOrEqual(candidatePrice, parentPrice)) {
+      return false;
+    }
+    if (isStrictlyCheaper(candidatePrice, parentPrice)) {
+      foundStrictSaving = true;
+    }
   }
 
   return foundStrictSaving;
@@ -120,7 +144,7 @@ export function scheduleIsStrictlyCheaper(
 /**
  * Incomparable candidates are excluded, but an ambiguous cheapest price rejects the entire ladder.
  */
-export function cheapestChain(candidates: readonly ModelProfile[], maxContext: number): ModelProfile[] {
+export function cheapestChain(candidates: ReadonlyArray<ModelProfile>, maxContext: number): Array<ModelProfile> {
   const cheaper = (a: ModelProfile, b: ModelProfile) =>
     a.marketCost !== undefined &&
     b.marketCost !== undefined &&
@@ -136,6 +160,8 @@ export function cheapestChain(candidates: readonly ModelProfile[], maxContext: n
     .toSorted((left, right) => Number(cheaper(right, left)) - Number(cheaper(left, right)));
 
   const [floor] = chain;
-  if (!floor || candidates.filter((other) => cheaper(floor, other)).length !== candidates.length - 1) return [];
+  if (!floor || candidates.filter((other) => cheaper(floor, other)).length !== candidates.length - 1) {
+    return [];
+  }
   return chain;
 }

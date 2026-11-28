@@ -14,7 +14,7 @@ import type { CostEstimate, EnabledModel, ModelProfile, PriceSchedule } from '..
 const schedule = (
   input: number,
   output: number,
-  tiers: readonly { fromContext: number; input: number; output: number }[] = [],
+  tiers: ReadonlyArray<{ fromContext: number; input: number; output: number }> = [],
 ): PriceSchedule => ({
   bands: [
     { fromContext: 0, price: { input, output } },
@@ -64,6 +64,15 @@ describe('priceScheduleOf', () => {
         { fromContext: 272_000, price: { input: 20, output: 75 } },
       ],
     });
+    expect(priceScheduleOf(undefined)).toBeUndefined();
+    expect(priceScheduleOf({ input: -1, output: 5 })).toBeUndefined();
+    expect(
+      priceScheduleOf({
+        input: 10,
+        output: 50,
+        tiers: [{ input: -1, output: 75, tier: { type: 'context', size: 272_000 } }],
+      }),
+    ).toBeUndefined();
   });
 });
 
@@ -79,6 +88,8 @@ describe('marketCost', () => {
     );
     expect(estimate?.providerSamples).toBe(2);
     expect(estimate?.schedule.bands[0]?.price).toEqual({ input: 2, output: 4 });
+    expect(marketCost(new Map([['zero', [schedule(0, 0)]]]))).toBeUndefined();
+    expect(marketCost(new Map())).toBeUndefined();
   });
 });
 
@@ -99,9 +110,15 @@ describe('schedule comparison', () => {
   });
 });
 
-describe('cheapestChain', () => {
-  const ids = (profiles: readonly ModelProfile[]) => profiles.map((p) => p.enabled.modelID);
+const ids = (profiles: ReadonlyArray<ModelProfile>) => profiles.map((p) => p.enabled.modelID);
 
+const tiered = (modelID: string, input: number, over: number) =>
+  profile(modelID, {
+    schedule: schedule(input, input * 4, [{ fromContext: 200_000, input: over, output: over * 4 }]),
+    providerSamples: 1,
+  });
+
+describe('cheapestChain', () => {
   test('orders a strict price chain cheapest first', () => {
     const chain = cheapestChain(
       [profile('mid', estimate(4, 16)), profile('small', estimate(1, 4)), profile('big', estimate(8, 32))],
@@ -184,11 +201,6 @@ describe('cheapestChain', () => {
   });
 
   test('compares tiers only up to the parent context', () => {
-    const tiered = (modelID: string, input: number, over: number) =>
-      profile(modelID, {
-        schedule: schedule(input, input * 4, [{ fromContext: 200_000, input: over, output: over * 4 }]),
-        providerSamples: 1,
-      });
     const candidates = [tiered('small', 1, 20), tiered('mid', 4, 8)];
     expect(ids(cheapestChain(candidates, 100_000))).toEqual(['small', 'mid']);
     expect(cheapestChain(candidates, 1_000_000)).toEqual([]);

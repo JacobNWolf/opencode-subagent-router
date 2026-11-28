@@ -1,6 +1,7 @@
 import { Effect, Schema } from 'effect';
 
-import { withOperationTimeout, type OperationTimeoutError } from './errors';
+import { withOperationTimeout } from './errors';
+import type { OperationTimeoutError } from './errors';
 
 const JEV_URL = 'https://openrouter.ai/api/alpha/decisions';
 const JEV_MODEL = 'typesafe/jev-1.13';
@@ -68,32 +69,32 @@ const JevResponseSchema = Schema.fromJsonString(Schema.Struct({ answers: JevAnsw
 
 export type JevAnswers = typeof JevAnswersSchema.Type;
 
-export type JevTransportError = {
-  readonly _tag: 'JevTransportError';
-  readonly operation: 'request' | 'response_body';
-  readonly cause: unknown;
-};
-
-export type JevHttpError = {
-  readonly _tag: 'JevHttpError';
-  readonly status: number;
-  readonly body: string;
-};
-
-export type JevResponseError = {
-  readonly _tag: 'JevResponseError';
-  readonly cause: unknown;
-};
-
-export const jevTransportError = (operation: JevTransportError['operation'], cause: unknown): JevTransportError => ({
-  _tag: 'JevTransportError',
-  operation,
-  cause,
+const JevTransportErrorSchema = Schema.TaggedStruct('JevTransportError', {
+  operation: Schema.Literals(['request', 'response_body']),
+  cause: Schema.Unknown,
 });
 
-const jevHttpError = (status: number, body: string): JevHttpError => ({ _tag: 'JevHttpError', status, body });
+export type JevTransportError = typeof JevTransportErrorSchema.Type;
 
-const jevResponseError = (cause: unknown): JevResponseError => ({ _tag: 'JevResponseError', cause });
+const JevHttpErrorSchema = Schema.TaggedStruct('JevHttpError', {
+  status: Schema.Number,
+  body: Schema.String,
+});
+
+export type JevHttpError = typeof JevHttpErrorSchema.Type;
+
+const JevResponseErrorSchema = Schema.TaggedStruct('JevResponseError', {
+  cause: Schema.Unknown,
+});
+
+export type JevResponseError = typeof JevResponseErrorSchema.Type;
+
+export const jevTransportError = (operation: JevTransportError['operation'], cause: unknown): JevTransportError =>
+  JevTransportErrorSchema.make({ operation, cause });
+
+const jevHttpError = (status: number, body: string): JevHttpError => JevHttpErrorSchema.make({ status, body });
+
+const jevResponseError = (cause: unknown): JevResponseError => JevResponseErrorSchema.make({ cause });
 
 export type JevError = JevTransportError | JevHttpError | JevResponseError | OperationTimeoutError;
 

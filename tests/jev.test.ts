@@ -2,7 +2,8 @@ import { describe, expect, test } from 'bun:test';
 
 import { Effect } from 'effect';
 
-import { askJev, QUESTIONS, type JevAnswers } from '../src/jev';
+import { askJev, QUESTIONS } from '../src/jev';
+import type { JevAnswers } from '../src/jev';
 
 const result: JevAnswers = {
   kind: { type: 'choice', choice: 'mechanical', confidence: 0.9 },
@@ -11,18 +12,35 @@ const result: JevAnswers = {
 };
 
 function bodyText(body: unknown): string {
-  if (typeof body !== 'string') throw new TypeError('Expected a string request body');
+  if (typeof body !== 'string') {
+    throw new TypeError('Expected a string request body');
+  }
   return body;
 }
 
+type CapturedRequest = {
+  url?: string;
+  init?: RequestInit;
+};
+
+const assertEmptyOptionalStateFetcher = async (_url: string | URL | Request, init?: RequestInit) => {
+  expect(JSON.parse(bodyText(init?.body))).toMatchObject({
+    state: { subagent_type: '', description: '', prompt: 'prompt' },
+  });
+  return Response.json({ answers: result });
+};
+
 describe('askJev', () => {
   test('sends a bounded Decisions API request and returns answers', async () => {
-    let request: { url?: string; init?: RequestInit } = {};
+    let request: CapturedRequest = {};
     const fetcher = async (url: string | URL | Request, init?: RequestInit) => {
-      request = {
-        url: url instanceof Request ? url.url : url.toString(),
-        ...(init === undefined ? {} : { init }),
+      const captured: CapturedRequest = {
+        url: typeof url === 'object' && 'url' in url ? url.url : url.toString(),
       };
+      if (init !== undefined) {
+        captured.init = init;
+      }
+      request = captured;
       return Response.json({ answers: result });
     };
 
@@ -42,11 +60,7 @@ describe('askJev', () => {
     expect(request.init?.method).toBe('POST');
     expect(request.init?.headers).toEqual({ Authorization: 'Bearer secret', 'Content-Type': 'application/json' });
     expect(request.init?.signal).toBeInstanceOf(AbortSignal);
-    const body = JSON.parse(bodyText(request.init?.body)) as {
-      model: string;
-      state: { subagent_type: string; description: string; prompt: string };
-      questions: unknown;
-    };
+    const body: unknown = JSON.parse(bodyText(request.init?.body));
     expect(body).toEqual({
       model: 'typesafe/jev-1.13',
       state: { subagent_type: 'general', description: 'format', prompt: 'x'.repeat(2000) },
@@ -55,20 +69,16 @@ describe('askJev', () => {
   });
 
   test('fills optional state fields with empty strings', async () => {
-    const fetcher = async (_url: string | URL | Request, init?: RequestInit) => {
-      const body = JSON.parse(bodyText(init?.body)) as {
-        state: { subagent_type: string; description: string; prompt: string };
-      };
-      expect(body.state).toEqual({ subagent_type: '', description: '', prompt: 'prompt' });
-      return Response.json({ answers: result });
-    };
-
-    await Effect.runPromise(askJev({ apiKey: 'key', state: { prompt: 'prompt' }, timeoutMs: 10 }, fetcher));
+    await Effect.runPromise(
+      askJev({ apiKey: 'key', state: { prompt: 'prompt' }, timeoutMs: 10 }, assertEmptyOptionalStateFetcher),
+    );
   });
 
   test('uses the global fetch adapter by default', async () => {
     const originalFetch = globalThis.fetch;
-    globalThis.fetch = (async () => Response.json({ answers: result })) as unknown as typeof fetch;
+    globalThis.fetch = Object.assign(async () => Response.json({ answers: result }), {
+      preconnect: originalFetch.preconnect,
+    });
     try {
       const answers = await Effect.runPromise(askJev({ apiKey: 'key', state: { prompt: 'prompt' }, timeoutMs: 100 }));
       expect(answers).toEqual(result);
@@ -85,18 +95,24 @@ describe('askJev', () => {
         }),
       ),
     );
-    expect(requestError).toMatchObject({ _tag: 'JevTransportError', operation: 'request' });
+    expect(requestError._tag).toBe('JevTransportError');
+    expect(requestError).toMatchObject({ operation: 'request' });
 
     const responseError = await Effect.runPromise(
       Effect.flip(
-        askJev(
-          { apiKey: 'key', state: { prompt: 'prompt' }, timeoutMs: 100 },
-          async () =>
-            ({ ok: true, text: async () => Promise.reject(new Error('body unavailable')) }) as unknown as Response,
-        ),
+        askJev({ apiKey: 'key', state: { prompt: 'prompt' }, timeoutMs: 100 }, async () => {
+          return new Response(
+            new ReadableStream({
+              start(controller) {
+                controller.error(new Error('body unavailable'));
+              },
+            }),
+          );
+        }),
       ),
     );
-    expect(responseError).toMatchObject({ _tag: 'JevTransportError', operation: 'response_body' });
+    expect(responseError._tag).toBe('JevTransportError');
+    expect(responseError).toMatchObject({ operation: 'response_body' });
   });
 
   test('includes the response body in tagged HTTP errors', async () => {

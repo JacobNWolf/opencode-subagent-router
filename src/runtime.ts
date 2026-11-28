@@ -14,7 +14,7 @@ import type { EnabledModel, ModelCapabilities, ModelLimits, Route } from './rout
 export type RouterOptions = {
   readonly timeoutMs: number;
   readonly confidenceMin: number;
-  readonly routes: readonly Route[];
+  readonly routes: ReadonlyArray<Route>;
 };
 
 type SourceModel = {
@@ -28,11 +28,11 @@ type SourceModel = {
   readonly cost?: {
     readonly input?: number;
     readonly output?: number;
-    readonly tiers?: readonly {
+    readonly tiers?: ReadonlyArray<{
       readonly input?: number;
       readonly output?: number;
       readonly tier?: { readonly type?: string; readonly size?: number };
-    }[];
+    }>;
     readonly context_over_200k?: {
       readonly input?: number;
       readonly output?: number;
@@ -48,10 +48,10 @@ type SourceModel = {
     readonly output?: number | undefined;
   };
   readonly modalities?: {
-    readonly input?: readonly string[];
-    readonly output?: readonly string[];
+    readonly input?: ReadonlyArray<string>;
+    readonly output?: ReadonlyArray<string>;
   };
-  readonly variants?: Readonly<Record<string, unknown>>;
+  readonly variants?: Readonly<Record<string, { readonly id: string }>>;
 };
 
 const RouteTargetSchema = Schema.Struct({
@@ -82,7 +82,13 @@ const decodeTimeout = Schema.decodeUnknownOption(PositiveNumber);
 const decodeConfidence = Schema.decodeUnknownOption(Probability);
 const decodeRoute = Schema.decodeUnknownOption(RouteSchema);
 
-export function parseOptions(options?: Readonly<Record<string, unknown>>): RouterOptions {
+export type RawRouterOptions = {
+  readonly timeoutMs?: unknown;
+  readonly confidenceMin?: unknown;
+  readonly routes?: unknown;
+};
+
+export function parseOptions(options?: RawRouterOptions): RouterOptions {
   const routes = Array.isArray(options?.routes)
     ? compactArray(options.routes.map((route) => Option.getOrUndefined(decodeRoute(route))))
     : [];
@@ -94,13 +100,17 @@ export function parseOptions(options?: Readonly<Record<string, unknown>>): Route
   };
 }
 
-const MODALITIES = new Set<Modality>(['text', 'audio', 'image', 'video', 'pdf']);
+const isModality = Schema.is(Schema.Literals(['text', 'audio', 'image', 'video', 'pdf']));
 
-function modalitySet(raw?: readonly string[]): ReadonlySet<Modality> | undefined {
-  if (!raw) return undefined;
+function modalitySet(raw?: ReadonlyArray<string>): ReadonlySet<Modality> | undefined {
+  if (!raw) {
+    return undefined;
+  }
 
-  const items = raw.filter((item): item is Modality => MODALITIES.has(item as Modality));
-  if (items.length !== raw.length) return undefined;
+  const items = raw.filter(isModality);
+  if (items.length !== raw.length) {
+    return undefined;
+  }
   return new Set(items);
 }
 
@@ -127,8 +137,12 @@ function capabilitiesOf(rawModel: SourceModel): ModelCapabilities | undefined {
 }
 
 function limitsOf(limit: SourceModel['limit']): ModelLimits | undefined {
-  if (limit?.context === undefined || limit.output === undefined) return undefined;
-  if (!Number.isFinite(limit.context) || !Number.isFinite(limit.output)) return undefined;
+  if (limit?.context === undefined || limit.output === undefined) {
+    return undefined;
+  }
+  if (!Number.isFinite(limit.context) || !Number.isFinite(limit.output)) {
+    return undefined;
+  }
 
   return compact({
     context: limit.context,
@@ -150,18 +164,18 @@ export type CatalogModel = {
   readonly capabilities?:
     | {
         readonly tools?: boolean | undefined;
-        readonly input?: readonly string[] | undefined;
-        readonly output?: readonly string[] | undefined;
+        readonly input?: ReadonlyArray<string> | undefined;
+        readonly output?: ReadonlyArray<string> | undefined;
       }
     | Model.Info['capabilities']
     | undefined;
   readonly cost?:
-    | readonly { readonly tier?: unknown; readonly input: number; readonly output: number }[]
+    | ReadonlyArray<{ readonly tier?: unknown; readonly input: number; readonly output: number }>
     | Model.Info['cost']
     | undefined;
   readonly limit?: SourceModel['limit'] | Model.Info['limit'] | undefined;
   readonly variants?:
-    | readonly { readonly id: string | Model.Info['variants'][number]['id'] }[]
+    | ReadonlyArray<{ readonly id: string | Model.Info['variants'][number]['id'] }>
     | Model.Info['variants']
     | undefined;
 };
@@ -184,7 +198,7 @@ function sourceModelOf(model: CatalogModel): SourceModel {
 }
 
 /** Normalizes the V2 `ctx.model.list()` catalog for route resolution. */
-export function catalogFromModels(models: readonly CatalogModel[] | undefined): EnabledModel[] {
+export function catalogFromModels(models: ReadonlyArray<CatalogModel> | undefined): Array<EnabledModel> {
   return (models ?? [])
     .filter((model) => model.enabled !== false)
     .map((model) => {
@@ -210,23 +224,22 @@ export function catalogFromModels(models: readonly CatalogModel[] | undefined): 
     });
 }
 
-export type CredentialError = {
-  readonly _tag: 'CredentialError';
-  readonly path: string;
-  readonly cause: unknown;
-};
-
-const credentialError = (path: string, cause: unknown): CredentialError => ({
-  _tag: 'CredentialError',
-  path,
-  cause,
+const CredentialErrorSchema = Schema.TaggedStruct('CredentialError', {
+  path: Schema.String,
+  cause: Schema.Unknown,
 });
+
+export type CredentialError = typeof CredentialErrorSchema.Type;
+
+const credentialError = (path: string, cause: unknown): CredentialError => CredentialErrorSchema.make({ path, cause });
 
 const readTextFile = (path: string) => readFileSync(path, 'utf8');
 
 function nonEmptyString(value: string | undefined): Option.Option<string> {
   const trimmed = value?.trim();
-  if (!trimmed) return Option.none();
+  if (!trimmed) {
+    return Option.none();
+  }
   return Option.some(trimmed);
 }
 
@@ -253,7 +266,9 @@ export function getOpenRouterApiKey(
   readText: (path: string) => string = readTextFile,
 ): Effect.Effect<Option.Option<string>> {
   const direct = nonEmptyString(env.OPENROUTER_API_KEY);
-  if (Option.isSome(direct)) return Effect.succeed(direct);
+  if (Option.isSome(direct)) {
+    return Effect.succeed(direct);
+  }
 
   return readOpenCodeOpenRouterKey(env, readText).pipe(Effect.catch(() => Effect.succeed(Option.none())));
 }
