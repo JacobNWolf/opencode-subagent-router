@@ -9,13 +9,15 @@ import { catalogFromModels, getOpenRouterApiKey, parseOptions, readOpenCodeOpenR
 
 describe('parseOptions', () => {
   test('uses defaults for absent or invalid values', () => {
-    expect(parseOptions()).toEqual({ timeoutMs: 2000, confidenceMin: 0.5, routes: [] });
-    expect(parseOptions({ timeoutMs: Number.NaN, confidenceMin: 2, routes: 'nope' })).toEqual({
+    expect(parseOptions()).toEqual({ mode: 'hybrid', timeoutMs: 2000, confidenceMin: 0.5, routes: [] });
+    expect(parseOptions({ mode: 'invalid', timeoutMs: Number.NaN, confidenceMin: 2, routes: 'nope' })).toEqual({
+      mode: 'hybrid',
       timeoutMs: 2000,
       confidenceMin: 0.5,
       routes: [],
     });
-    expect(parseOptions({ timeoutMs: 0, confidenceMin: Number.POSITIVE_INFINITY })).toEqual({
+    expect(parseOptions({ mode: 42, timeoutMs: 0, confidenceMin: Number.POSITIVE_INFINITY })).toEqual({
+      mode: 'hybrid',
       timeoutMs: 2000,
       confidenceMin: 0.5,
       routes: [],
@@ -34,6 +36,7 @@ describe('parseOptions', () => {
     };
     expect(
       parseOptions({
+        mode: 'parent',
         timeoutMs: 500,
         confidenceMin: 0,
         routes: [
@@ -52,7 +55,8 @@ describe('parseOptions', () => {
           ladder,
         ],
       }),
-    ).toEqual({ timeoutMs: 500, confidenceMin: 0, routes: [valid, stringVariant, ladder] });
+    ).toEqual({ mode: 'parent', timeoutMs: 500, confidenceMin: 0, routes: [valid, stringVariant, ladder] });
+    expect(parseOptions({ mode: 'classifier' }).mode).toBe('classifier');
   });
 });
 

@@ -3,9 +3,11 @@ import type { Plugin as V2 } from '@opencode/plugin/effect';
 import { Cause, Duration, Effect, Exit, Option, Schema, Stream } from 'effect';
 import type { Scope } from 'effect';
 
+import { compact } from './compact';
 import { decide } from './decide';
 import { openCodeError, withOperationTimeout } from './errors';
 import type { OpenCodeError } from './errors';
+import { buildRoutingInstruction, classifyParentModel, INSTRUCTION_KEY, ParentChoiceKind } from './instructions';
 import { askJev } from './jev';
 import type { JevAnswers } from './jev';
 import { loadModelMetadata } from './models-dev';
@@ -18,6 +20,8 @@ import { isT3DelegateTool, readT3Delegation } from './t3';
 
 const ID = 'opencode-subagent-router';
 const SERVICE = 'jev-router';
+
+type SessionID = Parameters<V2.Context['session']['get']>[0]['sessionID'];
 
 type LogExtra = {
   readonly error?: string;
@@ -45,10 +49,26 @@ function withDefaults(overrides: Partial<RouterDependencies>): RouterDependencie
   return {
     ask: overrides.ask ?? askJev,
     apiKey: overrides.apiKey ?? getOpenRouterApiKey,
-
     loadModelMetadata: overrides.loadModelMetadata ?? loadModelMetadata,
   };
 }
+
+function toModelRef(model: {
+  readonly providerID: string;
+  readonly id: string;
+  readonly variant?: string | undefined;
+}): ModelRef {
+  return compact({ providerID: model.providerID, modelID: model.id, variant: model.variant });
+}
+
+const decodeSessionDeleted = Schema.decodeUnknownOption(
+  Schema.Struct({
+    type: Schema.Literal('session.deleted'),
+    data: Schema.Struct({
+      sessionID: Schema.String,
+    }),
+  }),
+);
 
 function makeRouter(
   dependencies: RouterDependencies,
@@ -84,7 +104,7 @@ function makeRouter(
   const getApiKey = Effect.runSync(Effect.cached(dependencies.apiKey()));
   const invalidate = Effect.all([invalidateCatalog, invalidateMetadata], { discard: true });
 
-  const route = (parent: ModelRef, task: { readonly agent?: string | undefined; readonly prompt: string }) =>
+  const resolve = (parent: ModelRef) =>
     Effect.gen(function* () {
       const [catalog, modelsDev] = yield* Effect.all([getCatalog, getModelMetadata], { concurrency: 2 });
       const resolution = resolveFastDecision(
@@ -92,7 +112,15 @@ function makeRouter(
         catalog,
         modelsDev === undefined ? { routes: options.routes } : { routes: options.routes, modelsDev },
       );
+      return { catalog, resolution };
+    });
 
+  const route = (
+    parent: ModelRef,
+    task: { readonly agent?: string | undefined; readonly prompt: string },
+    resolution: FastResolution,
+  ) =>
+    Effect.gen(function* () {
       const { rungs } = resolution;
       const [cheapest] = rungs;
       if (!cheapest) {
@@ -130,7 +158,7 @@ function makeRouter(
       return { fast, verdict };
     });
 
-  return { route, invalidate };
+  return { resolve, route, invalidate };
 }
 
 type SubagentInput = {
@@ -179,9 +207,7 @@ export type RouterHostContext = {
     readonly list: () => Effect.Effect<{ readonly data: ReadonlyArray<CatalogModel> }, unknown>;
   };
   readonly session: {
-    readonly get: (input: {
-      readonly sessionID: Parameters<V2.Context['session']['get']>[0]['sessionID'];
-    }) => Effect.Effect<
+    readonly get: (input: { readonly sessionID: SessionID }) => Effect.Effect<
       {
         readonly parentID?: string | undefined;
         readonly model?:
@@ -190,6 +216,23 @@ export type RouterHostContext = {
       },
       unknown
     >;
+    readonly instructions: {
+      readonly entry: {
+        readonly put: (input: {
+          readonly sessionID: SessionID;
+          readonly key: string;
+          readonly value: string;
+        }) => Effect.Effect<void, unknown>;
+        readonly remove: (input: {
+          readonly sessionID: SessionID;
+          readonly key: string;
+        }) => Effect.Effect<void, unknown>;
+      };
+    };
+    readonly hook: (
+      name: 'prompt',
+      callback: (event: { readonly sessionID: SessionID }) => Effect.Effect<void>,
+    ) => Effect.Effect<unknown, never, Scope.Scope>;
   };
   readonly agent: {
     readonly get: (input: {
@@ -198,7 +241,7 @@ export type RouterHostContext = {
   };
   readonly event: {
     readonly subscribe: (input?: {
-      readonly types?: ReadonlyArray<'model.updated' | 'models-dev.refreshed'>;
+      readonly types?: ReadonlyArray<'model.updated' | 'models-dev.refreshed' | 'session.deleted'>;
     }) => Stream.Stream<unknown, unknown>;
   };
   readonly tool: {
@@ -206,7 +249,7 @@ export type RouterHostContext = {
       name: 'execute.before',
       callback: (event: {
         readonly tool: string;
-        readonly sessionID: Parameters<V2.Context['session']['get']>[0]['sessionID'];
+        readonly sessionID: SessionID;
         readonly input: unknown;
       }) => Effect.Effect<void>,
     ) => Effect.Effect<unknown, never, Scope.Scope>;
@@ -220,9 +263,10 @@ export function attachRouter(
   const dependencies = withDefaults(overrides);
 
   return Effect.gen(function* () {
-    const { route, invalidate } = makeRouter(
+    const options = parseOptions(ctx.options);
+    const { resolve, route, invalidate } = makeRouter(
       dependencies,
-      parseOptions(ctx.options),
+      options,
       hostLog,
       hostRequest(
         'model.list',
@@ -230,8 +274,52 @@ export function attachRouter(
       ).pipe(Effect.map((response) => catalogFromModels(response.data))),
     );
 
-    yield* ctx.event.subscribe({ types: ['model.updated', 'models-dev.refreshed'] }).pipe(
-      Stream.runForEach(() => invalidate),
+    const syncedInstructions = new Map<string, string | null>();
+
+    const syncSessionInstructions = (sessionID: SessionID) =>
+      Effect.gen(function* () {
+        if (options.mode === 'classifier') {
+          return;
+        }
+
+        const session = yield* hostRequest('session.get', ctx.session.get({ sessionID }));
+        if (session.parentID || !session.model) {
+          return;
+        }
+
+        const parent = toModelRef(session.model);
+        const { resolution } = yield* resolve(parent);
+        const next = resolution.ladder.length > 0 ? buildRoutingInstruction(parent, resolution.ladder) : null;
+
+        if (syncedInstructions.get(sessionID) === next) {
+          return;
+        }
+
+        if (next === null) {
+          yield* hostRequest(
+            'session.instructions.remove',
+            ctx.session.instructions.entry.remove({ sessionID, key: INSTRUCTION_KEY }),
+          );
+        } else {
+          yield* hostRequest(
+            'session.instructions.put',
+            ctx.session.instructions.entry.put({ sessionID, key: INSTRUCTION_KEY, value: next }),
+          );
+        }
+        syncedInstructions.set(sessionID, next);
+      }).pipe(Effect.catchCause((cause) => hostLog('warn', 'instruction_sync_failed', { error: Cause.pretty(cause) })));
+
+    yield* ctx.session.hook('prompt', (event) => syncSessionInstructions(event.sessionID));
+
+    yield* ctx.event.subscribe({ types: ['model.updated', 'models-dev.refreshed', 'session.deleted'] }).pipe(
+      Stream.runForEach((event) => {
+        const deleted = Option.getOrUndefined(decodeSessionDeleted(event));
+        if (deleted) {
+          syncedInstructions.delete(deleted.data.sessionID);
+          return Effect.void;
+        }
+        return invalidate;
+      }),
       Effect.catchCause((cause) => hostLog('warn', 'event_subscribe_failed', { error: Cause.pretty(cause) })),
       Effect.forkScoped,
     );
@@ -256,16 +344,9 @@ export function attachRouter(
           return;
         }
 
-        if (target.kind === 'native') {
-          if (target.input.sessionID !== undefined) {
-            yield* hostLog('debug', 'follow_up');
-            return;
-          }
-
-          if (target.input.model !== undefined) {
-            yield* hostLog('info', 'pinned_model', { incoming: target.input.model });
-            return;
-          }
+        if (target.kind === 'native' && target.input.sessionID !== undefined) {
+          yield* hostLog('debug', 'follow_up');
+          return;
         }
 
         const caller = yield* hostRequest('session.get', ctx.session.get({ sessionID: event.sessionID }));
@@ -274,7 +355,15 @@ export function attachRouter(
           return;
         }
 
-        if (target.kind === 'native') {
+        if (!caller.model) {
+          yield* hostLog('warn', 'parent_model_unavailable');
+          return;
+        }
+
+        const parent = toModelRef(caller.model);
+        const rawModel = target.kind === 't3' ? target.t3.model : target.input.model;
+
+        if (target.kind === 'native' && rawModel === undefined) {
           const agent = yield* hostRequest('agent.get', ctx.agent.get({ agentID: target.input.agent }));
           if (agent.data.model) {
             yield* hostLog('info', 'pinned_model', { incoming: agent.data.model });
@@ -282,18 +371,38 @@ export function attachRouter(
           }
         }
 
-        if (!caller.model) {
-          yield* hostLog('warn', 'parent_model_unavailable');
+        const { catalog, resolution } = yield* resolve(parent);
+        const choice = classifyParentModel(rawModel, parent, resolution.ladder, catalog);
+
+        switch (choice.kind) {
+          case ParentChoiceKind.keptParent:
+            yield* hostLog('info', 'parent_kept', { parent, incoming: rawModel });
+            return;
+          case ParentChoiceKind.downgraded:
+            yield* hostLog('info', 'parent_downgraded', { parent, fast: choice.rung.ref, incoming: rawModel });
+            return;
+          case ParentChoiceKind.pinned:
+            yield* hostLog('info', 'pinned_model', { parent, incoming: rawModel });
+            return;
+          case ParentChoiceKind.invalid:
+            if (target.kind === 'native') {
+              delete target.input.model;
+            } else {
+              target.t3.stripModel();
+            }
+            yield* hostLog('warn', 'invalid_parent_model', { parent, incoming: choice.raw });
+            return;
+          case ParentChoiceKind.omitted:
+            break;
+        }
+
+        if (options.mode === 'parent') {
+          yield* hostLog('info', 'parent_omitted', { parent });
           return;
         }
 
-        const parent: ModelRef =
-          caller.model.variant === undefined
-            ? { providerID: caller.model.providerID, modelID: caller.model.id }
-            : { providerID: caller.model.providerID, modelID: caller.model.id, variant: caller.model.variant };
-
         const task = target.kind === 't3' ? target.t3.task : { agent: target.input.agent, prompt: target.input.prompt };
-        const routed = yield* route(parent, task);
+        const routed = yield* route(parent, task, resolution);
         if (routed?.verdict.action !== 'downgrade') {
           return;
         }

@@ -5,9 +5,11 @@ import { Effect, Queue, Stream } from 'effect';
 
 import plugin from '../src/index';
 import type { RouterHostContext } from '../src/index';
+import { INSTRUCTION_KEY } from '../src/instructions';
 import type { JevAnswers } from '../src/jev';
 import type { CatalogModel } from '../src/runtime';
-import { cheapAnswers, opus, parentCaller, setupPlugin } from './plugin-fixture';
+import { cheapAnswers, opus, parentCaller, setupPlugin, sonnet } from './plugin-fixture';
+import type { CallerSession } from './plugin-fixture';
 
 type Assert<T extends true> = T;
 type HostContextCompatible = Assert<V2.Context extends RouterHostContext ? true : false>;
@@ -31,7 +33,7 @@ describe('subagent routing', () => {
   });
 
   test('ignores other tools, follow-ups, and pinned models', async () => {
-    const fixture = await setupPlugin({ key: 'key' });
+    const fixture = await setupPlugin({ key: 'key', models: [opus, sonnet] });
     expect(await fixture.run('read', { filePath: 'x' })).toEqual({ filePath: 'x' });
     expect(await fixture.run('subagent', { malformed: true })).toEqual({ malformed: true });
     expect(fixture.logs).toEqual([]);
@@ -47,6 +49,31 @@ describe('subagent routing', () => {
     const agentPinned = await setupPlugin({ key: 'key', agentModel: { providerID: 'claude-agent', id: 'sonnet' } });
     expect(await agentPinned.run('subagent', task())).toEqual(task());
     expect(agentPinned.logs.at(-1)).toBe('pinned_model');
+    expect(fixture.asked).toEqual([]);
+  });
+
+  test('validates parent-chosen models and strips invalid ones', async () => {
+    const fixture = await setupPlugin({ key: 'key', models: [opus, sonnet] });
+
+    expect(await fixture.run('subagent', task({ model: 'claude-agent/opus#high' }))).toEqual(
+      task({ model: 'claude-agent/opus#high' }),
+    );
+    expect(fixture.logs.at(-1)).toBe('parent_kept');
+
+    expect(await fixture.run('subagent', task({ model: 'claude-agent/opus#low' }))).toEqual(
+      task({ model: 'claude-agent/opus#low' }),
+    );
+    expect(fixture.logs.at(-1)).toBe('parent_downgraded');
+
+    expect(await fixture.run('subagent', task({ model: 'claude-agent/nonexistent' }))).toEqual(task());
+    expect(fixture.logs.at(-1)).toBe('invalid_parent_model');
+    expect(fixture.asked).toEqual([]);
+  });
+
+  test('skips fallback classifier when mode is parent and model is omitted', async () => {
+    const fixture = await setupPlugin({ key: 'key', options: { mode: 'parent' } });
+    expect(await fixture.run('subagent', task())).toEqual(task());
+    expect(fixture.logs.at(-1)).toBe('parent_omitted');
     expect(fixture.asked).toEqual([]);
   });
 
@@ -175,5 +202,79 @@ describe('subagent routing', () => {
     } finally {
       await fixture.close();
     }
+  });
+
+  test('syncs routing instructions on prompt, memoizes updates, and evicts on session.deleted', async () => {
+    const queue = Effect.runSync(
+      Queue.unbounded<{ readonly type: string; readonly data?: { readonly sessionID: string } }>(),
+    );
+    let currentCaller: CallerSession = parentCaller;
+
+    const fixture = await setupPlugin({
+      key: 'key',
+      events: Stream.fromQueue(queue),
+      getCaller: () => currentCaller,
+    });
+
+    try {
+      await fixture.prompt('ses_root');
+      expect(fixture.instructionPuts).toHaveLength(1);
+      expect(fixture.instructionPuts[0]?.sessionID).toBe('ses_root');
+      expect(fixture.instructionPuts[0]?.key).toBe(INSTRUCTION_KEY);
+      expect(fixture.instructionPuts[0]?.value).toContain('`claude-agent/opus#low` (focused):');
+      expect(fixture.instructionPuts[0]?.value).toContain('`claude-agent/opus#high` (parent):');
+
+      // Second prompt with unchanged ladder does not rewrite instructions.
+      await fixture.prompt('ses_root');
+      expect(fixture.instructionPuts).toHaveLength(1);
+
+      // Switching to a model with no ladder removes the instruction entry once.
+      currentCaller = { model: { providerID: 'claude-agent', id: 'opus' } };
+      await fixture.prompt('ses_root');
+      expect(fixture.instructionRemoves).toEqual([{ sessionID: 'ses_root', key: INSTRUCTION_KEY }]);
+
+      await fixture.prompt('ses_root');
+      expect(fixture.instructionRemoves).toHaveLength(1);
+
+      // Evicting on session.deleted forces a fresh write if the session ID reappears.
+      currentCaller = parentCaller;
+      await fixture.prompt('ses_root');
+      expect(fixture.instructionPuts).toHaveLength(2);
+
+      await Effect.runPromise(Queue.offer(queue, { type: 'session.deleted', data: { sessionID: 'ses_root' } }));
+      await Bun.sleep(10);
+
+      await fixture.prompt('ses_root');
+      expect(fixture.instructionPuts).toHaveLength(3);
+    } finally {
+      await fixture.close();
+    }
+  });
+
+  test('skips instruction sync in classifier mode, for nested sessions, or without a model, and fails open on errors', async () => {
+    const classifier = await setupPlugin({ key: 'key', options: { mode: 'classifier' } });
+    await classifier.prompt();
+    expect(classifier.instructionPuts).toEqual([]);
+    expect(classifier.instructionRemoves).toEqual([]);
+
+    const nested = await setupPlugin({ key: 'key', caller: { parentID: 'root', ...parentCaller } });
+    await nested.prompt();
+    expect(nested.instructionPuts).toEqual([]);
+
+    const noModel = await setupPlugin({ key: 'key', caller: {} });
+    await noModel.prompt();
+    expect(noModel.instructionPuts).toEqual([]);
+
+    const failing = await setupPlugin({ key: 'key', instructionFails: true });
+    await failing.prompt();
+    expect(failing.logs).toContain('instruction_sync_failed');
+
+    const failingRemove = await setupPlugin({
+      key: 'key',
+      caller: { model: { providerID: 'claude-agent', id: 'opus' } },
+      instructionFails: true,
+    });
+    await failingRemove.prompt();
+    expect(failingRemove.logs).toContain('instruction_sync_failed');
   });
 });

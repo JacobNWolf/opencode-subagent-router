@@ -228,4 +228,49 @@ describe('V2 T3 delegation routing', () => {
     expect(fixture.logs.at(-1)).toBe('missing_openrouter_api_key');
     expect(fixture.asked).toEqual([]);
   });
+
+  test('validates parent-chosen T3 models and strips invalid targets', async () => {
+    const fixture = await setupT3();
+
+    await expectUnchanged(
+      fixture,
+      t3Task({ target: { model: 'openai/gpt-6.1-sol', options: [{ id: 'variant', value: 'high' }] } }),
+    );
+    expect(fixture.logs.at(-1)).toBe('parent_kept');
+
+    await expectUnchanged(fixture, t3Task({ target: { model: 'openai/gpt-6.1-sol', options: [low] } }));
+    expect(fixture.logs.at(-1)).toBe('parent_downgraded');
+
+    // Strips invalid model + variant when no other target fields remain.
+    expect(await fixture.run(t3Tool, t3Task({ target: { model: 'openai/nonexistent', options: [low] } }))).toEqual(
+      t3Task(),
+    );
+    expect(fixture.logs.at(-1)).toBe('invalid_parent_model');
+
+    // Preserves non-variant options (array form) and other target fields when stripping invalid model.
+    expect(
+      await fixture.run(
+        t3Tool,
+        t3Task({ target: { driverKind: 'opencode', model: 'openai/nonexistent', options: [plan, low] } }),
+      ),
+    ).toEqual(t3Task({ target: { driverKind: 'opencode', options: [plan] } }));
+    expect(fixture.logs.at(-1)).toBe('invalid_parent_model');
+
+    // Preserves non-variant options (record form) when stripping invalid model.
+    expect(
+      await fixture.run(
+        t3Tool,
+        t3Task({ target: { model: 'openai/nonexistent', options: { agent: 'plan', variant: 'low' } } }),
+      ),
+    ).toEqual(t3Task({ target: { options: { agent: 'plan' } } }));
+    expect(fixture.logs.at(-1)).toBe('invalid_parent_model');
+    expect(fixture.asked).toEqual([]);
+  });
+
+  test('skips fallback classifier on T3 when mode is parent and model is omitted', async () => {
+    const fixture = await setupT3({ options: { mode: 'parent' } });
+    await expectUnchanged(fixture, t3Task());
+    expect(fixture.logs.at(-1)).toBe('parent_omitted');
+    expect(fixture.asked).toEqual([]);
+  });
 });

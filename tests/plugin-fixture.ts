@@ -26,8 +26,21 @@ export const opus: CatalogModel = {
   variants: [{ id: 'low' }, { id: 'high' }],
 };
 
+export const sonnet: CatalogModel = {
+  id: 'sonnet',
+  modelID: 'sonnet',
+  providerID: 'claude-agent',
+  name: 'Sonnet 5.5',
+  capabilities: { tools: true, input: ['text'], output: ['text'] },
+  limit: { context: 1_000_000, output: 0 },
+  variants: [{ id: 'low' }, { id: 'high' }],
+};
+
+export type CallerSession = { parentID?: string; model?: { providerID: string; id: string; variant?: string } };
+
 export type Setup = {
-  caller?: { parentID?: string; model?: { providerID: string; id: string; variant?: string } };
+  caller?: CallerSession;
+  getCaller?: (sessionID: string) => CallerSession;
   agentModel?: unknown;
   models?: ReadonlyArray<CatalogModel>;
   loadModels?: () => Effect.Effect<{ readonly data: ReadonlyArray<CatalogModel> }, unknown>;
@@ -36,22 +49,27 @@ export type Setup = {
   loadMetadata?: RouterDependencies['loadModelMetadata'];
   events?: Stream.Stream<unknown, unknown>;
   sessionFails?: boolean;
+  instructionFails?: boolean;
   options?: RawRouterOptions;
   key?: string;
   answers?: JevAnswers;
   askFails?: boolean;
 };
 
-type HookCallback = Parameters<RouterHostContext['tool']['hook']>[1];
+type ToolHookCallback = Parameters<RouterHostContext['tool']['hook']>[1];
+type PromptHookCallback = Parameters<RouterHostContext['session']['hook']>[1];
 
-export const parentCaller = { model: { providerID: 'claude-agent', id: 'opus', variant: 'high' } };
+export const parentCaller: CallerSession = { model: { providerID: 'claude-agent', id: 'opus', variant: 'high' } };
 
 export async function setupPlugin(setup: Setup = {}) {
   const logs: Array<string> = [];
   const asked: Array<unknown> = [];
   const agentLookups: Array<unknown> = [];
   const transports: Array<unknown> = [];
-  let hook!: HookCallback;
+  const instructionPuts: Array<{ readonly sessionID: string; readonly key: string; readonly value: string }> = [];
+  const instructionRemoves: Array<{ readonly sessionID: string; readonly key: string }> = [];
+  let toolHook!: ToolHookCallback;
+  let promptHook!: PromptHookCallback;
 
   const ctx: RouterHostContext = {
     options: setup.options ?? {},
@@ -66,10 +84,34 @@ export async function setupPlugin(setup: Setup = {}) {
       },
     },
     session: {
-      get: () =>
+      get: ({ sessionID }) =>
         setup.sessionFails
           ? Effect.fail(new Error('session unavailable'))
-          : Effect.succeed(setup.caller ?? parentCaller),
+          : Effect.succeed(setup.getCaller ? setup.getCaller(sessionID) : (setup.caller ?? parentCaller)),
+      instructions: {
+        entry: {
+          put: (input) => {
+            if (setup.instructionFails) {
+              return Effect.fail(new Error('instructions unavailable'));
+            }
+            instructionPuts.push(input);
+            return Effect.void;
+          },
+          remove: (input) => {
+            if (setup.instructionFails) {
+              return Effect.fail(new Error('instructions unavailable'));
+            }
+            instructionRemoves.push(input);
+            return Effect.void;
+          },
+        },
+      },
+      hook: (name, callback) =>
+        Effect.sync(() => {
+          expect(name).toBe('prompt');
+          promptHook = callback;
+          return { dispose: Effect.void };
+        }),
     },
     agent: {
       get: (input) => {
@@ -85,7 +127,7 @@ export async function setupPlugin(setup: Setup = {}) {
       hook: (name, callback) =>
         Effect.sync(() => {
           expect(name).toBe('execute.before');
-          hook = callback;
+          toolHook = callback;
 
           return { dispose: Effect.void };
         }),
@@ -125,9 +167,9 @@ export async function setupPlugin(setup: Setup = {}) {
     ),
   );
 
-  const run = async <T extends object>(tool: string, input: T): Promise<T> => {
+  const run = async <T extends object>(tool: string, input: T, sessionID = 'ses_parent'): Promise<T> => {
     await Effect.runPromise(
-      hook({ tool, sessionID: Session.ID.make('ses_parent'), input }).pipe(
+      toolHook({ tool, sessionID: Session.ID.make(sessionID), input }).pipe(
         Effect.provide(Logger.layer([logger])),
         Effect.provideService(References.MinimumLogLevel, 'Debug'),
       ),
@@ -136,7 +178,16 @@ export async function setupPlugin(setup: Setup = {}) {
     return input;
   };
 
+  const prompt = async (sessionID = 'ses_parent'): Promise<void> => {
+    await Effect.runPromise(
+      promptHook({ sessionID: Session.ID.make(sessionID) }).pipe(
+        Effect.provide(Logger.layer([logger])),
+        Effect.provideService(References.MinimumLogLevel, 'Debug'),
+      ),
+    );
+  };
+
   const close = () => Effect.runPromise(Scope.close(scope, Exit.void));
 
-  return { run, close, logs, asked, agentLookups, transports };
+  return { run, prompt, close, logs, asked, agentLookups, transports, instructionPuts, instructionRemoves };
 }

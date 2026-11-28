@@ -11,7 +11,10 @@ import { compact } from './compact';
 import { priceScheduleOf } from './routing/pricing';
 import type { EnabledModel, ModelCapabilities, ModelLimits, Route } from './routing/types';
 
+export type RoutingMode = 'hybrid' | 'parent' | 'classifier';
+
 export type RouterOptions = {
+  readonly mode: RoutingMode;
   readonly timeoutMs: number;
   readonly confidenceMin: number;
   readonly routes: ReadonlyArray<Route>;
@@ -78,11 +81,14 @@ const AuthFileSchema = Schema.fromJsonString(
   }),
 );
 
+const RoutingModeSchema = Schema.Literals(['hybrid', 'parent', 'classifier']);
+const decodeMode = Schema.decodeUnknownOption(RoutingModeSchema);
 const decodeTimeout = Schema.decodeUnknownOption(PositiveNumber);
 const decodeConfidence = Schema.decodeUnknownOption(Probability);
 const decodeRoute = Schema.decodeUnknownOption(RouteSchema);
 
 export type RawRouterOptions = {
+  readonly mode?: unknown;
   readonly timeoutMs?: unknown;
   readonly confidenceMin?: unknown;
   readonly routes?: unknown;
@@ -94,6 +100,7 @@ export function parseOptions(options?: RawRouterOptions): RouterOptions {
     : [];
 
   return {
+    mode: Option.getOrElse(decodeMode(options?.mode), () => 'hybrid'),
     timeoutMs: Option.getOrElse(decodeTimeout(options?.timeoutMs), () => 2000),
     confidenceMin: Option.getOrElse(decodeConfidence(options?.confidenceMin), () => 0.5),
     routes,

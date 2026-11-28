@@ -1,6 +1,6 @@
 import { regex } from 'arkregex';
-import { Option, Schema } from 'effect';
-import { isNotNil } from 'es-toolkit';
+import { Match, Option, Schema } from 'effect';
+import { isNotNil, isPlainObject, omit } from 'es-toolkit';
 
 import type { ModelRef } from './routing/resolve-fast';
 
@@ -43,6 +43,10 @@ type T3Delegation =
   | Skip
   | {
       readonly task: { readonly agent: string | undefined; readonly prompt: string };
+      /** Combined `model` (and string `variant` option, if present) supplied by the caller. */
+      readonly model: string | undefined;
+      /** Removes an invalid caller-supplied model (and its variant option) so delegation falls back to parent. */
+      readonly stripModel: () => void;
       /** Rewrites the tool input in place, or returns why it could not. */
       readonly apply: (fast: ModelRef, parent: ModelRef) => Skip | undefined;
     };
@@ -56,8 +60,13 @@ function optionsWithVariant(selections: Array<Selection>, variant?: string): Arr
   return [...selections, { id: 'variant', value: variant }];
 }
 
-function isMutableDelegationInput(value: unknown): value is { target?: object } {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
+type MutableTarget = {
+  model?: string;
+  options?: Array<Selection> | Record<string, typeof OptionValue.Type>;
+};
+
+function isMutableDelegationInput(value: unknown): value is { target?: MutableTarget } {
+  return isPlainObject(value);
 }
 
 export function readT3Delegation(input: unknown): T3Delegation {
@@ -84,12 +93,37 @@ export function readT3Delegation(input: unknown): T3Delegation {
     : Object.entries(options ?? {}).map(([id, value]) => ({ id, value }));
 
   const clearsOptions = options !== undefined && selections.length === 0;
-  if (model !== undefined || clearsOptions || selections.some(({ id }) => id === 'variant')) {
+  const variantSelection = selections.find(({ id }) => id === 'variant');
+  if (model === undefined && (clearsOptions || variantSelection !== undefined)) {
     return { level: 'info', skip: 'pinned_model' };
   }
 
+  const rawModel = Match.value({ model, variant: variantSelection?.value }).pipe(
+    Match.when(
+      { model: (value): value is string => typeof value === 'string' && !value.includes('#'), variant: Match.string },
+      ({ model: base, variant }) => `${base}#${variant}`,
+    ),
+    Match.orElse(({ model: base }) => base),
+  );
+
   return {
     task: { agent: delegation.role, prompt: delegation.task },
+    model: rawModel,
+    stripModel: () => {
+      const remaining = selections.filter(({ id }) => id !== 'variant');
+      const dropOptions = variantSelection !== undefined && remaining.length === 0;
+      const nextTarget: MutableTarget = omit(input.target ?? {}, dropOptions ? ['model', 'options'] : ['model']);
+
+      if (variantSelection !== undefined && remaining.length > 0 && options !== undefined) {
+        nextTarget.options = Array.isArray(options) ? remaining : omit(options, ['variant']);
+      }
+
+      if (Object.keys(nextTarget).length === 0) {
+        delete input.target;
+      } else {
+        input.target = nextTarget;
+      }
+    },
     apply: (fast, parent) => {
       // T3's OpenCode V2 adapter only reads `variant`; cross-model switches do not lose other provider settings.
       const sameModel = fast.providerID === parent.providerID && fast.modelID === parent.modelID;
