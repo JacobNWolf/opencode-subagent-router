@@ -42,27 +42,22 @@ function setup(source?: string) {
   return { directory, config, run, runWithEnv };
 }
 
-for (const [major, key] of [
-  ['1', 'plugin'],
-  ['2', 'plugins'],
-] as const) {
-  test(`Node installer creates V${major} config and is idempotent`, () => {
-    const { config, directory, run } = setup();
+test('Node installer creates a V2 config and is idempotent', () => {
+  const { config, directory, run } = setup();
 
-    expect(run('install', '--opencode-version', major).status).toBe(0);
+  expect(run('install', '--opencode-version', '2').status).toBe(0);
 
-    const source = readFileSync(config, 'utf8');
+  const source = readFileSync(config, 'utf8');
 
-    expect(JSON.parse(source)).toEqual({
-      $schema: 'https://opencode.ai/config.json',
-      [key]: [packageName],
-    });
-
-    expect(run('--opencode-version', major).stdout).toContain('Already configured');
-    expect(readFileSync(config, 'utf8')).toBe(source);
-    expect(readdirSync(directory)).toEqual(['opencode.jsonc']);
+  expect(JSON.parse(source)).toEqual({
+    $schema: 'https://opencode.ai/config.json',
+    plugins: [packageName],
   });
-}
+
+  expect(run('--opencode-version', '2').stdout).toContain('Already configured');
+  expect(readFileSync(config, 'utf8')).toBe(source);
+  expect(readdirSync(directory)).toEqual(['opencode.jsonc']);
+});
 
 test('preserves JSONC comments, other plugins, trailing commas, options and backs up the original', () => {
   const source = `{
@@ -102,26 +97,20 @@ test('preserves inline comment ownership, tabs, CRLF and trailing commas when ap
   expect(output).toBe(`{\r\n\t"plugins": [\r\n\t\t"other", // keep other\r\n\t\t"${packageName}",\r\n\t],\r\n}\r\n`);
 });
 
-for (const [major, entry] of [
-  ['1', `"plugin": [["${packageName}@0.3.0", {"timeoutMs": 1000}]]`],
-  ['2', `"plugins": [{"package": "${packageName}@latest", "options": {"timeoutMs": 1000}}]`],
-  ['2', `"plugin": [["${packageName}", {"timeoutMs": 1000}]]`],
-] as const) {
-  test(`recognizes existing ${entry} on V${major}`, () => {
-    const source = `{${entry}}`;
-    const { config, run } = setup(source);
+test('recognizes an existing V2 plugin registration', () => {
+  const source = `{"plugins": [{"package": "${packageName}@latest", "options": {"timeoutMs": 1000}}]}`;
+  const { config, run } = setup(source);
 
-    expect(run('--opencode-version', major).stdout).toContain('Already configured');
-    expect(readFileSync(config, 'utf8')).toBe(source);
-  });
-}
+  expect(run('--opencode-version', '2').stdout).toContain('Already configured');
+  expect(readFileSync(config, 'utf8')).toBe(source);
+});
 
 for (const source of [
   '{ broken',
   '[]',
   'null',
   '{"plugins": null}',
-  '{"plugin": {}}',
+
   '',
   '// comments only',
   "{'model': 'single quotes'}",
@@ -154,9 +143,9 @@ test('project ignores OPENCODE_CONFIG and prefers existing JSONC', () => {
   const { config, directory, runWithEnv } = setup('{"model":"keep"}');
 
   expect(
-    runWithEnv({ OPENCODE_CONFIG: join(directory, 'ignored.json') }, '--project', '--opencode-version', '1').status,
+    runWithEnv({ OPENCODE_CONFIG: join(directory, 'ignored.json') }, '--project', '--opencode-version', '2').status,
   ).toBe(0);
-  expect(parse(readFileSync(config, 'utf8')).plugin).toEqual([packageName]);
+  expect(parse(readFileSync(config, 'utf8')).plugins).toEqual([packageName]);
   expect(readdirSync(directory)).not.toContain('opencode.json');
   expect(readdirSync(directory)).not.toContain('ignored.json');
 });
@@ -169,7 +158,7 @@ test('global install respects XDG_CONFIG_HOME when OPENCODE_CONFIG is unset', ()
 });
 
 for (const [version, key] of [
-  ['1.18.31', 'plugin'],
+  ['1.18.31', undefined],
   ['v2.2.6-beta.1', 'plugins'],
   ['3.0.0', undefined],
   ['unrecognized', undefined],
@@ -224,6 +213,7 @@ test('explicit config overrides environment', () => {
 for (const args of [
   ['uninstall'],
   ['--unknown'],
+  ['--opencode-version', '1'],
   ['--opencode-version', '3'],
   ['--project', '--config', 'other.json'],
   ['--opencode-version'],
@@ -236,10 +226,11 @@ for (const args of [
   });
 }
 
-test('V1 refuses a V2 registration rather than creating a second copy', () => {
-  const source = JSON.stringify({ plugins: [packageName] });
-  const { config, run } = setup(source);
+test('rejects OpenCode V1 before changing the config', () => {
+  const { directory, run } = setup();
 
-  expect(run('--opencode-version', '1').status).toBe(1);
-  expect(readFileSync(config, 'utf8')).toBe(source);
+  const result = run('--opencode-version', '1');
+  expect(result.status).toBe(1);
+  expect(result.stderr).toContain('Upgrade to OpenCode v0.5.0 or later');
+  expect(readdirSync(directory)).toEqual([]);
 });

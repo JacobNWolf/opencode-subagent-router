@@ -12,13 +12,13 @@ It never upgrades a model, never overrides a subagent that already has an explic
 
 ## Install
 
-The same package runs on OpenCode V2 and V1. With Node.js 20 or newer:
+Requires OpenCode V2 and Node.js 20 or newer:
 
 ```bash
 npx @jacobwolf/opencode-subagent-router@latest install
 ```
 
-The installer detects `opencode --version` and adds the package to `plugins` (V2) or `plugin` (V1).
+The installer detects `opencode --version` and adds the package to `plugins`.
 It uses `OPENCODE_CONFIG` when set, otherwise the global config under `$XDG_CONFIG_HOME/opencode`
 (default `~/.config/opencode`). Existing `opencode.jsonc` is preferred over `opencode.json`.
 Comments and unrelated settings are preserved, an existing file is backed up before changes,
@@ -36,7 +36,7 @@ npx @jacobwolf/opencode-subagent-router@latest install --dry-run
 npx @jacobwolf/opencode-subagent-router@latest install --config ./opencode.jsonc --opencode-version 2
 ```
 
-On V2, configuration reloads automatically; use `/reload` if needed. On V1, restart OpenCode.
+Configuration reloads automatically; use `/reload` if needed.
 
 Alternatively, add it to `opencode.json` manually:
 
@@ -47,13 +47,11 @@ Alternatively, add it to `opencode.json` manually:
 }
 ```
 
-On V1, use the `plugin` key instead of `plugins`.
-
 Jev runs on OpenRouter. The router reads `OPENROUTER_API_KEY`, then `$XDG_DATA_HOME/opencode/auth.json` (or `~/.local/share/opencode/auth.json`) for `openrouter.key`.
 
-Every outcome is logged under the `jev-router` service in the OpenCode server log. On V1, a keep-parent result also shows a warning toast.
+Every outcome is logged under the `jev-router` service in the OpenCode server log.
 
-On V2, the router fills the `subagent` tool's `model` before the child session starts. It skips follow-ups to an existing subagent and tasks whose call or agent already sets a model.
+The router fills the `subagent` tool's `model` before the child session starts. It skips follow-ups to an existing subagent and tasks whose call or agent already sets a model.
 
 ### Claude Agent
 
@@ -102,8 +100,6 @@ Optional overrides remain the escape hatch when metadata is incomplete:
   ]
 }
 ```
-
-On V1, pass the same options as `"plugin": [["@jacobwolf/opencode-subagent-router", { ... }]]`.
 
 Routes use `provider/model` identifiers. `fast` is one target, or a ladder ordered cheapest first; a single object still
 works. The last matching route wins. Omitting `parent.variant` matches every variant of that parent model.

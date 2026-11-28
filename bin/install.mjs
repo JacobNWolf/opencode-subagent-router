@@ -23,12 +23,13 @@ import { isPlainObject } from 'es-toolkit';
 import { parseStrict } from 'jsonc-morph';
 
 const PACKAGE = '@jacobwolf/opencode-subagent-router';
-const opencodeVersion = regex('^v?([12])\\.\\d+\\.\\d+(?:[-+][\\w.-]+)?$');
+const opencodeVersion = regex('^v?([12])[.]\\d+[.]\\d+(?:[-+][\\w.-]+)?$');
+const V1_UPGRADE_MESSAGE = 'OpenCode V1 is unsupported. Upgrade to OpenCode v0.5.0 or later.';
 const HELP = `Usage: npx ${PACKAGE} [install] [options]
 
   --project                 Install in the current project's opencode.json(c)
   --config <path>           Use a specific config file
-  --opencode-version <1|2>  Override version detection (opencode --version)
+  --opencode-version <2>    Override version detection (opencode --version)
   --dry-run                 Preview the config without writing
   --help                    Show this help
 
@@ -58,7 +59,7 @@ function detectMajorVersion() {
       stdio: ['ignore', 'pipe', 'pipe'],
     }).trim();
   } catch {
-    throw new Error('Cannot detect OpenCode. Install it first, or pass --opencode-version 1 or 2.');
+    throw new Error('Cannot detect OpenCode. Install it first, or pass --opencode-version 2.');
   }
 
   return opencodeVersion.exec(version)?.[1];
@@ -95,10 +96,8 @@ function readConfig(source, path) {
     throw new Error(`Invalid JSON/JSONC object in ${path}; no changes made.`);
   }
 
-  for (const name of ['plugin', 'plugins']) {
-    if (name in config && !Array.isArray(config[name])) {
-      throw new Error(`Expected "${name}" to be an array in ${path}; no changes made.`);
-    }
+  if ('plugins' in config && !Array.isArray(config.plugins)) {
+    throw new Error(`Expected "plugins" to be an array in ${path}; no changes made.`);
   }
 
   return { root, config };
@@ -151,9 +150,10 @@ function install() {
   if (values.project && values.config) throw new Error('Use either --project or --config, not both.');
 
   const major = values['opencode-version'] ?? detectMajorVersion();
-  if (major !== '1' && major !== '2') throw new Error('Supported OpenCode versions: 1 and 2.');
+  if (major === '1') throw new Error(V1_UPGRADE_MESSAGE);
+  if (major !== '2') throw new Error('Supported OpenCode version: 2.');
 
-  const key = major === '1' ? 'plugin' : 'plugins';
+  const key = 'plugins';
   let path = configPath(values);
   const existed = existsSync(path);
 
@@ -161,15 +161,11 @@ function install() {
 
   const source = existed ? readFileSync(path, 'utf8') : '{\n  "$schema": "https://opencode.ai/config.json"\n}\n';
   const { root, config } = readConfig(source, path);
-  const installed = config[key]?.some(isRouterPackage) || (major === '2' && config.plugin?.some(isRouterPackage));
+  const installed = config[key]?.some(isRouterPackage);
 
   if (installed) {
     console.log(`Already configured for OpenCode V${major} in ${path}.`);
     return;
-  }
-
-  if (major === '1' && config.plugins?.some(isRouterPackage)) {
-    throw new Error('This plugin is configured for V2. Move its entry to "plugin" before using V1.');
   }
 
   root.asObjectOrThrow().getIfArrayOrCreate(key).append(PACKAGE);
@@ -184,7 +180,7 @@ function install() {
   writeConfig(path, source, output, existed);
 
   console.log(`Configured OpenCode V${major} in ${path}. OpenCode downloads the plugin when it loads config.`);
-  console.log(major === '2' ? 'Run /reload if needed.' : 'Restart OpenCode to load the plugin.');
+  console.log('Run /reload if needed.');
   console.log('Jev needs OpenRouter authentication: set OPENROUTER_API_KEY or connect OpenRouter in OpenCode.');
 }
 
