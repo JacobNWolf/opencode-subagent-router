@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'bun:test';
 
 import type { Plugin as V2 } from '@opencode/plugin/effect';
-import { Effect, Queue, Stream } from 'effect';
+import { Deferred, Effect, Queue, Stream } from 'effect';
 
 import plugin from '../src/index';
 import type { RouterHostContext } from '../src/index';
@@ -68,6 +68,17 @@ describe('subagent routing', () => {
     expect(await fixture.run('subagent', task({ model: 'claude-agent/nonexistent' }))).toEqual(task());
     expect(fixture.logs.at(-1)).toBe('invalid_parent_model');
     expect(fixture.asked).toEqual([]);
+
+    const emptyCatalog = await setupPlugin({ key: 'key', models: [] });
+    expect(await emptyCatalog.run('subagent', task({ model: 'claude-agent/sonnet' }))).toEqual(task());
+    expect(emptyCatalog.logs.at(-1)).toBe('invalid_parent_model');
+
+    const unavailableCatalog = await setupPlugin({ key: 'key', modelsFail: true });
+    expect(await unavailableCatalog.run('subagent', task({ model: 'claude-agent/sonnet' }))).toEqual(
+      task({ model: 'claude-agent/sonnet' }),
+    );
+    expect(unavailableCatalog.logs).toContain('catalog_load_failed');
+    expect(unavailableCatalog.logs.at(-1)).toBe('pinned_model');
   });
 
   test('skips fallback classifier when mode is parent and model is omitted', async () => {
@@ -205,14 +216,16 @@ describe('subagent routing', () => {
   });
 
   test('syncs routing instructions on prompt, memoizes updates, and evicts on session.deleted', async () => {
-    const queue = Effect.runSync(
-      Queue.unbounded<{ readonly type: string; readonly data?: { readonly sessionID: string } }>(),
-    );
+    const allowDelete = Effect.runSync(Deferred.make<void>());
+    const deleteHandled = Effect.runSync(Deferred.make<void>());
+    const events = Stream.fromEffect(
+      Deferred.await(allowDelete).pipe(Effect.as({ type: 'session.deleted', data: { sessionID: 'ses_root' } })),
+    ).pipe(Stream.concat(Stream.fromEffect(Deferred.succeed(deleteHandled, undefined)).pipe(Stream.drain)));
     let currentCaller: CallerSession = parentCaller;
 
     const fixture = await setupPlugin({
       key: 'key',
-      events: Stream.fromQueue(queue),
+      events,
       getCaller: () => currentCaller,
     });
 
@@ -241,8 +254,8 @@ describe('subagent routing', () => {
       await fixture.prompt('ses_root');
       expect(fixture.instructionPuts).toHaveLength(2);
 
-      await Effect.runPromise(Queue.offer(queue, { type: 'session.deleted', data: { sessionID: 'ses_root' } }));
-      await Bun.sleep(10);
+      await Effect.runPromise(Deferred.succeed(allowDelete, undefined));
+      await Effect.runPromise(Deferred.await(deleteHandled));
 
       await fixture.prompt('ses_root');
       expect(fixture.instructionPuts).toHaveLength(3);

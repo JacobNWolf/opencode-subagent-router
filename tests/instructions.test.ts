@@ -127,5 +127,13 @@ describe('classifyParentModel', () => {
       kind: ParentChoiceKind.invalid,
       raw: 'not-a-model-spec',
     });
+    expect(classifyParentModel('openai/does-not-exist', parent, ladder, [])).toEqual({
+      kind: ParentChoiceKind.invalid,
+      raw: 'openai/does-not-exist',
+    });
+    expect(classifyParentModel('openai/does-not-exist', parent, ladder, undefined)).toEqual({
+      kind: ParentChoiceKind.pinned,
+      ref: { providerID: 'openai', modelID: 'does-not-exist' },
+    });
   });
 });

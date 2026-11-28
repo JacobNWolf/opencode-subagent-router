@@ -83,9 +83,7 @@ function makeRouter(
   );
   const getCatalog = cachedCatalog.pipe(
     Effect.catchCause((cause) =>
-      log('warn', 'catalog_load_failed', { error: Cause.pretty(cause) }).pipe(
-        Effect.map((): ReadonlyArray<EnabledModel> => []),
-      ),
+      log('warn', 'catalog_load_failed', { error: Cause.pretty(cause) }).pipe(Effect.as(undefined)),
     ),
   );
 
@@ -109,7 +107,7 @@ function makeRouter(
       const [catalog, modelsDev] = yield* Effect.all([getCatalog, getModelMetadata], { concurrency: 2 });
       const resolution = resolveFastDecision(
         parent,
-        catalog,
+        catalog ?? [],
         modelsDev === undefined ? { routes: options.routes } : { routes: options.routes, modelsDev },
       );
       return { catalog, resolution };
