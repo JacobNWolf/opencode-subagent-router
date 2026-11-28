@@ -41,6 +41,7 @@ export type Setup = {
   caller?: CallerSession;
   getCaller?: (sessionID: string) => CallerSession;
   agentModel?: unknown;
+  agentFails?: boolean;
   models?: ReadonlyArray<CatalogModel>;
   loadModels?: () => Effect.Effect<{ readonly data: ReadonlyArray<CatalogModel> }, unknown>;
   modelsFail?: boolean;
@@ -150,6 +151,9 @@ export async function setupPlugin(setup: Setup = {}) {
     agent: {
       get: (input) => {
         agentLookups.push(input);
+        if (setup.agentFails) {
+          return Effect.fail(new Error('agent unavailable'));
+        }
 
         return Effect.succeed({ data: setup.agentModel === undefined ? {} : { model: setup.agentModel } });
       },

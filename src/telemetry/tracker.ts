@@ -1,7 +1,7 @@
 import { regex } from 'arkregex';
 import { Data, Effect, Fiber, Layer, Match, Queue, Ref, Stream } from 'effect';
 import type { Cause, Scope } from 'effect';
-import { minBy, partition } from 'es-toolkit';
+import { partition } from 'es-toolkit';
 
 import { telemetryLayer, telemetryRepo } from './db';
 import type {
@@ -18,6 +18,18 @@ const RETRY_WINDOW_MS = 120_000;
 const WRITE_QUEUE_CAPACITY = 256;
 const PROMPT_PREVIEW_LIMIT = 200;
 const WORD_SPLIT = regex.as<string>(String.raw`[^a-z0-9]+`);
+
+export type ChildSessionCounters = {
+  readonly childSteps: number;
+  readonly toolErrors: number;
+  readonly interrupted: boolean;
+};
+
+export const emptyChildCounters: ChildSessionCounters = {
+  childSteps: 0,
+  toolErrors: 0,
+  interrupted: false,
+};
 
 export type RunState =
   | {
@@ -38,9 +50,6 @@ export type RunState =
       readonly chosenTier: ChosenTier;
       readonly promptTokens: ReadonlySet<string>;
       readonly startedAt: number;
-      readonly childSteps: number;
-      readonly toolErrors: number;
-      readonly interrupted: boolean;
     };
 
 export type RecentSettled = {
@@ -54,13 +63,13 @@ export type RecentSettled = {
 
 export type TrackerStore = {
   readonly active: ReadonlyMap<string, RunState>;
-  readonly byChildSession: ReadonlyMap<string, string>;
+  readonly childCounters: ReadonlyMap<string, ChildSessionCounters>;
   readonly recent: ReadonlyArray<RecentSettled>;
 };
 
 export const emptyTrackerStore: TrackerStore = {
   active: new Map(),
-  byChildSession: new Map(),
+  childCounters: new Map(),
   recent: [],
 };
 
@@ -69,15 +78,12 @@ export type ChildSessionEvent =
   | { readonly type: 'session.tool.failed'; readonly childSession: string }
   | { readonly type: 'session.execution.interrupted'; readonly childSession: string };
 
-export const applyChildEvent = (
-  run: Extract<RunState, { readonly phase: 'running' }>,
-  event: ChildSessionEvent,
-): Extract<RunState, { readonly phase: 'running' }> =>
+export const applyChildEvent = (counters: ChildSessionCounters, event: ChildSessionEvent): ChildSessionCounters =>
   Match.value(event).pipe(
     Match.discriminatorsExhaustive('type')({
-      'session.step.ended': () => ({ ...run, childSteps: run.childSteps + 1 }),
-      'session.tool.failed': () => ({ ...run, toolErrors: run.toolErrors + 1 }),
-      'session.execution.interrupted': () => ({ ...run, interrupted: true }),
+      'session.step.ended': () => ({ ...counters, childSteps: counters.childSteps + 1 }),
+      'session.tool.failed': () => ({ ...counters, toolErrors: counters.toolErrors + 1 }),
+      'session.execution.interrupted': () => ({ ...counters, interrupted: true }),
     }),
   );
 
@@ -223,62 +229,74 @@ export function startRunInStore(
     }),
   ];
 
-  return [writes, { active: nextActive, byChildSession: store.byChildSession, recent: nextRecent }];
+  return [writes, { active: nextActive, childCounters: store.childCounters, recent: nextRecent }];
 }
 
-export function attachChildSessionInStore(
+export function trackChildSessionInStore(
   store: TrackerStore,
-  input: { readonly childSession: string; readonly parentSession: string; readonly agent?: string | undefined },
+  input: { readonly childSession: string; readonly parentSession: string },
 ): TrackerStore {
-  if (store.byChildSession.has(input.childSession)) {
+  if (store.childCounters.has(input.childSession)) {
     return store;
   }
 
-  const pending = [...store.active.values()].filter(
-    (run): run is Extract<RunState, { readonly phase: 'pending' }> =>
-      run.phase === 'pending' && run.parentSession === input.parentSession,
-  );
-  const [matched, fallback] = partition(pending, (run) => input.agent !== undefined && run.agent === input.agent);
-  const target = minBy(matched, (run) => run.startedAt) ?? minBy(fallback, (run) => run.startedAt);
-  if (!target) {
+  const hasActiveParent = [...store.active.values()].some((run) => run.parentSession === input.parentSession);
+  if (!hasActiveParent) {
+    return store;
+  }
+
+  const nextCounters = new Map(store.childCounters);
+  nextCounters.set(input.childSession, emptyChildCounters);
+  return { active: store.active, childCounters: nextCounters, recent: store.recent };
+}
+
+export function bindChildSessionInStore(
+  store: TrackerStore,
+  input: { readonly id: string; readonly childSession: string },
+): TrackerStore {
+  const current = store.active.get(input.id);
+  if (!current) {
     return store;
   }
 
   const nextActive = new Map(store.active);
-  nextActive.set(target.id, {
+  nextActive.set(input.id, {
     phase: 'running',
-    id: target.id,
-    parentSession: target.parentSession,
+    id: current.id,
+    parentSession: current.parentSession,
     childSession: input.childSession,
-    agent: target.agent,
-    chosenTier: target.chosenTier,
-    promptTokens: target.promptTokens,
-    startedAt: target.startedAt,
-    childSteps: 0,
-    toolErrors: 0,
-    interrupted: false,
+    agent: current.agent,
+    chosenTier: current.chosenTier,
+    promptTokens: current.promptTokens,
+    startedAt: current.startedAt,
   });
 
-  const nextByChild = new Map(store.byChildSession);
-  nextByChild.set(input.childSession, target.id);
+  const nextCounters = store.childCounters.has(input.childSession)
+    ? store.childCounters
+    : new Map(store.childCounters).set(input.childSession, emptyChildCounters);
 
-  return { active: nextActive, byChildSession: nextByChild, recent: store.recent };
+  return { active: nextActive, childCounters: nextCounters, recent: store.recent };
 }
 
 export function applyChildEventInStore(store: TrackerStore, event: ChildSessionEvent): TrackerStore {
-  const runId = store.byChildSession.get(event.childSession);
-  if (!runId) {
+  const current = store.childCounters.get(event.childSession);
+  if (!current) {
     return store;
   }
 
-  const current = store.active.get(runId);
-  if (current?.phase !== 'running') {
+  const nextCounters = new Map(store.childCounters);
+  nextCounters.set(event.childSession, applyChildEvent(current, event));
+  return { active: store.active, childCounters: nextCounters, recent: store.recent };
+}
+
+export function forgetChildSessionInStore(store: TrackerStore, childSession: string): TrackerStore {
+  if (!store.childCounters.has(childSession)) {
     return store;
   }
 
-  const nextActive = new Map(store.active);
-  nextActive.set(runId, applyChildEvent(current, event));
-  return { active: nextActive, byChildSession: store.byChildSession, recent: store.recent };
+  const nextCounters = new Map(store.childCounters);
+  nextCounters.delete(childSession);
+  return { active: store.active, childCounters: nextCounters, recent: store.recent };
 }
 
 export function settleRunInStore(
@@ -291,10 +309,10 @@ export function settleRunInStore(
     return [undefined, store];
   }
 
-  const childSession = current.phase === 'running' ? current.childSession : (input.childSession ?? null);
-  const childSteps = current.phase === 'running' ? current.childSteps : 0;
-  const toolErrors = current.phase === 'running' ? current.toolErrors : 0;
-  const interrupted = current.phase === 'running' ? current.interrupted : false;
+  const childSession = input.childSession ?? (current.phase === 'running' ? current.childSession : null);
+  const counters =
+    childSession === null ? emptyChildCounters : (store.childCounters.get(childSession) ?? emptyChildCounters);
+  const { childSteps, toolErrors, interrupted } = counters;
   const status: RunStatus = input.status === 'error' ? 'error' : interrupted ? 'interrupted' : 'completed';
   const durationMs = Math.max(0, Math.round(now - current.startedAt));
   const outcome = classifyOutcome({
@@ -308,9 +326,9 @@ export function settleRunInStore(
   const nextActive = new Map(store.active);
   nextActive.delete(input.id);
 
-  const nextByChild = new Map(store.byChildSession);
-  if (current.phase === 'running') {
-    nextByChild.delete(current.childSession);
+  const nextCounters = new Map(store.childCounters);
+  if (childSession !== null) {
+    nextCounters.delete(childSession);
   }
 
   const cutoff = now - RETRY_WINDOW_MS;
@@ -339,24 +357,27 @@ export function settleRunInStore(
     },
   });
 
-  return [write, { active: nextActive, byChildSession: nextByChild, recent: nextRecent }];
+  return [write, { active: nextActive, childCounters: nextCounters, recent: nextRecent }];
 }
 
 export type TelemetryTracker = {
   readonly recordStart: (input: RecordRunInput) => Effect.Effect<void>;
-  readonly attachChildSession: (input: {
+  readonly trackChildSession: (input: {
     readonly childSession: string;
     readonly parentSession: string;
-    readonly agent?: string | undefined;
   }) => Effect.Effect<void>;
+  readonly bindChildSession: (input: { readonly id: string; readonly childSession: string }) => Effect.Effect<void>;
   readonly recordChildEvent: (event: ChildSessionEvent) => Effect.Effect<void>;
+  readonly forgetChildSession: (childSession: string) => Effect.Effect<void>;
   readonly recordEnd: (input: SettleRunInput) => Effect.Effect<void>;
 };
 
 export const noopTelemetryTracker: TelemetryTracker = {
   recordStart: () => Effect.void,
-  attachChildSession: () => Effect.void,
+  trackChildSession: () => Effect.void,
+  bindChildSession: () => Effect.void,
   recordChildEvent: () => Effect.void,
+  forgetChildSession: () => Effect.void,
   recordEnd: () => Effect.void,
 };
 
@@ -387,8 +408,11 @@ export function makeTelemetryTracker(
             yield* enqueue(write);
           }
         }),
-      attachChildSession: (input) => Ref.update(storeRef, (store) => attachChildSessionInStore(store, input)),
+      trackChildSession: (input) => Ref.update(storeRef, (store) => trackChildSessionInStore(store, input)),
+      bindChildSession: (input) => Ref.update(storeRef, (store) => bindChildSessionInStore(store, input)),
       recordChildEvent: (event) => Ref.update(storeRef, (store) => applyChildEventInStore(store, event)),
+      forgetChildSession: (childSession) =>
+        Ref.update(storeRef, (store) => forgetChildSessionInStore(store, childSession)),
       recordEnd: (input) =>
         Effect.gen(function* () {
           const write = yield* Ref.modify(storeRef, (store) => settleRunInStore(store, input, clock()));

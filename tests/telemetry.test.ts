@@ -10,15 +10,18 @@ import { SqlClient } from 'effect/sql';
 import { defaultTelemetryDbPath, makeTelemetryLayer, makeTelemetryRepo } from '../src/telemetry/db';
 import {
   applyChildEventInStore,
-  attachChildSessionInStore,
+  bindChildSessionInStore,
   classifyOutcome,
   emptyTrackerStore,
+  forgetChildSessionInStore,
   hashPrompt,
   makeTelemetryTracker,
+  noopTelemetryTracker,
   promptsOverlap,
   settleRunInStore,
   startRunInStore,
   tokenizePrompt,
+  trackChildSessionInStore,
 } from '../src/telemetry/tracker';
 import { opus, setupPlugin, sonnet } from './plugin-fixture';
 
@@ -137,6 +140,59 @@ describe('telemetry db', () => {
       },
     ]);
   });
+
+  test('markRetried sets parent_retried = 1 while preserving error and interrupted outcomes', async () => {
+    const rows = await Effect.runPromise(
+      Effect.gen(function* () {
+        const repo = yield* makeTelemetryRepo;
+        const sql = yield* SqlClient.SqlClient;
+
+        for (const [id, status, outcome] of [
+          ['run_err', 'error', 'error'],
+          ['run_int', 'interrupted', 'interrupted'],
+          ['run_thrash', 'completed', 'thrash'],
+        ] as const) {
+          yield* repo.insertRun({
+            id,
+            createdAt: 1000,
+            parentSession: 'ses_root',
+            transport: 'native',
+            agent: 'explore',
+            parentModel: 'claude-agent/opus#high',
+            chosenModel: 'claude-agent/opus#low',
+            chosenTier: 'focused',
+            decisionSource: 'evaluator',
+            promptHash: hashPrompt(id),
+            promptPreview: id,
+            promptChars: id.length,
+          });
+          yield* repo.settleRun({
+            id,
+            childSession: null,
+            status,
+            durationMs: 100,
+            childSteps: 1,
+            toolErrors: 0,
+            parentRetried: 0,
+            outcome,
+          });
+          yield* repo.markRetried({ id });
+        }
+
+        return yield* sql<{
+          id: string;
+          parent_retried: number;
+          outcome: string;
+        }>`SELECT id, parent_retried, outcome FROM routing_runs ORDER BY id ASC`;
+      }).pipe(Effect.provide(makeTelemetryLayer(':memory:'))),
+    );
+
+    expect(rows).toEqual([
+      { id: 'run_err', parent_retried: 1, outcome: 'error' },
+      { id: 'run_int', parent_retried: 1, outcome: 'interrupted' },
+      { id: 'run_thrash', parent_retried: 1, outcome: 'retried' },
+    ]);
+  });
 });
 
 describe('telemetry tracker reducer', () => {
@@ -190,6 +246,7 @@ describe('telemetry tracker reducer', () => {
       promptsOverlap(tokenizePrompt('find all auth middleware files'), tokenizePrompt('auth middleware files')),
     ).toBe(true);
     expect(promptsOverlap(tokenizePrompt('grep router'), tokenizePrompt('grep router'))).toBe(true);
+    expect(promptsOverlap(tokenizePrompt('router'), tokenizePrompt('router'))).toBe(true);
     expect(promptsOverlap(tokenizePrompt('rename foo'), tokenizePrompt('build docker image'))).toBe(false);
     expect(promptsOverlap(tokenizePrompt('a b'), tokenizePrompt('a b'))).toBe(false);
   });
@@ -212,10 +269,9 @@ describe('telemetry tracker reducer', () => {
     );
     expect(writes1.map((w) => w._tag)).toEqual(['Insert']);
 
-    const s2 = attachChildSessionInStore(s1, {
+    const s2 = trackChildSessionInStore(s1, {
       childSession: 'ses_child_1',
       parentSession: 'ses_root',
-      agent: 'explore',
     });
     let s3 = applyChildEventInStore(s2, { type: 'session.step.ended', childSession: 'ses_child_1' });
     s3 = applyChildEventInStore(s3, { type: 'session.step.ended', childSession: 'ses_child_1' });
@@ -223,7 +279,7 @@ describe('telemetry tracker reducer', () => {
 
     const [settleWrite, s4] = settleRunInStore(
       s3,
-      { id: 'call_1', status: 'completed', childSession: undefined },
+      { id: 'call_1', status: 'completed', childSession: 'ses_child_1' },
       2500,
     );
     expect(settleWrite?._tag).toBe('Settle');
@@ -258,6 +314,149 @@ describe('telemetry tracker reducer', () => {
     );
     expect(writes2.map((w) => w._tag)).toEqual(['MarkRetried', 'Insert']);
     expect(s5.recent).toEqual([]);
+  });
+
+  test('attributes concurrent out-of-order child sessions accurately and supports tool.progress binding on error', () => {
+    const [, s1] = startRunInStore(
+      emptyTrackerStore,
+      {
+        id: 'call_a',
+        parentSession: 'ses_root',
+        transport: 'native',
+        agent: 'explore',
+        parentModel: 'openai/gpt-6.1-sol#high',
+        chosenModel: 'openai/gpt-6-luna#low',
+        chosenTier: 'lookup',
+        decisionSource: 'parent',
+        prompt: 'first concurrent task',
+      },
+      1000,
+    );
+    const [, s2] = startRunInStore(
+      s1,
+      {
+        id: 'call_b',
+        parentSession: 'ses_root',
+        transport: 'native',
+        agent: 'explore',
+        parentModel: 'openai/gpt-6.1-sol#high',
+        chosenModel: 'openai/gpt-6-luna#low',
+        chosenTier: 'lookup',
+        decisionSource: 'parent',
+        prompt: 'second concurrent task',
+      },
+      1005,
+    );
+
+    // call_b creates its child session before call_a does.
+    let s = trackChildSessionInStore(s2, { childSession: 'ses_child_b', parentSession: 'ses_root' });
+    s = trackChildSessionInStore(s, { childSession: 'ses_child_a', parentSession: 'ses_root' });
+    s = bindChildSessionInStore(s, { id: 'call_b', childSession: 'ses_child_b' });
+
+    s = applyChildEventInStore(s, { type: 'session.step.ended', childSession: 'ses_child_b' });
+    s = applyChildEventInStore(s, { type: 'session.tool.failed', childSession: 'ses_child_b' });
+    s = applyChildEventInStore(s, { type: 'session.tool.failed', childSession: 'ses_child_b' });
+    s = applyChildEventInStore(s, { type: 'session.tool.failed', childSession: 'ses_child_b' });
+
+    s = applyChildEventInStore(s, { type: 'session.step.ended', childSession: 'ses_child_a' });
+    s = applyChildEventInStore(s, { type: 'session.step.ended', childSession: 'ses_child_a' });
+
+    // call_b fails without execute.after metadata, using its unambiguous tool.progress binding.
+    const [settleB, afterB] = settleRunInStore(s, { id: 'call_b', status: 'error', childSession: undefined }, 2005);
+    expect(settleB?._tag).toBe('Settle');
+    if (settleB?._tag === 'Settle') {
+      expect(settleB.settled).toMatchObject({
+        id: 'call_b',
+        childSession: 'ses_child_b',
+        status: 'error',
+        childSteps: 1,
+        toolErrors: 3,
+        outcome: 'error',
+      });
+    }
+
+    // call_a completes with its own metadata and counters.
+    const [settleA] = settleRunInStore(
+      afterB,
+      { id: 'call_a', status: 'completed', childSession: 'ses_child_a' },
+      2500,
+    );
+    expect(settleA?._tag).toBe('Settle');
+    if (settleA?._tag === 'Settle') {
+      expect(settleA.settled).toMatchObject({
+        id: 'call_a',
+        childSession: 'ses_child_a',
+        status: 'completed',
+        childSteps: 2,
+        toolErrors: 0,
+        outcome: 'ok',
+      });
+    }
+  });
+
+  test('ignores untracked sessions, duplicate registrations, unknown runs, and cleans up forgotten sessions', async () => {
+    expect(
+      trackChildSessionInStore(emptyTrackerStore, { childSession: 'ses_orphan', parentSession: 'ses_missing' }),
+    ).toBe(emptyTrackerStore);
+    expect(bindChildSessionInStore(emptyTrackerStore, { id: 'call_missing', childSession: 'ses_child' })).toBe(
+      emptyTrackerStore,
+    );
+    expect(applyChildEventInStore(emptyTrackerStore, { type: 'session.step.ended', childSession: 'ses_unknown' })).toBe(
+      emptyTrackerStore,
+    );
+    expect(forgetChildSessionInStore(emptyTrackerStore, 'ses_unknown')).toBe(emptyTrackerStore);
+    expect(
+      settleRunInStore(emptyTrackerStore, { id: 'call_missing', status: 'completed', childSession: undefined }, 100)[0],
+    ).toBeUndefined();
+
+    const [, started] = startRunInStore(
+      emptyTrackerStore,
+      {
+        id: 'call_1',
+        parentSession: 'ses_root',
+        transport: 'native',
+        agent: 'explore',
+        parentModel: 'openai/gpt-6.1-sol#high',
+        chosenModel: 'openai/gpt-6-luna#low',
+        chosenTier: 'lookup',
+        decisionSource: 'parent',
+        prompt: 'check cleanup',
+      },
+      1000,
+    );
+    const tracked = trackChildSessionInStore(started, { childSession: 'ses_child', parentSession: 'ses_root' });
+    expect(trackChildSessionInStore(tracked, { childSession: 'ses_child', parentSession: 'ses_root' })).toBe(tracked);
+
+    const interrupted = applyChildEventInStore(tracked, {
+      type: 'session.execution.interrupted',
+      childSession: 'ses_child',
+    });
+    expect(interrupted.childCounters.get('ses_child')?.interrupted).toBe(true);
+
+    const forgotten = forgetChildSessionInStore(interrupted, 'ses_child');
+    expect(forgotten.childCounters.has('ses_child')).toBe(false);
+
+    // No-op tracker methods all resolve cleanly.
+    await Effect.runPromise(
+      Effect.all([
+        noopTelemetryTracker.recordStart({
+          id: 'call_noop',
+          parentSession: 'ses_root',
+          transport: 'native',
+          agent: 'explore',
+          parentModel: 'p',
+          chosenModel: 'c',
+          chosenTier: 'parent',
+          decisionSource: 'parent',
+          prompt: 'noop',
+        }),
+        noopTelemetryTracker.trackChildSession({ childSession: 'c', parentSession: 'p' }),
+        noopTelemetryTracker.bindChildSession({ id: 'call_noop', childSession: 'c' }),
+        noopTelemetryTracker.recordChildEvent({ type: 'session.step.ended', childSession: 'c' }),
+        noopTelemetryTracker.forgetChildSession('c'),
+        noopTelemetryTracker.recordEnd({ id: 'call_noop', status: 'completed', childSession: undefined }),
+      ]),
+    );
   });
 
   test('drains queued writes cleanly when tracker scope closes', async () => {
@@ -385,10 +584,45 @@ describe('plugin telemetry integration', () => {
         result: { metadata: { sessionID: 'ses_child_2' } },
       });
 
+      // 3. Root session.created (no parentID), tool.progress (with & without metadata), non-subagent after, and error settlement
+      await fixture.run(
+        'subagent',
+        { agent: 'explore', prompt: 'run that errors after tool progress' },
+        'ses_root',
+        'call_progress_err',
+      );
+      await Effect.runPromise(
+        Queue.offer(eventQueue, { type: 'session.created', data: { sessionID: 'ses_new_root' } }),
+      );
+      await Effect.runPromise(
+        Queue.offer(eventQueue, {
+          type: 'session.tool.progress',
+          data: { id: 'call_progress_err', metadata: {} },
+        }),
+      );
+      await Effect.runPromise(
+        Queue.offer(eventQueue, {
+          type: 'session.tool.progress',
+          data: { id: 'call_progress_err', metadata: { sessionID: 'ses_child_err' } },
+        }),
+      );
+      await Effect.runPromise(
+        Queue.offer(eventQueue, { type: 'session.step.ended', data: { sessionID: 'ses_child_err' } }),
+      );
+      await Bun.sleep(15);
+
+      await fixture.after({ id: 'call_other', tool: 'read', status: 'completed' });
+      await fixture.after({
+        id: 'call_progress_err',
+        tool: 'subagent',
+        sessionID: 'ses_root',
+        status: 'error',
+      });
+
       await fixture.close();
 
       const rows = readRuns(dbPath);
-      expect(rows).toHaveLength(2);
+      expect(rows).toHaveLength(3);
 
       const first = rows.find((row) => row.id === 'call_thrash');
       expect(first).toMatchObject({
@@ -417,6 +651,73 @@ describe('plugin telemetry integration', () => {
         status: 'completed',
         parent_retried: 0,
         outcome: 'ok',
+      });
+
+      const third = rows.find((row) => row.id === 'call_progress_err');
+      expect(third).toMatchObject({
+        child_session: 'ses_child_err',
+        status: 'error',
+        child_steps: 1,
+        outcome: 'error',
+      });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('records configured agent model on invalid native model fallback, or parent model when absent', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'subagent-router-invalid-fallback-'));
+    const dbPath = join(dir, 'runs.db');
+
+    try {
+      const configuredFixture = await setupPlugin({
+        models: [opus, sonnet],
+        agentModel: { providerID: 'claude-agent', id: 'opus', variant: 'low' },
+        options: { telemetry: true, telemetryPath: dbPath },
+      });
+      await configuredFixture.run(
+        'subagent',
+        { agent: 'explore', prompt: 'check invalid fallback', model: 'claude-agent/nonexistent' },
+        'ses_root',
+        'call_agent_configured',
+      );
+      await configuredFixture.after({
+        id: 'call_agent_configured',
+        tool: 'subagent',
+        sessionID: 'ses_root',
+        status: 'completed',
+      });
+      await configuredFixture.close();
+
+      const unconfiguredFixture = await setupPlugin({
+        models: [opus, sonnet],
+        agentFails: true,
+        options: { telemetry: true, telemetryPath: dbPath },
+      });
+      await unconfiguredFixture.run(
+        'subagent',
+        { agent: 'explore', prompt: 'check parent fallback', model: 'claude-agent/nonexistent' },
+        'ses_root',
+        'call_parent_fallback',
+      );
+      await unconfiguredFixture.after({
+        id: 'call_parent_fallback',
+        tool: 'subagent',
+        sessionID: 'ses_root',
+        status: 'completed',
+      });
+      await unconfiguredFixture.close();
+
+      const rows = readRuns(dbPath);
+      expect(rows.find((row) => row.id === 'call_agent_configured')).toMatchObject({
+        chosen_model: 'claude-agent/opus#low',
+        chosen_tier: 'focused',
+        decision_source: 'fallback_keep',
+      });
+      expect(rows.find((row) => row.id === 'call_parent_fallback')).toMatchObject({
+        chosen_model: 'claude-agent/opus#high',
+        chosen_tier: 'parent',
+        decision_source: 'fallback_keep',
       });
     } finally {
       rmSync(dir, { recursive: true, force: true });

@@ -9,7 +9,13 @@ import { openCodeError, withOperationTimeout } from './errors';
 import type { OpenCodeError } from './errors';
 import { evaluateWithModel, selectEvaluator, verdictFromEval } from './evaluate';
 import type { EvalResult, GenerateText } from './evaluate';
-import { buildRoutingInstruction, classifyParentModel, INSTRUCTION_KEY, ParentChoiceKind } from './instructions';
+import {
+  buildRoutingInstruction,
+  classifyParentModel,
+  INSTRUCTION_KEY,
+  ParentChoiceKind,
+  sameModelRef,
+} from './instructions';
 import { loadModelMetadata } from './models-dev';
 import { formatModelRef, resolveFastDecision } from './routing/resolve-fast';
 import type { FastResolution, ModelRef, ResolutionDetails } from './routing/resolve-fast';
@@ -78,8 +84,25 @@ const decodeSessionCreated = Schema.decodeUnknownOption(
     data: Schema.Struct({
       sessionID: Schema.String,
       parentID: Schema.optionalKey(Schema.String),
-      agent: Schema.optionalKey(Schema.String),
     }),
+  }),
+);
+
+const decodeToolProgress = Schema.decodeUnknownOption(
+  Schema.Struct({
+    type: Schema.Literal('session.tool.progress'),
+    data: Schema.Struct({
+      id: Schema.String,
+      metadata: Schema.Unknown,
+    }),
+  }),
+);
+
+const decodeAgentModel = Schema.decodeUnknownOption(
+  Schema.Struct({
+    providerID: Schema.String,
+    id: Schema.String,
+    variant: Schema.optionalKey(Schema.String),
   }),
 );
 
@@ -286,6 +309,7 @@ export type RouterHostContext = {
         | 'models-dev.refreshed'
         | 'session.deleted'
         | 'session.created'
+        | 'session.tool.progress'
         | 'session.step.ended'
         | 'session.tool.failed'
         | 'session.execution.interrupted'
@@ -402,6 +426,7 @@ export function attachRouter(
           'models-dev.refreshed',
           'session.deleted',
           'session.created',
+          'session.tool.progress',
           'session.step.ended',
           'session.tool.failed',
           'session.execution.interrupted',
@@ -412,17 +437,25 @@ export function attachRouter(
           const deleted = Option.getOrUndefined(decodeSessionDeleted(event));
           if (deleted) {
             syncedInstructions.delete(deleted.data.sessionID);
-            return Effect.void;
+            return tracker.forgetChildSession(deleted.data.sessionID);
           }
 
           const created = Option.getOrUndefined(decodeSessionCreated(event));
           if (created) {
             if (created.data.parentID) {
-              return tracker.attachChildSession({
+              return tracker.trackChildSession({
                 childSession: created.data.sessionID,
                 parentSession: created.data.parentID,
-                agent: created.data.agent,
               });
+            }
+            return Effect.void;
+          }
+
+          const progress = Option.getOrUndefined(decodeToolProgress(event));
+          if (progress) {
+            const childSession = extractChildSession(progress.data.metadata);
+            if (childSession) {
+              return tracker.bindChildSession({ id: progress.data.id, childSession });
             }
             return Effect.void;
           }
@@ -517,15 +550,28 @@ export function attachRouter(
           case ParentChoiceKind.pinned:
             yield* hostLog('info', 'pinned_model', { parent, incoming: rawModel });
             return;
-          case ParentChoiceKind.invalid:
+          case ParentChoiceKind.invalid: {
+            let fallbackModel = parentModel;
+            let fallbackTier: ChosenTier = 'parent';
             if (target.kind === 'native') {
               delete target.input.model;
+              const agent = yield* hostRequest('agent.get', ctx.agent.get({ agentID: target.input.agent })).pipe(
+                Effect.catchCause(() => Effect.succeed(undefined)),
+              );
+              const configured = Option.getOrUndefined(decodeAgentModel(agent?.data.model));
+              if (configured) {
+                const configuredRef = toModelRef(configured);
+                fallbackModel = formatModelRef(configuredRef);
+                fallbackTier =
+                  resolution.ladder.find((rung) => sameModelRef(rung.ref, configuredRef))?.tier ?? 'parent';
+              }
             } else {
               target.t3.stripModel();
             }
             yield* hostLog('warn', 'invalid_parent_model', { parent, incoming: choice.raw });
-            yield* recordRun(parentModel, 'parent', 'fallback_keep');
+            yield* recordRun(fallbackModel, fallbackTier, 'fallback_keep');
             return;
+          }
           case ParentChoiceKind.omitted:
             break;
         }

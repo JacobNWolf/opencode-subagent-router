@@ -102,7 +102,12 @@ export const telemetryRepo = Effect.gen(function* () {
 
   const markRetried = SqlSchema.void({
     Request: Schema.Struct({ id: Schema.String }),
-    execute: ({ id }) => sql`UPDATE routing_runs SET parent_retried = 1, outcome = 'retried' WHERE id = ${id}`,
+    execute: ({ id }) => sql`
+      UPDATE routing_runs
+      SET parent_retried = 1,
+          outcome = CASE WHEN outcome IN ('error', 'interrupted') THEN outcome ELSE 'retried' END
+      WHERE id = ${id}
+    `,
   });
 
   return { insertRun, settleRun, markRetried };
