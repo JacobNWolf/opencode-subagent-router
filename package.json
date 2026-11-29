@@ -4,6 +4,7 @@
   "description": "Route simple OpenCode subagent tasks to faster, cheaper models.",
   "keywords": [
     "opencode",
+    "opencode-plugin",
     "plugin",
     "routing",
     "subagent"
