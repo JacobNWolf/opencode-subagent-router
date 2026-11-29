@@ -1,6 +1,6 @@
 {
   "name": "@jacobwolf/opencode-subagent-router",
-  "version": "0.6.0",
+  "version": "0.6.1",
   "description": "Route simple OpenCode subagent tasks to faster, cheaper models.",
   "keywords": [
     "opencode",
