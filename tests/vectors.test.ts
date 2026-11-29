@@ -18,6 +18,7 @@ import {
   MAX_REDIRECTS,
   MAX_SAFETENSORS_HEADER_BYTES,
   model2VecError,
+  normalizeBertText,
   parseSafetensors,
   parseTokenizerVocab,
   resolveModelCacheDir,
@@ -27,7 +28,7 @@ import {
   VERIFIED_MODEL2VEC_MODELS,
   writeArtifactAtomic,
 } from '../src/telemetry/model2vec';
-import type { FetchFn, Model2VecWeights, VerifiedModelSpec } from '../src/telemetry/model2vec';
+import type { FetchFn, Model2VecError, Model2VecWeights, VerifiedModelSpec } from '../src/telemetry/model2vec';
 import { executeTelemetryWrite, hashPrompt, makeTelemetryTracker, TelemetryWrite } from '../src/telemetry/tracker';
 import {
   analyzeEscalation,
@@ -137,6 +138,29 @@ function readRunRows(dbPath: string) {
   } finally {
     db.close();
   }
+}
+
+async function waitUntil(predicate: () => boolean, timeoutMs = 2000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!predicate()) {
+    if (Date.now() >= deadline) {
+      throw new Error(`Timed out after ${timeoutMs}ms waiting for condition`);
+    }
+    await Bun.sleep(5);
+  }
+}
+
+async function waitForSettledVectors(
+  dbPath: string,
+  ids: ReadonlyArray<string>,
+  expectedOutcome: string,
+): Promise<void> {
+  await waitUntil(() => {
+    const runs = readRunRows(dbPath);
+    const vectors = readVectorRows(dbPath);
+    const vectorIds = new Set(vectors.map((row) => row.run_id));
+    return ids.every((id) => runs.some((row) => row.id === id && row.outcome === expectedOutcome) && vectorIds.has(id));
+  });
 }
 
 describe('model2vec security and artifact loading', () => {
@@ -490,13 +514,31 @@ describe('model2vec security and artifact loading', () => {
       const writeExit = await Effect.runPromiseExit(writeArtifactAtomic(badTarget, new Uint8Array([1, 2, 3])));
       expect(String(writeExit)).toContain('cache_error');
 
-      // Unreadable cache entry (directory where file expected) falls through readVerifiedCache and fails cleanly on write
+      // A directory at the artifact path prevents both cache reads and writes.
       rmSync(tokPath, { force: true });
       mkdirSync(tokPath);
-      const dirCacheExit = await Effect.runPromiseExit(
+      const cacheErrors: Array<Model2VecError> = [];
+      const fromUnwritableCache = await Effect.runPromise(
+        loadModel2Vec({
+          model: 'minishlab/test-model',
+          cacheRoot: dir,
+          fetch: mockFetch,
+          manifest,
+          onCacheError: (error) =>
+            Effect.sync(() => {
+              cacheErrors.push(error);
+            }),
+        }),
+      );
+      expect(fromUnwritableCache.vocab.get('auth')).toBe(0);
+      expect(fromUnwritableCache.dims).toBe(2);
+      expect(cacheErrors).toHaveLength(1);
+      expect(cacheErrors[0]?.reason).toBe('cache_error');
+
+      const silentUnwritable = await Effect.runPromise(
         loadModel2Vec({ model: 'minishlab/test-model', cacheRoot: dir, fetch: mockFetch, manifest }),
       );
-      expect(String(dirCacheExit)).toContain('cache_error');
+      expect(silentUnwritable.vocab.get('auth')).toBe(0);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -611,6 +653,38 @@ describe('model2vec security and artifact loading', () => {
     // Matched zero-norm vector -> stays zero without NaN
     expect(Array.from(embedModel2Vec(weights, 'zero'))).toEqual([0, 0]);
   });
+
+  test('matches pinned minishlab/potion-base-8M BertNormalizer and WordPiece token IDs', () => {
+    // Exact token IDs from pinned minishlab/potion-base-8M@bf8b056651a2c21b8d2565580b8569da283cab23 tokenizer.json
+    const pinnedVocab = new Map<string, number>([
+      ['cafe', 6674],
+      ['caf', 23_695],
+      ['cafes', 22_818],
+      ['naive', 14_749],
+      ['resume', 12_752],
+      ['##s', 1021],
+      ['uber', 18_175],
+      ['facade', 7514],
+      ['fiancee', 18_461],
+      ['running', 1776],
+      ['search', 2951],
+      ['files', 5770],
+    ]);
+
+    expect(normalizeBertText('ca\u0000\u200bfé\u00a0résumé')).toBe('cafe resume');
+    expect(tokenizeWordPiece('café', pinnedVocab)).toEqual([6674]);
+    expect(tokenizeWordPiece('cafe', pinnedVocab)).toEqual([6674]);
+    expect(tokenizeWordPiece('CAFÉ', pinnedVocab)).toEqual([6674]);
+    expect(tokenizeWordPiece('ca\u0000\u200bfé', pinnedVocab)).toEqual([6674]);
+    expect(tokenizeWordPiece('cafés', pinnedVocab)).toEqual([22_818]);
+    expect(tokenizeWordPiece('cafes', pinnedVocab)).toEqual([22_818]);
+    expect(tokenizeWordPiece('naïve résumé', pinnedVocab)).toEqual([14_749, 12_752]);
+    expect(tokenizeWordPiece('naive resume', pinnedVocab)).toEqual([14_749, 12_752]);
+    expect(tokenizeWordPiece('résumés', pinnedVocab)).toEqual([12_752, 1021]);
+    expect(tokenizeWordPiece('resumes', pinnedVocab)).toEqual([12_752, 1021]);
+    expect(tokenizeWordPiece('Über façade fiancée', pinnedVocab)).toEqual([18_175, 7514, 18_461]);
+    expect(tokenizeWordPiece('Running search files', pinnedVocab)).toEqual([1776, 2951, 5770]);
+  });
 });
 
 describe('vectors, ngram embedder, deferred handle, and escalation policy', () => {
@@ -624,7 +698,7 @@ describe('vectors, ngram embedder, deferred handle, and escalation policy', () =
 
     expect(dotProduct(new Float32Array([1, 0]), new Float32Array([0.5, 0.5, 9]))).toBeCloseTo(0.5, 5);
 
-    expect(formatEmbeddingText({ agent: 'explore', prompt: 'find routes' })).toBe('agent:explore\nfind routes');
+    expect(formatEmbeddingText({ agent: 'explore', prompt: 'find routes' })).toBe('find routes');
     expect(formatEmbeddingText({ prompt: 'x'.repeat(2500) })).toHaveLength(2000);
   });
 
@@ -696,6 +770,29 @@ describe('vectors, ngram embedder, deferred handle, and escalation policy', () =
       expect(await Effect.runPromise(failedHandle.await)).toBeUndefined();
       expect(await Effect.runPromise(failedHandle.poll)).toBeUndefined();
       expect(errorReported).toBe(true);
+
+      // 4. Cache errors are nonfatal, unlike model load failures above.
+      let cacheErrorReported = false;
+      const cacheWarnHandle = await Effect.runPromise(
+        createEmbedderHandle(
+          { enabled: true, backend: 'model2vec', model: 'minishlab/potion-base-2M' },
+          {
+            loadModel2Vec: (opts) =>
+              Effect.gen(function* () {
+                if (opts.onCacheError) {
+                  yield* opts.onCacheError(model2VecError('cache_error', 'read-only cache'));
+                }
+                return weights;
+              }),
+            onError: () =>
+              Effect.sync(() => {
+                cacheErrorReported = true;
+              }),
+          },
+        ).pipe(Scope.provide(scope)),
+      );
+      expect((await Effect.runPromise(cacheWarnHandle.await))?.modelName).toBe('minishlab/potion-base-2M');
+      expect(cacheErrorReported).toBe(true);
     } finally {
       await Effect.runPromise(Scope.close(scope, Exit.void));
     }
@@ -710,6 +807,7 @@ describe('vectors, ngram embedder, deferred handle, and escalation policy', () =
           runId: 'r_low',
           agent: 'explore',
           chosenModel: 'openai/luna#low',
+          qualifiedModel: 'openai/luna#low',
           outcome: 'thrash',
           dims: 2,
           vec: encodeVector(new Float32Array([0.5, Math.sqrt(0.75)])),
@@ -718,6 +816,7 @@ describe('vectors, ngram embedder, deferred handle, and escalation policy', () =
           runId: 'r_mid',
           agent: 'explore',
           chosenModel: 'openai/luna#low',
+          qualifiedModel: 'openai/luna#low',
           outcome: 'error',
           dims: 2,
           vec: encodeVector(new Float32Array([0.9, Math.sqrt(0.19)])),
@@ -726,6 +825,7 @@ describe('vectors, ngram embedder, deferred handle, and escalation policy', () =
           runId: 'r_top',
           agent: 'explore',
           chosenModel: 'openai/luna#low',
+          qualifiedModel: 'openai/luna#low',
           outcome: 'ok',
           dims: 2,
           vec: encodeVector(new Float32Array([1, 0])),
@@ -751,16 +851,63 @@ describe('vectors, ngram embedder, deferred handle, and escalation policy', () =
       ]),
     ).toMatchObject({ escalate: false, failureRate: 1 / 3 });
 
+    // A retry is inferred from prompt overlap, not a confirmed failure.
+    const retriedNeighbors: ReadonlyArray<NeighborOutcome> = [
+      { runId: 'rt1', agent: 'explore', chosenModel: 'openai/luna#low', outcome: 'retried', similarity: 0.95 },
+      { runId: 'rt2', agent: 'explore', chosenModel: 'openai/luna#low', outcome: 'retried', similarity: 0.94 },
+    ];
+    expect(analyzeEscalation('openai/luna#low', 'explore', retriedNeighbors)).toMatchObject({
+      escalate: false,
+      failureRate: 0,
+    });
+    expect(
+      analyzeEscalation('openai/luna#low', 'explore', [
+        ...retriedNeighbors,
+        { runId: 'err1', agent: 'explore', chosenModel: 'openai/luna#low', outcome: 'error', similarity: 0.96 },
+      ]),
+    ).toMatchObject({ escalate: false, failureRate: 1 / 3 });
+
+    // Canonical keys can change as metadata becomes available.
+    const driftedNeighbors: ReadonlyArray<NeighborOutcome> = [
+      {
+        runId: 'd1',
+        agent: 'explore',
+        chosenModel: 'claude-agent/haiku#low',
+        qualifiedModel: 'claude-agent/haiku#low',
+        outcome: 'error',
+        similarity: 0.95,
+      },
+      {
+        runId: 'd2',
+        agent: 'explore',
+        chosenModel: 'anthropic/claude-haiku-4-5#low',
+        qualifiedModel: 'openrouter/anthropic/claude-haiku-4.5#low',
+        outcome: 'interrupted',
+        similarity: 0.94,
+      },
+    ];
+    expect(
+      shouldEscalate(
+        'anthropic/claude-haiku-4-5#low',
+        'explore',
+        driftedNeighbors,
+        undefined,
+        'claude-agent/haiku#low',
+      ),
+    ).toBe(true);
+
     const parent: ModelRef = { providerID: 'openai', modelID: 'gpt-6.1-sol', variant: 'high' };
     const ladder: ReadonlyArray<LadderRung> = [
       {
         ref: { providerID: 'openai', modelID: 'gpt-6-luna', variant: 'low' },
         tier: 'lookup',
+        costRatio: 0.1,
         label: 'openai/gpt-6-luna#low',
       },
       {
         ref: { providerID: 'openai', modelID: 'gpt-6.1-sol', variant: 'low' },
         tier: 'focused',
+        costRatio: 1,
         label: 'openai/gpt-6.1-sol#low',
       },
     ];
@@ -775,6 +922,23 @@ describe('vectors, ngram embedder, deferred handle, and escalation policy', () =
       ),
     ).toBe('1:openai/gpt-6.1-sol#low');
     expect(stepUpTarget(parent, ladder, 1)).toEqual(EscalatedTarget.Parent({ ref: parent }));
+
+    const ladderWithPricierRung: ReadonlyArray<LadderRung> = [
+      ladder[0]!,
+      {
+        ref: { providerID: 'openai', modelID: 'gpt-6-astra', variant: 'low' },
+        tier: 'bounded',
+        costRatio: 2.5,
+        label: 'openai/gpt-6-astra#low',
+      },
+      ladder[1]!,
+    ];
+    expect(stepUpTarget(parent, ladderWithPricierRung, 0)).toEqual(
+      EscalatedTarget.Rung({ rung: ladder[1]!, index: 2 }),
+    );
+    expect(stepUpTarget(parent, [ladder[0]!, ladderWithPricierRung[1]!], 0)).toEqual(
+      EscalatedTarget.Parent({ ref: parent }),
+    );
   });
 });
 
@@ -821,6 +985,7 @@ describe('vector persistence, tracker escalation, and plugin integration', () =>
           TelemetryWrite.SaveVector({
             runId: 'run_1',
             canonicalModel: 'anthropic/claude-haiku-5-5#low',
+            qualifiedModel: 'claude-agent/haiku#low',
             embeddingText: 'debug race',
           }),
         ),
@@ -837,6 +1002,7 @@ describe('vector persistence, tracker escalation, and plugin integration', () =>
           TelemetryWrite.SaveVector({
             runId: 'run_1',
             canonicalModel: 'anthropic/claude-haiku-5-5#low',
+            qualifiedModel: 'claude-agent/haiku#low',
             embeddingText: 'debug race',
           }),
           {
@@ -856,6 +1022,7 @@ describe('vector persistence, tracker escalation, and plugin integration', () =>
           TelemetryWrite.SaveVector({
             runId: 'run_1',
             canonicalModel: 'anthropic/claude-haiku-5-5#low',
+            qualifiedModel: 'claude-agent/haiku#low',
             embeddingText: 'debug race',
           }),
           {
@@ -869,6 +1036,7 @@ describe('vector persistence, tracker escalation, and plugin integration', () =>
           modelName: NGRAM_MODEL_NAME,
           dims: NGRAM_DIMS,
           canonicalModel: 'anthropic/claude-haiku-5-5#low',
+          qualifiedModel: null,
           agent: null,
           limit: 10,
         }),
@@ -877,6 +1045,7 @@ describe('vector persistence, tracker escalation, and plugin integration', () =>
       expect(found[0]?.runId).toBe('run_1');
       expect(found[0]?.agent).toBeNull();
       expect(found[0]?.outcome).toBe('error');
+      expect(found[0]?.qualifiedModel).toBe('claude-agent/haiku#low');
 
       // checkEscalation fails open when repo.findSettledVectors fails
       const brokenRepo: typeof repo = {
@@ -929,6 +1098,88 @@ describe('vector persistence, tracker escalation, and plugin integration', () =>
     await Effect.runPromise(Scope.close(scope, Exit.void));
   });
 
+  test('persists Insert, Settle, and MarkRetried writes while model2vec download is still pending', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'subagent-router-nonblocking-'));
+    const dbPath = join(dir, 'runs.db');
+    const gate = Effect.runSync(Deferred.make<Model2VecWeights>());
+    const scope = Effect.runSync(Scope.make());
+
+    try {
+      const context = await Effect.runPromise(Layer.build(makeTelemetryLayer(dbPath)).pipe(Scope.provide(scope)));
+      const repo = await Effect.runPromise(Effect.provide(makeTelemetryRepo, context));
+      const embedder = await Effect.runPromise(
+        createEmbedderHandle(
+          { enabled: true, backend: 'model2vec', model: 'minishlab/potion-base-2M' },
+          { loadModel2Vec: () => Deferred.await(gate) },
+        ).pipe(Scope.provide(scope)),
+      );
+      let now = 1000;
+      const tracker = await Effect.runPromise(
+        makeTelemetryTracker(repo, () => now, { embedder }).pipe(Scope.provide(scope)),
+      );
+
+      await Effect.runPromise(
+        tracker.recordStart({
+          id: 'run_pending_1',
+          parentSession: 'ses_1',
+          transport: 'native',
+          agent: 'explore',
+          parentModel: 'claude-agent/opus#high',
+          chosenModel: 'claude-agent/opus#low',
+          chosenTier: 'focused',
+          decisionSource: 'parent',
+          prompt: 'inspect auth middleware race condition',
+        }),
+      );
+      now = 2000;
+      await Effect.runPromise(
+        tracker.recordEnd({ id: 'run_pending_1', status: 'completed', childSession: 'ses_child_1' }),
+      );
+
+      // Prompt overlap marks the first run as retried.
+      now = 5000;
+      await Effect.runPromise(
+        tracker.recordStart({
+          id: 'run_pending_2',
+          parentSession: 'ses_1',
+          transport: 'native',
+          agent: 'explore',
+          parentModel: 'claude-agent/opus#high',
+          chosenModel: 'claude-agent/opus#high',
+          chosenTier: 'parent',
+          decisionSource: 'parent',
+          prompt: 'inspect auth middleware race condition carefully',
+        }),
+      );
+
+      // Run writes must persist before the model download completes.
+      await waitUntil(() => {
+        const rows = readRunRows(dbPath);
+        return (
+          rows.some((r) => r.id === 'run_pending_1' && r.outcome === 'retried') &&
+          rows.some((r) => r.id === 'run_pending_2')
+        );
+      });
+      expect(readVectorRows(dbPath)).toHaveLength(0);
+
+      await Effect.runPromise(
+        Deferred.succeed(gate, {
+          vocab: new Map([
+            ['inspect', 0],
+            ['auth', 1],
+          ]),
+          embeddings: new Float32Array([1, 0, 0, 1]),
+          vocabSize: 2,
+          dims: 2,
+        }),
+      );
+      await waitUntil(() => readVectorRows(dbPath).length === 2);
+      await Effect.runPromise(Scope.close(scope, Exit.void));
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   test('escalates both evaluator and parent downgrades on native subagent and T3 delegate_task using vector history', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'subagent-router-vectors-'));
     const dbPath = join(dir, 'runs.db');
@@ -968,7 +1219,7 @@ describe('vector persistence, tracker escalation, and plugin integration', () =>
         });
         await fixture.after({ id: callId, tool: 'subagent', sessionID: 'ses_root', status: 'error' });
       }
-      await Bun.sleep(25);
+      await waitForSettledVectors(dbPath, ['seed_1', 'seed_2'], 'error');
 
       // 1. Evaluator downgrade now escalates from haiku#low (rung 0) -> sonnet#low (rung 1)
       expect(
@@ -1039,7 +1290,7 @@ describe('vector persistence, tracker escalation, and plugin integration', () =>
         );
         await fixture.after({ id: callId, tool: 'subagent', sessionID: 'ses_root', status: 'error' });
       }
-      await Bun.sleep(25);
+      await waitForSettledVectors(dbPath, ['seed_top_1', 'seed_top_2'], 'error');
 
       // Parent-chosen top rung -> steps up to parent model
       expect(
@@ -1142,7 +1393,7 @@ describe('vector persistence, tracker escalation, and plugin integration', () =>
         await singleRung.run('subagent', { agent: 'explore', prompt }, 'ses_root', id);
         await singleRung.after({ id, tool: 'subagent', sessionID: 'ses_root', status: 'error' });
       }
-      await Bun.sleep(25);
+      await waitForSettledVectors(dbPath, ['s1', 's2'], 'error');
 
       expect(await singleRung.run('subagent', { agent: 'explore', prompt }, 'ses_root', 's3')).toEqual({
         agent: 'explore',
@@ -1174,7 +1425,7 @@ describe('vector persistence, tracker escalation, and plugin integration', () =>
         await t3Skip.run(t3Tool, { role: 'explore', task: prompt }, 'ses_root', id);
         await t3Skip.after({ id, tool: t3Tool, sessionID: 'ses_root', status: 'error' });
       }
-      await Bun.sleep(25);
+      await waitForSettledVectors(t3SkipDb, ['t1', 't2'], 'error');
 
       // Evaluator downgrade -> steps up to claude-agent/opus (no variant) -> T3 skips with inherited_variant
       expect(await t3Skip.run(t3Tool, { role: 'explore', task: prompt }, 'ses_root', 't3_eval_skip')).toEqual({
@@ -1232,17 +1483,15 @@ describe('vector persistence, tracker escalation, and plugin integration', () =>
       await Effect.runPromise(
         Deferred.succeed(gate, {
           vocab: new Map([
-            ['agent', 0],
-            ['explore', 1],
-            ['auth', 2],
-            ['bug', 3],
+            ['auth', 0],
+            ['bug', 1],
           ]),
-          embeddings: new Float32Array([1, 0, 0, 1, 1, 1, 0, 1]),
-          vocabSize: 4,
+          embeddings: new Float32Array([1, 0, 0, 1]),
+          vocabSize: 2,
           dims: 2,
         }),
       );
-      await Bun.sleep(25);
+      await waitUntil(() => readVectorRows(pendingDb).length === 1);
       await m2vFixture.close();
       expect(readVectorRows(pendingDb)).toHaveLength(1);
 
@@ -1259,7 +1508,7 @@ describe('vector persistence, tracker escalation, and plugin integration', () =>
             loadModel2Vec: () => Effect.fail(model2VecError('download_failed', 'no internet')),
           }),
       });
-      await Bun.sleep(20);
+      await waitUntil(() => failFixture.logs.includes('embedder_load_failed'));
       expect(failFixture.logs).toContain('embedder_load_failed');
       expect(await failFixture.run('subagent', subagentTask({ agent: 'explore', prompt: 'list files' }))).toEqual({
         agent: 'explore',
@@ -1426,6 +1675,40 @@ describe('vector persistence, tracker escalation, and plugin integration', () =>
       });
       expect(openRouterClaude.logs.at(-1)).toBe('history_escalated');
       await openRouterClaude.close();
+
+      // 3. Losing metadata must not orphan the same route's history.
+      const claudeNoMeta = await setupPlugin({
+        models: [opus, claudeHaiku],
+        metadataFails: true,
+        options: {
+          telemetry: true,
+          telemetryPath: dbPath,
+          routes: [
+            {
+              parent: { model: 'claude-agent/opus' },
+              fast: [
+                { model: 'claude-agent/haiku', variant: 'low' },
+                { model: 'claude-agent/opus', variant: 'low' },
+              ],
+            },
+          ],
+          vectors: { enabled: true, backend: 'ngram', model: 'ngram-256' },
+        },
+      });
+      expect(
+        await claudeNoMeta.run(
+          'subagent',
+          subagentTask({ agent: 'explore', prompt }),
+          'ses_ca_nometa',
+          'ca_nometa_esc',
+        ),
+      ).toEqual({
+        agent: 'explore',
+        prompt,
+        model: 'claude-agent/opus#low',
+      });
+      expect(claudeNoMeta.logs.at(-1)).toBe('history_escalated');
+      await claudeNoMeta.close();
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

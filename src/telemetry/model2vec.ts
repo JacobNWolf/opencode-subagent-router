@@ -4,7 +4,7 @@ import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 
 import { regex } from 'arkregex';
-import { Effect, Match, Option, Record as EffectRecord, Schema, Stream } from 'effect';
+import { Effect, Function as Fn, Match, Option, Record as EffectRecord, Schema, Stream } from 'effect';
 import { FetchHttpClient, HttpClient, HttpClientResponse } from 'effect/http';
 import type { HttpClientError } from 'effect/http';
 
@@ -19,6 +19,12 @@ const MAX_WORDPIECE_WORD_LENGTH = 100;
 
 const MODEL_ID_PATTERN = regex.as<string>(String.raw`^[a-zA-Z0-9][a-zA-Z0-9._-]*\/[a-zA-Z0-9][a-zA-Z0-9._-]*$`);
 const REVISION_PATTERN = regex.as<string>(String.raw`^[0-9a-f]{40}$`);
+const CLEAN_CONTROL_PATTERN = regex.as<string, { flags: 'gu' }>(
+  String.raw`(?!\t|\n|\r)[\u0000\uFFFD\p{Cc}\p{Cf}]`,
+  'gu',
+);
+const WHITESPACE_PATTERN = regex.as<string, { flags: 'gu' }>(String.raw`[\t\n\r\p{Zs}]`, 'gu');
+const COMBINING_MARK_PATTERN = regex.as<string, { flags: 'gu' }>(String.raw`\p{Mn}`, 'gu');
 const WORD_PATTERN = regex.as<string, { flags: 'g' }>(String.raw`[a-z0-9_]+`, 'g');
 const REDIRECT_STATUSES: ReadonlySet<number> = new Set([301, 302, 303, 307, 308]);
 
@@ -336,7 +342,7 @@ function readVerifiedCache(filePath: string, spec: VerifiedArtifactSpec): Effect
     }
     const bytes = await file.bytes();
     return sha256Hex(bytes) === spec.sha256.toLowerCase() ? bytes : undefined;
-  }).pipe(Effect.option, Effect.map(Option.getOrUndefined));
+  }).pipe(Effect.orElseSucceed(Fn.constUndefined));
 }
 
 function loadOrDownloadArtifact(input: {
@@ -345,6 +351,7 @@ function loadOrDownloadArtifact(input: {
   readonly spec: VerifiedArtifactSpec;
   readonly timeoutMs: number;
   readonly fetch?: FetchFn;
+  readonly onCacheError?: (error: Model2VecError) => Effect.Effect<void>;
 }): Effect.Effect<Uint8Array, Model2VecError | OperationTimeoutError> {
   return Effect.gen(function* () {
     const cached = yield* readVerifiedCache(input.filePath, input.spec);
@@ -361,7 +368,10 @@ function loadOrDownloadArtifact(input: {
         fetch: input.fetch,
       }),
     );
-    yield* writeArtifactAtomic(input.filePath, bytes);
+    yield* writeArtifactAtomic(input.filePath, bytes).pipe(
+      Effect.tapError((error) => input.onCacheError?.(error) ?? Effect.void),
+      Effect.ignoreCause,
+    );
     return bytes;
   });
 }
@@ -431,10 +441,20 @@ export function parseTokenizerVocab(bytes: Uint8Array): Effect.Effect<ReadonlyMa
   );
 }
 
+/** Applies the pinned `BertNormalizer` pipeline (`clean_text`, `lowercase`, and accent stripping). */
+export function normalizeBertText(text: string): string {
+  return text
+    .replaceAll(CLEAN_CONTROL_PATTERN, '')
+    .replaceAll(WHITESPACE_PATTERN, ' ')
+    .toLowerCase()
+    .normalize('NFD')
+    .replaceAll(COMBINING_MARK_PATTERN, '');
+}
+
 /** Greedy WordPiece tokenizer over `tokenizer.json`'s `model.vocab` map. */
 export function tokenizeWordPiece(text: string, vocab: ReadonlyMap<string, number>): ReadonlyArray<number> {
   const ids: Array<number> = [];
-  for (const word of text.toLowerCase().match(WORD_PATTERN) ?? []) {
+  for (const word of normalizeBertText(text).match(WORD_PATTERN) ?? []) {
     if (word.length > MAX_WORDPIECE_WORD_LENGTH) {
       continue;
     }
@@ -506,6 +526,7 @@ export type LoadModel2VecOptions = {
   readonly timeoutMs?: number;
   readonly fetch?: FetchFn;
   readonly manifest?: Readonly<Record<string, VerifiedModelSpec>>;
+  readonly onCacheError?: (error: Model2VecError) => Effect.Effect<void>;
 };
 
 export function loadModel2Vec(
@@ -538,6 +559,7 @@ export function loadModel2Vec(
             spec: spec.files['tokenizer.json'],
             timeoutMs,
             fetch: options.fetch,
+            onCacheError: options.onCacheError,
           }),
         ),
         loadOrDownloadArtifact(
@@ -547,6 +569,7 @@ export function loadModel2Vec(
             spec: spec.files['model.safetensors'],
             timeoutMs,
             fetch: options.fetch,
+            onCacheError: options.onCacheError,
           }),
         ),
       ],

@@ -76,6 +76,7 @@ export const PromptVectorInsertSchema = Schema.Struct({
   runId: Schema.String,
   modelName: Schema.String,
   canonicalModel: Schema.String,
+  qualifiedModel: Schema.String,
   dims: Schema.Int,
   vec: Schema.Uint8Array,
 });
@@ -85,6 +86,7 @@ export const SettledVectorQuerySchema = Schema.Struct({
   modelName: Schema.String,
   dims: Schema.Int,
   canonicalModel: Schema.String,
+  qualifiedModel: Schema.NullOr(Schema.String),
   agent: Schema.NullOr(Schema.String),
   limit: Schema.Int,
 });
@@ -94,6 +96,7 @@ export const SettledVectorRowSchema = Schema.Struct({
   runId: Schema.String,
   agent: Schema.NullOr(Schema.String),
   chosenModel: Schema.String,
+  qualifiedModel: Schema.String,
   outcome: OutcomeSchema,
   dims: Schema.Int,
   vec: Schema.Uint8Array,
@@ -141,8 +144,13 @@ export const telemetryRepo = Effect.gen(function* () {
   const insertVector = SqlSchema.void({
     Request: PromptVectorInsertSchema,
     execute: (req) => sql`
-      INSERT OR REPLACE INTO prompt_vectors (run_id, model_name, canonical_model, dims, vec)
-      VALUES (${req.runId}, ${req.modelName}, ${req.canonicalModel}, ${req.dims}, ${req.vec})
+      INSERT OR REPLACE INTO prompt_vectors (
+        run_id, model_name, canonical_model, qualified_model, dims, vec
+      )
+      VALUES (
+        ${req.runId}, ${req.modelName}, ${req.canonicalModel}, ${req.qualifiedModel},
+        ${req.dims}, ${req.vec}
+      )
     `,
   });
 
@@ -154,6 +162,7 @@ export const telemetryRepo = Effect.gen(function* () {
         rr.id AS runId,
         rr.agent AS agent,
         pv.canonical_model AS chosenModel,
+        pv.qualified_model AS qualifiedModel,
         rr.outcome AS outcome,
         pv.dims AS dims,
         pv.vec AS vec
@@ -161,7 +170,10 @@ export const telemetryRepo = Effect.gen(function* () {
       INNER JOIN routing_runs rr ON rr.id = pv.run_id
       WHERE pv.model_name = ${req.modelName}
         AND pv.dims = ${req.dims}
-        AND pv.canonical_model = ${req.canonicalModel}
+        AND (
+          pv.canonical_model = ${req.canonicalModel}
+          OR (${req.qualifiedModel} IS NOT NULL AND pv.qualified_model = ${req.qualifiedModel})
+        )
         AND rr.agent IS ${req.agent}
         AND rr.outcome IS NOT NULL
       ORDER BY rr.created_at DESC

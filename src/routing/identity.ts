@@ -157,17 +157,42 @@ export function stripTrailingDate(value: string): string {
   return value.replace(trailingDate, '');
 }
 
+/** Gateway providers whose model IDs follow `<upstream-provider>/<model>[:route]`. */
+const GATEWAY_PROVIDERS: ReadonlySet<string> = new Set(['openrouter']);
+const gatewayModelID = regex.as<string>(String.raw`^[^/]+/[^/]+$`);
+
+function isGatewayModelID(providerID: string, modelID: string): boolean {
+  return GATEWAY_PROVIDERS.has(providerID.toLowerCase()) && gatewayModelID.test(modelID);
+}
+
 function normalizeGatewayModelID(modelID: string): string {
   const base = stripRouteSuffix(modelID);
   return base.startsWith('anthropic/') ? base.replaceAll(dottedVersion, '$1-$2') : base;
 }
 
+export type ModelIdentityKeys = {
+  readonly canonical: string;
+  readonly qualified: string;
+};
+
+function withVariant(base: string, variant?: string): string {
+  const lower = base.toLowerCase();
+  return variant ? `${lower}#${variant.toLowerCase()}` : lower;
+}
+
+export function qualifiedModelKey(ref: ModelRef): string {
+  return withVariant(`${ref.providerID}/${ref.modelID}`, ref.variant);
+}
+
 /**
- * Normalizes a provider-qualified `ModelRef` (e.g. `openrouter/openai/gpt-6-luna#low`, `openai/gpt-6-luna#low`,
- * `claude-agent/haiku#low`, `openrouter/anthropic/claude-haiku-4.5#low`) into a consistent canonical model key
- * (`<lab>/<model>[#<variant>]`) so telemetry and vector escalation match across providers.
+ * Resolves a provider-qualified `ModelRef` into both its canonical cross-provider key
+ * (`<lab>/<model>[#<variant>]`) and its provider-qualified route identity (`<provider>/<model>[#<variant>]`).
  */
-export function canonicalModelKey(ref: ModelRef, catalog?: ReadonlyArray<EnabledModel>, modelsDev?: Catalog): string {
+export function resolveModelIdentity(
+  ref: ModelRef,
+  catalog?: ReadonlyArray<EnabledModel>,
+  modelsDev?: Catalog,
+): ModelIdentityKeys {
   const enabled: EnabledModel = catalog?.find(
     (model) => model.providerID === ref.providerID && model.modelID === ref.modelID,
   ) ?? {
@@ -182,15 +207,23 @@ export function canonicalModelKey(ref: ModelRef, catalog?: ReadonlyArray<Enabled
   );
 
   const canonical = enabled.canonical?.includes('/') ? enabled.canonical : undefined;
-  const fallback = ref.modelID.includes('/')
+  const fallback = isGatewayModelID(ref.providerID, ref.modelID)
     ? normalizeGatewayModelID(ref.modelID)
     : `${ref.providerID}/${ref.modelID}`;
-  const normalized = stripTrailingDate(resolved ?? canonical ?? fallback).toLowerCase();
 
-  return Match.value(ref.variant).pipe(
-    Match.when(Match.string, (variant) => `${normalized}#${variant.toLowerCase()}`),
-    Match.orElse(() => normalized),
-  );
+  return {
+    canonical: withVariant(stripTrailingDate(resolved ?? canonical ?? fallback), ref.variant),
+    qualified: qualifiedModelKey(ref),
+  };
+}
+
+/**
+ * Normalizes a provider-qualified `ModelRef` (e.g. `openrouter/openai/gpt-6-luna#low`, `openai/gpt-6-luna#low`,
+ * `claude-agent/haiku#low`, `openrouter/anthropic/claude-haiku-4.5#low`) into a consistent canonical model key
+ * (`<lab>/<model>[#<variant>]`) so telemetry and vector escalation match across providers.
+ */
+export function canonicalModelKey(ref: ModelRef, catalog?: ReadonlyArray<EnabledModel>, modelsDev?: Catalog): string {
+  return resolveModelIdentity(ref, catalog, modelsDev).canonical;
 }
 
 export function majorGenerationOf(canonicalID: string): number | undefined {

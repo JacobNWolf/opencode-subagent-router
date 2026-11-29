@@ -1,6 +1,6 @@
 import { regex } from 'arkregex';
-import { Data, Deferred, Effect, Exit, Match, Option } from 'effect';
-import type { Cause, Scope } from 'effect';
+import { Cause, Data, Deferred, Effect, Exit, Function as Fn, Match, Option } from 'effect';
+import type { Scope } from 'effect';
 import { meanBy, orderBy } from 'es-toolkit';
 
 import { compact } from '../compact';
@@ -15,6 +15,7 @@ export const NGRAM_DIMS = 256;
 export const NGRAM_MODEL_NAME = 'ngram-256';
 const EMBED_TEXT_LIMIT = 2000;
 const TOKEN_PATTERN = regex.as<string, { flags: 'g' }>(String.raw`[a-z0-9_]+`, 'g');
+const CONFIRMED_FAILURE_OUTCOMES: ReadonlySet<Outcome> = new Set(['thrash', 'error', 'interrupted']);
 
 export function encodeVector(vec: Float32Array): Uint8Array {
   return new Uint8Array(vec.buffer, vec.byteOffset, vec.byteLength);
@@ -35,11 +36,7 @@ export function dotProduct(a: Float32Array, b: Float32Array): number {
 }
 
 export function formatEmbeddingText(task: { readonly agent?: string | undefined; readonly prompt: string }): string {
-  const role = Match.value(task.agent).pipe(
-    Match.when(Match.string, (agent) => `agent:${agent}\n`),
-    Match.orElse(() => ''),
-  );
-  return `${role}${task.prompt.slice(0, EMBED_TEXT_LIMIT)}`;
+  return task.prompt.slice(0, EMBED_TEXT_LIMIT);
 }
 
 /** Zero-download offline fallback embedder: L2-normalized 256-dim hashed token + character trigram TF vector. */
@@ -111,11 +108,11 @@ function handleFromDeferred(deferred: Deferred.Deferred<Embedder, EmbedderError>
       Effect.flatMap(
         Option.match({
           onNone: () => Effect.succeed(undefined),
-          onSome: (result) => result.pipe(Effect.option, Effect.map(Option.getOrUndefined)),
+          onSome: (result) => result.pipe(Effect.orElseSucceed(Fn.constUndefined)),
         }),
       ),
     ),
-    await: Deferred.await(deferred).pipe(Effect.option, Effect.map(Option.getOrUndefined)),
+    await: Deferred.await(deferred).pipe(Effect.orElseSucceed(Fn.constUndefined)),
   };
 }
 
@@ -124,13 +121,10 @@ export function createEmbedderHandle(
   options: CreateEmbedderOptions = {},
 ): Effect.Effect<EmbedderHandle, never, Scope.Scope> {
   return Match.value(config.backend).pipe(
-    Match.when('ngram', () =>
-      Effect.gen(function* () {
-        const deferred = yield* Deferred.make<Embedder, EmbedderError>();
-        yield* Deferred.succeed(deferred, ngramEmbedder);
-        return handleFromDeferred(deferred);
-      }),
-    ),
+    Match.when('ngram', () => {
+      const ready = Effect.succeed(ngramEmbedder);
+      return Effect.succeed({ poll: ready, await: ready });
+    }),
     Match.when('model2vec', () =>
       Effect.gen(function* () {
         const deferred = yield* Deferred.make<Embedder, EmbedderError>();
@@ -142,6 +136,7 @@ export function createEmbedderHandle(
             model: config.model,
             cacheRoot: options.cacheRoot,
             timeoutMs: options.timeoutMs,
+            onCacheError: (error: Model2VecError) => onError(Cause.fail(error)),
           }),
         ).pipe(
           Effect.map((weights): Embedder => ({
@@ -169,6 +164,7 @@ export type NeighborOutcome = {
   readonly runId: string;
   readonly agent: string | null;
   readonly chosenModel: string;
+  readonly qualifiedModel?: string | undefined;
   readonly outcome: Outcome;
   readonly similarity: number;
 };
@@ -207,6 +203,7 @@ export function rankNeighbors(
         runId: row.runId,
         agent: row.agent,
         chosenModel: row.chosenModel,
+        qualifiedModel: row.qualifiedModel,
         outcome: row.outcome,
         similarity,
       });
@@ -220,11 +217,13 @@ export function analyzeEscalation(
   agent: string | undefined,
   neighbors: ReadonlyArray<NeighborOutcome>,
   config: Pick<EscalationConfig, 'minSimilarity' | 'minSamples' | 'maxFailureRate'> = DEFAULT_ESCALATION_CONFIG,
+  qualifiedModel?: string,
 ): EscalationAnalysis {
   const expectedAgent = agent ?? null;
   const relevant = neighbors.filter(
     (neighbor) =>
-      neighbor.chosenModel === chosenModel &&
+      (neighbor.chosenModel === chosenModel ||
+        (qualifiedModel !== undefined && neighbor.qualifiedModel === qualifiedModel)) &&
       neighbor.agent === expectedAgent &&
       neighbor.similarity >= config.minSimilarity,
   );
@@ -233,7 +232,7 @@ export function analyzeEscalation(
     return { escalate: false, matches: relevant, failureRate: 0 };
   }
 
-  const failureRate = meanBy(relevant, (neighbor) => (neighbor.outcome === 'ok' ? 0 : 1));
+  const failureRate = meanBy(relevant, (neighbor) => (CONFIRMED_FAILURE_OUTCOMES.has(neighbor.outcome) ? 1 : 0));
   return {
     escalate: failureRate >= config.maxFailureRate,
     matches: relevant,
@@ -246,8 +245,9 @@ export function shouldEscalate(
   agent: string | undefined,
   neighbors: ReadonlyArray<NeighborOutcome>,
   config: Pick<EscalationConfig, 'minSimilarity' | 'minSamples' | 'maxFailureRate'> = DEFAULT_ESCALATION_CONFIG,
+  qualifiedModel?: string,
 ): boolean {
-  return analyzeEscalation(chosenModel, agent, neighbors, config).escalate;
+  return analyzeEscalation(chosenModel, agent, neighbors, config, qualifiedModel).escalate;
 }
 
 export type EscalatedTarget = Data.TaggedEnum<{
@@ -262,9 +262,10 @@ export function stepUpTarget(
   ladder: ReadonlyArray<LadderRung>,
   chosenIndex: number,
 ): EscalatedTarget {
-  return Match.value(ladder[chosenIndex + 1]).pipe(
-    Match.withReturnType<EscalatedTarget>(),
-    Match.when(Match.defined, (rung) => EscalatedTarget.Rung({ rung, index: chosenIndex + 1 })),
-    Match.orElse(() => EscalatedTarget.Parent({ ref: parent })),
-  );
+  for (const [offset, rung] of ladder.slice(chosenIndex + 1).entries()) {
+    if (rung.costRatio === undefined || rung.costRatio <= 1) {
+      return EscalatedTarget.Rung({ rung, index: chosenIndex + 1 + offset });
+    }
+  }
+  return EscalatedTarget.Parent({ ref: parent });
 }

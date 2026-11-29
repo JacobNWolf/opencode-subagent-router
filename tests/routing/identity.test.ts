@@ -8,7 +8,9 @@ import {
   generationKeyOf,
   majorGenerationOf,
   preservesCapabilities,
+  qualifiedModelKey,
   resolveCanonicalID,
+  resolveModelIdentity,
   sameGeneration,
   stripTrailingDate,
 } from '../../src/routing/identity';
@@ -239,6 +241,32 @@ describe('resolveCanonicalID', () => {
     );
     expect(canonicalModelKey({ providerID: 'gateway', modelID: 'custom-haiku' }, enabledList)).toBe(
       'anthropic/claude-haiku-4-5',
+    );
+
+    expect(
+      resolveModelIdentity({ providerID: 'claude-agent', modelID: 'haiku', variant: 'low' }, enabledList, models),
+    ).toEqual({
+      canonical: 'anthropic/claude-haiku-4-5#low',
+      qualified: 'claude-agent/haiku#low',
+    });
+    expect(resolveModelIdentity({ providerID: 'claude-agent', modelID: 'haiku', variant: 'low' }, enabledList)).toEqual(
+      {
+        canonical: 'claude-agent/haiku#low',
+        qualified: 'claude-agent/haiku#low',
+      },
+    );
+    expect(qualifiedModelKey({ providerID: 'Anthropic', modelID: 'claude-haiku-4-5-20251001' })).toBe(
+      'anthropic/claude-haiku-4-5-20251001',
+    );
+
+    expect(canonicalModelKey({ providerID: 'custom-a', modelID: 'org/my-model', variant: 'low' })).toBe(
+      'custom-a/org/my-model#low',
+    );
+    expect(canonicalModelKey({ providerID: 'custom-b', modelID: 'org/my-model', variant: 'low' })).toBe(
+      'custom-b/org/my-model#low',
+    );
+    expect(canonicalModelKey({ providerID: 'openrouter', modelID: 'nested/org/my-model' })).toBe(
+      'openrouter/nested/org/my-model',
     );
   });
 });

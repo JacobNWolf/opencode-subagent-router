@@ -121,11 +121,24 @@ export type TelemetryWrite = Data.TaggedEnum<{
   readonly SaveVector: {
     readonly runId: string;
     readonly canonicalModel: string;
+    readonly qualifiedModel: string;
     readonly embeddingText: string;
   };
 }>;
 
 export const TelemetryWrite = Data.taggedEnum<TelemetryWrite>();
+
+type PendingVector = {
+  readonly runId: string;
+  readonly canonicalModel: string;
+  readonly qualifiedModel: string;
+  readonly embeddingText: string;
+};
+
+type RunWriteJob = {
+  readonly write: TelemetryWrite;
+  readonly vector?: PendingVector;
+};
 
 type WriteRuntime = {
   readonly embedder?: EmbedderHandle;
@@ -138,7 +151,7 @@ export const executeTelemetryWrite = (repo: TelemetryRepo, write: TelemetryWrite
       Insert: ({ run }) => repo.insertRun(run),
       Settle: ({ settled }) => repo.settleRun(settled),
       MarkRetried: ({ id }) => repo.markRetried({ id }),
-      SaveVector: ({ runId, canonicalModel, embeddingText }) =>
+      SaveVector: ({ runId, canonicalModel, qualifiedModel, embeddingText }) =>
         Effect.gen(function* () {
           const { embedder, closing } = runtime;
           if (!embedder) {
@@ -160,6 +173,7 @@ export const executeTelemetryWrite = (repo: TelemetryRepo, write: TelemetryWrite
             runId,
             modelName: ready.modelName,
             canonicalModel,
+            qualifiedModel,
             dims: ready.dims,
             vec: encodeVector(vec),
           });
@@ -217,6 +231,7 @@ export type RecordRunInput = {
   readonly parentModel: string;
   readonly chosenModel: string;
   readonly canonicalModel?: string;
+  readonly qualifiedModel?: string;
   readonly chosenTier: ChosenTier;
   readonly decisionSource: DecisionSource;
   readonly prompt: string;
@@ -408,6 +423,7 @@ export function settleRunInStore(
 
 export type EscalationCheckInput = {
   readonly chosenModel: string;
+  readonly qualifiedModel?: string;
   readonly agent: string | undefined;
   readonly prompt: string;
 };
@@ -453,7 +469,8 @@ export function makeTelemetryTracker(
 ): Effect.Effect<TelemetryTracker, never, Scope.Scope> {
   return Effect.gen(function* () {
     const storeRef = yield* Ref.make<TrackerStore>(emptyTrackerStore);
-    const writeQueue = yield* Queue.dropping<TelemetryWrite, Cause.Done>(WRITE_QUEUE_CAPACITY);
+    const writeQueue = yield* Queue.dropping<RunWriteJob, Cause.Done>(WRITE_QUEUE_CAPACITY);
+    const vectorQueue = yield* Queue.dropping<PendingVector, Cause.Done>(WRITE_QUEUE_CAPACITY);
     const closing = yield* Deferred.make<void>();
     const escalationConfig = vectorOptions.escalation ?? DEFAULT_ESCALATION_CONFIG;
     const writeRuntime: WriteRuntime = compact({
@@ -462,7 +479,19 @@ export function makeTelemetryTracker(
     });
 
     const consumer = yield* Stream.fromQueue(writeQueue).pipe(
-      Stream.runForEach((write) => executeTelemetryWrite(repo, write, writeRuntime).pipe(Effect.ignoreCause)),
+      Stream.runForEach(({ write, vector }) =>
+        executeTelemetryWrite(repo, write).pipe(
+          Effect.andThen(vector ? Queue.offer(vectorQueue, vector) : Effect.void),
+          Effect.ignoreCause,
+        ),
+      ),
+      Effect.forkDetach,
+    );
+
+    const vectorConsumer = yield* Stream.fromQueue(vectorQueue).pipe(
+      Stream.runForEach((pending) =>
+        executeTelemetryWrite(repo, TelemetryWrite.SaveVector(pending), writeRuntime).pipe(Effect.ignoreCause),
+      ),
       Effect.forkDetach,
     );
 
@@ -470,27 +499,32 @@ export function makeTelemetryTracker(
       Deferred.succeed(closing, undefined).pipe(
         Effect.andThen(Queue.end(writeQueue)),
         Effect.andThen(Fiber.await(consumer)),
+        Effect.andThen(Queue.end(vectorQueue)),
+        Effect.andThen(Fiber.await(vectorConsumer)),
         Effect.ignoreCause,
       ),
     );
 
-    const enqueue = (write: TelemetryWrite) => Queue.offer(writeQueue, write).pipe(Effect.asVoid);
+    const enqueue = (job: RunWriteJob) => Queue.offer(writeQueue, job).pipe(Effect.asVoid);
 
     return {
       recordStart: (input) =>
         Effect.gen(function* () {
           const writes = yield* Ref.modify(storeRef, (store) => startRunInStore(store, input, clock()));
-          for (const write of writes) {
-            yield* enqueue(write);
-          }
-          if (vectorOptions.embedder) {
-            yield* enqueue(
-              TelemetryWrite.SaveVector({
+          const vector: PendingVector | undefined = vectorOptions.embedder
+            ? {
                 runId: input.id,
-                canonicalModel: input.canonicalModel ?? input.chosenModel,
+                canonicalModel: input.canonicalModel ?? input.chosenModel.toLowerCase(),
+                qualifiedModel: input.qualifiedModel ?? input.chosenModel.toLowerCase(),
                 embeddingText: formatEmbeddingText({ agent: input.agent, prompt: input.prompt }),
-              }),
+              }
+            : undefined;
+          for (const write of writes) {
+            const job: RunWriteJob = Match.value(write).pipe(
+              Match.tag('Insert', () => compact({ write, vector })),
+              Match.orElse(() => ({ write })),
             );
+            yield* enqueue(job);
           }
         }),
       trackChildSession: (input) => Ref.update(storeRef, (store) => trackChildSessionInStore(store, input)),
@@ -502,7 +536,7 @@ export function makeTelemetryTracker(
         Effect.gen(function* () {
           const write = yield* Ref.modify(storeRef, (store) => settleRunInStore(store, input, clock()));
           if (write) {
-            yield* enqueue(write);
+            yield* enqueue({ write });
           }
         }),
       checkEscalation: (input) =>
@@ -522,13 +556,20 @@ export function makeTelemetryTracker(
               modelName: ready.modelName,
               dims: ready.dims,
               canonicalModel: input.chosenModel,
+              qualifiedModel: input.qualifiedModel ?? null,
               agent: input.agent ?? null,
               limit: escalationConfig.maxCandidates,
             })
             .pipe(Effect.catchCause(() => Effect.succeed([])));
 
           const neighbors = rankNeighbors(queryVec, rows, escalationConfig.minSimilarity);
-          const analysis = analyzeEscalation(input.chosenModel, input.agent, neighbors, escalationConfig);
+          const analysis = analyzeEscalation(
+            input.chosenModel,
+            input.agent,
+            neighbors,
+            escalationConfig,
+            input.qualifiedModel,
+          );
           if (!analysis.escalate) {
             return undefined;
           }

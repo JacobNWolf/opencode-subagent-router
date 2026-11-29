@@ -17,7 +17,7 @@ import {
   sameModelRef,
 } from './instructions';
 import { loadModelMetadata } from './models-dev';
-import { canonicalModelKey } from './routing/identity';
+import { resolveModelIdentity } from './routing/identity';
 import { formatModelRef, resolveFastDecision } from './routing/resolve-fast';
 import type { FastResolution, ModelRef, ResolutionDetails } from './routing/resolve-fast';
 import type { EnabledModel } from './routing/types';
@@ -549,20 +549,23 @@ export function attachRouter(
         const choice = classifyParentModel(rawModel, parent, resolution.ladder, catalog);
         const task = target.kind === 't3' ? target.t3.task : { agent: target.input.agent, prompt: target.input.prompt };
         const parentModel = formatModelRef(parent);
-        const canonicalOf = (ref: ModelRef) => canonicalModelKey(ref, catalog, modelsDev);
-        const recordRun = (chosenRef: ModelRef, chosenTier: ChosenTier, decisionSource: DecisionSource) =>
-          tracker.recordStart({
+        const identityOf = (ref: ModelRef) => resolveModelIdentity(ref, catalog, modelsDev);
+        const recordRun = (chosenRef: ModelRef, chosenTier: ChosenTier, decisionSource: DecisionSource) => {
+          const identity = identityOf(chosenRef);
+          return tracker.recordStart({
             id: event.id,
             parentSession: event.sessionID,
             transport: target.kind,
             agent: task.agent,
             parentModel,
             chosenModel: formatModelRef(chosenRef),
-            canonicalModel: canonicalOf(chosenRef),
+            canonicalModel: identity.canonical,
+            qualifiedModel: identity.qualified,
             chosenTier,
             decisionSource,
             prompt: task.prompt,
           });
+        };
 
         const applyEscalation = (
           chosenIndex: number,
@@ -629,8 +632,10 @@ export function attachRouter(
             return;
           case ParentChoiceKind.downgraded: {
             const chosenModel = formatModelRef(choice.rung.ref);
+            const chosenIdentity = identityOf(choice.rung.ref);
             const escalation = yield* tracker.checkEscalation({
-              chosenModel: canonicalOf(choice.rung.ref),
+              chosenModel: chosenIdentity.canonical,
+              qualifiedModel: chosenIdentity.qualified,
               agent: task.agent,
               prompt: task.prompt,
             });
@@ -684,8 +689,10 @@ export function attachRouter(
 
         const { fast } = routed;
         const fastModel = formatModelRef(fast);
+        const fastIdentity = identityOf(fast);
         const escalation = yield* tracker.checkEscalation({
-          chosenModel: canonicalOf(fast),
+          chosenModel: fastIdentity.canonical,
+          qualifiedModel: fastIdentity.qualified,
           agent: task.agent,
           prompt: task.prompt,
         });

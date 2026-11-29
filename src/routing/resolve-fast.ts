@@ -10,7 +10,13 @@ import {
   sameGeneration,
   upstreamProviderOf,
 } from './identity';
-import { cheapestChain, marketCost, priceScheduleOf, scheduleIsStrictlyCheaper } from './pricing';
+import {
+  cheapestChain,
+  marketCost,
+  priceScheduleOf,
+  scheduleIsCheaperOrEqual,
+  scheduleIsStrictlyCheaper,
+} from './pricing';
 import type {
   CanonicalIdentity,
   CostEstimate,
@@ -99,6 +105,19 @@ function sameSelectableModel(enabled: EnabledModel, ref: ModelRef): boolean {
 function isValidOverride(parent: ModelRef, override: ModelRef): boolean {
   const sameModel = override.providerID === parent.providerID && override.modelID === parent.modelID;
   return !sameModel || effortRank(override.variant) < effortRank(parent.variant);
+}
+
+function withinParentPriceCeiling(parent: ModelRef, override: ModelRef, models: ReadonlyArray<EnabledModel>): boolean {
+  const parentModel = models.find((model) => sameSelectableModel(model, parent));
+  const overrideModel = models.find((model) => sameSelectableModel(model, override));
+  if (!parentModel?.cost || !overrideModel?.cost) {
+    return true;
+  }
+  return scheduleIsCheaperOrEqual(
+    overrideModel.cost,
+    parentModel.cost,
+    parentModel.limits?.context ?? Number.POSITIVE_INFINITY,
+  );
 }
 
 function targetRef(enabled: EnabledModel): ModelRef {
@@ -591,14 +610,18 @@ export function resolveFastDecision(
   enabledModels: ReadonlyArray<EnabledModel>,
   context: ResolveContext = {},
 ): FastResolution {
-  const override = matchRoute(parent, context.routes ?? []).filter((rung) => isValidOverride(parent, rung));
-  if (override.length > 0) {
-    const costRatios = buildCostRatios(
-      parent,
-      context.modelsDev ? buildProfiles(enabledModels, context.modelsDev).map((p) => p.enabled) : enabledModels,
+  const matchedRoutes = matchRoute(parent, context.routes ?? []);
+  if (matchedRoutes.length > 0) {
+    const costModels = context.modelsDev
+      ? buildProfiles(enabledModels, context.modelsDev).map((p) => p.enabled)
+      : enabledModels;
+    const override = matchedRoutes.filter(
+      (rung) => isValidOverride(parent, rung) && withinParentPriceCeiling(parent, rung, costModels),
     );
-
-    return { rungs: override, ladder: labelLadder(parent, override, costRatios), reason: 'explicit_route' };
+    if (override.length > 0) {
+      const costRatios = buildCostRatios(parent, costModels);
+      return { rungs: override, ladder: labelLadder(parent, override, costRatios), reason: 'explicit_route' };
+    }
   }
 
   const crossModel: CrossModelResolution = context.modelsDev

@@ -119,10 +119,11 @@ export function isStrictlyCheaper(candidate: TokenPrice, parent: TokenPrice): bo
   return isCheaperOrEqual(candidate, parent) && (candidate.input < parent.input || candidate.output < parent.output);
 }
 
-export function scheduleIsStrictlyCheaper(
+function compareSchedules(
   candidate: PriceSchedule,
   parent: PriceSchedule,
   maxContext: number,
+  requireStrict: boolean,
 ): boolean {
   const points = scheduleThresholds([candidate, parent]).filter((point) => point <= maxContext);
   let foundStrictSaving = false;
@@ -138,7 +139,19 @@ export function scheduleIsStrictlyCheaper(
     }
   }
 
-  return foundStrictSaving;
+  return requireStrict ? foundStrictSaving : points.length > 0;
+}
+
+export function scheduleIsCheaperOrEqual(candidate: PriceSchedule, parent: PriceSchedule, maxContext: number): boolean {
+  return compareSchedules(candidate, parent, maxContext, false);
+}
+
+export function scheduleIsStrictlyCheaper(
+  candidate: PriceSchedule,
+  parent: PriceSchedule,
+  maxContext: number,
+): boolean {
+  return compareSchedules(candidate, parent, maxContext, true);
 }
 
 /**

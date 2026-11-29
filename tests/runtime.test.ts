@@ -1,6 +1,12 @@
 import { describe, expect, test } from 'bun:test';
 
-import { catalogFromModels, DEFAULT_VECTORS_CONFIG, parseOptions } from '../src/runtime';
+import { catalogFromModels, parseOptions } from '../src/runtime';
+
+const EXPECTED_DISABLED_VECTORS = {
+  enabled: false,
+  backend: 'model2vec',
+  model: 'minishlab/potion-base-2M',
+} as const;
 
 describe('parseOptions', () => {
   test('uses defaults for absent or invalid values', () => {
@@ -11,7 +17,7 @@ describe('parseOptions', () => {
       confidenceMin: 0.6,
       routes: [],
       telemetry: true,
-      vectors: DEFAULT_VECTORS_CONFIG,
+      vectors: EXPECTED_DISABLED_VECTORS,
     });
     expect(
       parseOptions({
@@ -31,7 +37,7 @@ describe('parseOptions', () => {
       confidenceMin: 0.6,
       routes: [],
       telemetry: true,
-      vectors: DEFAULT_VECTORS_CONFIG,
+      vectors: EXPECTED_DISABLED_VECTORS,
     });
     expect(
       parseOptions({
@@ -50,7 +56,7 @@ describe('parseOptions', () => {
       confidenceMin: 0.6,
       routes: [],
       telemetry: true,
-      vectors: DEFAULT_VECTORS_CONFIG,
+      vectors: EXPECTED_DISABLED_VECTORS,
     });
   });
 
