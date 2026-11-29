@@ -1,8 +1,9 @@
 import { regex } from 'arkregex';
-import { Data, Effect, Fiber, Layer, Match, Queue, Ref, Stream } from 'effect';
+import { Data, Deferred, Effect, Fiber, Layer, Match, Queue, Ref, Stream } from 'effect';
 import type { Cause, Scope } from 'effect';
 import { partition } from 'es-toolkit';
 
+import { compact } from '../compact';
 import { telemetryLayer, telemetryRepo } from './db';
 import type {
   ChosenTier,
@@ -13,6 +14,14 @@ import type {
   RunStatus,
   TelemetryRepo,
 } from './db';
+import {
+  analyzeEscalation,
+  DEFAULT_ESCALATION_CONFIG,
+  encodeVector,
+  formatEmbeddingText,
+  rankNeighbors,
+} from './vectors';
+import type { EmbedderHandle, EscalationConfig } from './vectors';
 
 const RETRY_WINDOW_MS = 120_000;
 const WRITE_QUEUE_CAPACITY = 256;
@@ -97,11 +106,11 @@ export const classifyOutcome = Match.type<{
   Match.withReturnType<Outcome>(),
   Match.when({ status: 'error' }, () => 'error'),
   Match.when({ status: 'interrupted' }, () => 'interrupted'),
-  Match.when({ parentRetried: true }, () => 'retried'),
   Match.when(
     (run) => run.toolErrors >= 3 || (run.chosenTier === 'lookup' && run.childSteps >= 12),
     () => 'thrash',
   ),
+  Match.when({ parentRetried: true }, () => 'retried'),
   Match.orElse(() => 'ok'),
 );
 
@@ -109,16 +118,69 @@ export type TelemetryWrite = Data.TaggedEnum<{
   readonly Insert: { readonly run: RoutingRunInsert };
   readonly Settle: { readonly settled: RoutingRunSettle };
   readonly MarkRetried: { readonly id: string };
+  readonly SaveVector: {
+    readonly runId: string;
+    readonly canonicalModel: string;
+    readonly qualifiedModel: string;
+    readonly canonicalResolved: boolean;
+    readonly embeddingText: string;
+  };
 }>;
 
 export const TelemetryWrite = Data.taggedEnum<TelemetryWrite>();
 
-export const executeTelemetryWrite = (repo: TelemetryRepo, write: TelemetryWrite) =>
+type PendingVector = {
+  readonly runId: string;
+  readonly canonicalModel: string;
+  readonly qualifiedModel: string;
+  readonly canonicalResolved: boolean;
+  readonly embeddingText: string;
+};
+
+type RunWriteJob = {
+  readonly write: TelemetryWrite;
+  readonly vector?: PendingVector;
+};
+
+type WriteRuntime = {
+  readonly embedder?: EmbedderHandle;
+  readonly closing?: Deferred.Deferred<void>;
+};
+
+export const executeTelemetryWrite = (repo: TelemetryRepo, write: TelemetryWrite, runtime: WriteRuntime = {}) =>
   Match.value(write).pipe(
     Match.tagsExhaustive({
       Insert: ({ run }) => repo.insertRun(run),
       Settle: ({ settled }) => repo.settleRun(settled),
       MarkRetried: ({ id }) => repo.markRetried({ id }),
+      SaveVector: ({ runId, canonicalModel, qualifiedModel, canonicalResolved, embeddingText }) =>
+        Effect.gen(function* () {
+          const { embedder, closing } = runtime;
+          if (!embedder) {
+            return;
+          }
+          const ready =
+            (yield* embedder.poll) ??
+            (yield* Match.value(closing).pipe(
+              Match.when(Match.defined, (signal) =>
+                Effect.raceFirst(embedder.await, Deferred.await(signal).pipe(Effect.as(undefined))),
+              ),
+              Match.orElse(() => embedder.await),
+            ));
+          if (!ready) {
+            return;
+          }
+          const vec = ready.embed(embeddingText);
+          yield* repo.insertVector({
+            runId,
+            modelName: ready.modelName,
+            canonicalModel,
+            qualifiedModel,
+            canonicalResolved: canonicalResolved ? 1 : 0,
+            dims: ready.dims,
+            vec: encodeVector(vec),
+          });
+        }),
     }),
   );
 
@@ -171,6 +233,9 @@ export type RecordRunInput = {
   readonly agent: string | undefined;
   readonly parentModel: string;
   readonly chosenModel: string;
+  readonly canonicalModel?: string;
+  readonly qualifiedModel?: string;
+  readonly canonicalResolved?: boolean;
   readonly chosenTier: ChosenTier;
   readonly decisionSource: DecisionSource;
   readonly prompt: string;
@@ -360,6 +425,20 @@ export function settleRunInStore(
   return [write, { active: nextActive, childCounters: nextCounters, recent: nextRecent }];
 }
 
+export type EscalationCheckInput = {
+  readonly chosenModel: string;
+  readonly qualifiedModel?: string;
+  readonly canonicalResolved?: boolean;
+  readonly agent: string | undefined;
+  readonly prompt: string;
+};
+
+export type EscalationMatch = {
+  readonly neighborIds: ReadonlyArray<string>;
+  readonly failureRate: number;
+  readonly samples: number;
+};
+
 export type TelemetryTracker = {
   readonly recordStart: (input: RecordRunInput) => Effect.Effect<void>;
   readonly trackChildSession: (input: {
@@ -370,6 +449,7 @@ export type TelemetryTracker = {
   readonly recordChildEvent: (event: ChildSessionEvent) => Effect.Effect<void>;
   readonly forgetChildSession: (childSession: string) => Effect.Effect<void>;
   readonly recordEnd: (input: SettleRunInput) => Effect.Effect<void>;
+  readonly checkEscalation: (input: EscalationCheckInput) => Effect.Effect<EscalationMatch | undefined>;
 };
 
 export const noopTelemetryTracker: TelemetryTracker = {
@@ -379,33 +459,78 @@ export const noopTelemetryTracker: TelemetryTracker = {
   recordChildEvent: () => Effect.void,
   forgetChildSession: () => Effect.void,
   recordEnd: () => Effect.void,
+  checkEscalation: () => Effect.succeed(undefined),
+};
+
+export type TrackerVectorOptions = {
+  readonly embedder?: EmbedderHandle;
+  readonly escalation?: EscalationConfig;
 };
 
 export function makeTelemetryTracker(
   repo: TelemetryRepo,
   clock: () => number = Date.now,
+  vectorOptions: TrackerVectorOptions = {},
 ): Effect.Effect<TelemetryTracker, never, Scope.Scope> {
   return Effect.gen(function* () {
     const storeRef = yield* Ref.make<TrackerStore>(emptyTrackerStore);
-    const writeQueue = yield* Queue.dropping<TelemetryWrite, Cause.Done>(WRITE_QUEUE_CAPACITY);
+    const writeQueue = yield* Queue.dropping<RunWriteJob, Cause.Done>(WRITE_QUEUE_CAPACITY);
+    const vectorQueue = yield* Queue.dropping<PendingVector, Cause.Done>(WRITE_QUEUE_CAPACITY);
+    const closing = yield* Deferred.make<void>();
+    const escalationConfig = vectorOptions.escalation ?? DEFAULT_ESCALATION_CONFIG;
+    const writeRuntime: WriteRuntime = compact({
+      embedder: vectorOptions.embedder,
+      closing,
+    });
 
     const consumer = yield* Stream.fromQueue(writeQueue).pipe(
-      Stream.runForEach((write) => executeTelemetryWrite(repo, write).pipe(Effect.ignoreCause)),
+      Stream.runForEach(({ write, vector }) =>
+        executeTelemetryWrite(repo, write).pipe(
+          Effect.andThen(vector ? Queue.offer(vectorQueue, vector) : Effect.void),
+          Effect.ignoreCause,
+        ),
+      ),
+      Effect.forkDetach,
+    );
+
+    const vectorConsumer = yield* Stream.fromQueue(vectorQueue).pipe(
+      Stream.runForEach((pending) =>
+        executeTelemetryWrite(repo, TelemetryWrite.SaveVector(pending), writeRuntime).pipe(Effect.ignoreCause),
+      ),
       Effect.forkDetach,
     );
 
     yield* Effect.addFinalizer(() =>
-      Queue.end(writeQueue).pipe(Effect.andThen(Fiber.await(consumer)), Effect.ignoreCause),
+      Deferred.succeed(closing, undefined).pipe(
+        Effect.andThen(Queue.end(writeQueue)),
+        Effect.andThen(Fiber.await(consumer)),
+        Effect.andThen(Queue.end(vectorQueue)),
+        Effect.andThen(Fiber.await(vectorConsumer)),
+        Effect.ignoreCause,
+      ),
     );
 
-    const enqueue = (write: TelemetryWrite) => Queue.offer(writeQueue, write).pipe(Effect.asVoid);
+    const enqueue = (job: RunWriteJob) => Queue.offer(writeQueue, job).pipe(Effect.asVoid);
 
     return {
       recordStart: (input) =>
         Effect.gen(function* () {
           const writes = yield* Ref.modify(storeRef, (store) => startRunInStore(store, input, clock()));
+          const vector: PendingVector | undefined = vectorOptions.embedder
+            ? {
+                runId: input.id,
+                canonicalModel: input.canonicalModel ?? input.chosenModel.toLowerCase(),
+                qualifiedModel: input.qualifiedModel ?? input.chosenModel.toLowerCase(),
+                canonicalResolved: input.canonicalResolved ?? false,
+                embeddingText: formatEmbeddingText(input.prompt),
+              }
+            : undefined;
           for (const write of writes) {
-            yield* enqueue(write);
+            const job: RunWriteJob = Match.value(write).pipe(
+              Match.tag('Insert', () => compact({ write, vector })),
+              Match.orElse(() => ({ write })),
+            );
+            yield* enqueue(job);
           }
         }),
       trackChildSession: (input) => Ref.update(storeRef, (store) => trackChildSessionInStore(store, input)),
@@ -417,17 +542,81 @@ export function makeTelemetryTracker(
         Effect.gen(function* () {
           const write = yield* Ref.modify(storeRef, (store) => settleRunInStore(store, input, clock()));
           if (write) {
-            yield* enqueue(write);
+            yield* enqueue({ write });
           }
+        }),
+      checkEscalation: (input) =>
+        Effect.gen(function* () {
+          const embedder = vectorOptions.embedder;
+          if (!embedder) {
+            return undefined;
+          }
+          const ready = yield* embedder.poll;
+          if (!ready) {
+            return undefined;
+          }
+
+          const queryVec = ready.embed(formatEmbeddingText(input.prompt));
+          const canonicalResolved = input.canonicalResolved ?? false;
+          const rows = yield* repo
+            .findSettledVectors({
+              modelName: ready.modelName,
+              dims: ready.dims,
+              canonicalModel: input.chosenModel,
+              qualifiedModel: input.qualifiedModel ?? null,
+              canonicalResolved: canonicalResolved ? 1 : 0,
+              agent: input.agent ?? null,
+              limit: escalationConfig.maxCandidates,
+            })
+            .pipe(Effect.catchCause(() => Effect.succeed([])));
+
+          const neighbors = rankNeighbors(queryVec, rows, escalationConfig.minSimilarity);
+          const analysis = analyzeEscalation(
+            input.chosenModel,
+            input.agent,
+            neighbors,
+            escalationConfig,
+            input.qualifiedModel,
+            canonicalResolved,
+          );
+          if (!analysis.escalate) {
+            return undefined;
+          }
+
+          return {
+            neighborIds: analysis.matches.map((match) => match.runId),
+            failureRate: analysis.failureRate,
+            samples: analysis.matches.length,
+          };
         }),
     };
   });
 }
 
-export function openTelemetryTracker(filename: string, clock: () => number = Date.now) {
+export type OpenTelemetryTrackerOptions = {
+  readonly createEmbedder?: () => Effect.Effect<EmbedderHandle, never, Scope.Scope>;
+  readonly escalation?: EscalationConfig;
+};
+
+export function openTelemetryTracker(
+  filename: string,
+  clock: () => number = Date.now,
+  options: OpenTelemetryTrackerOptions = {},
+) {
   return Effect.gen(function* () {
     const context = yield* Layer.build(telemetryLayer(filename));
     const repo = yield* Effect.provide(telemetryRepo, context);
-    return yield* makeTelemetryTracker(repo, clock);
+    const embedder = yield* Match.value(options.createEmbedder).pipe(
+      Match.when(Match.defined, (create) => create()),
+      Match.orElse(() => Effect.succeed(undefined)),
+    );
+    return yield* makeTelemetryTracker(
+      repo,
+      clock,
+      compact({
+        embedder,
+        escalation: options.escalation,
+      }),
+    );
   });
 }

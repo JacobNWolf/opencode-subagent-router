@@ -3,6 +3,7 @@ import { expect } from 'bun:test';
 import { Session } from '@opencode/schema/session';
 import { Effect, Exit, Logger, References, Scope, Stream } from 'effect';
 
+import { compact } from '../src/compact';
 import type { EvalResult, GenerateText } from '../src/evaluate';
 import { attachRouter, createPlugin } from '../src/index';
 import type { RouterDependencies, RouterHostContext } from '../src/index';
@@ -47,6 +48,7 @@ export type Setup = {
   modelsFail?: boolean;
   metadataFails?: boolean;
   loadMetadata?: RouterDependencies['loadModelMetadata'];
+  createEmbedder?: RouterDependencies['createEmbedder'];
   events?: Stream.Stream<unknown, unknown>;
   sessionFails?: boolean;
   instructionFails?: boolean;
@@ -177,14 +179,15 @@ export async function setupPlugin(setup: Setup = {}) {
     },
   };
 
-  const dependencies: Partial<RouterDependencies> = {
+  const dependencies: Partial<RouterDependencies> = compact({
     loadModelMetadata:
       setup.loadMetadata ??
       (() =>
         setup.metadataFails
           ? Effect.fail(modelMetadataLoadError(new Error('metadata unavailable')))
           : Effect.succeed({ providers: {}, models: {} })),
-  };
+    createEmbedder: setup.createEmbedder,
+  });
 
   expect(createPlugin(dependencies).id).toBe('opencode-subagent-router');
   const scope = Effect.runSync(Scope.make());

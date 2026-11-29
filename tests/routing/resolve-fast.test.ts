@@ -230,6 +230,31 @@ describe('resolveFast', () => {
     ).toBeUndefined();
   });
 
+  test('applies parent price ceiling to exact-family sibling fallback', () => {
+    const inverted = legacyModel('openai', 'inverted', {
+      family: 'gpt',
+      capabilities: { ...capabilities, toolCall: true },
+      cost: baseSchedule(1, 50),
+    });
+    const eligible = legacyModel('openai', 'eligible', {
+      family: 'gpt',
+      capabilities: { ...capabilities, toolCall: true },
+      cost: baseSchedule(5, 8),
+    });
+
+    // Rejects lower-input/higher-output sibling and picks another eligible sibling instead
+    expect(resolveFastDecision({ ...sol, variant: 'medium' }, [self, inverted, eligible])).toMatchObject({
+      reason: 'exact_family_sibling',
+      rungs: [{ providerID: 'openai', modelID: 'eligible' }],
+    });
+
+    // Returns no_fast_target when no sibling passes the parent price ceiling
+    expect(resolveFastDecision({ ...sol, variant: 'medium' }, [self, inverted])).toMatchObject({
+      reason: 'no_fast_target',
+      rungs: [],
+    });
+  });
+
   test('chooses the cheapest eligible same-family sibling', () => {
     const catalog: Array<EnabledModel> = [
       self,
@@ -838,6 +863,48 @@ describe('resolveFast', () => {
         },
       ],
       reason: 'explicit_route',
+    });
+  });
+
+  test('drops explicit route rungs priced above the parent model while keeping cheaper or unpriced rungs', () => {
+    const parent = enabledModel('openai', 'gpt-6-sol', baseSchedule(2, 10), { family: 'gpt-sol' });
+    const cheaper = enabledModel('openai', 'gpt-6-luna', baseSchedule(0.1, 0.5), { family: 'gpt-luna' });
+    const pricier = enabledModel('openai', 'gpt-6-astra', baseSchedule(10, 50), { family: 'gpt-astra' });
+    const pricierInput = enabledModel('openai', 'gpt-6-inverted', baseSchedule(3, 5), { family: 'gpt-inverted' });
+
+    const routes: Array<Route> = [
+      {
+        parent: { model: 'openai/gpt-6-sol' },
+        fast: [
+          { model: 'openai/gpt-6-luna', variant: 'low' },
+          { model: 'openai/gpt-6-astra', variant: 'low' },
+          { model: 'openai/gpt-6-inverted', variant: 'low' },
+          { model: 'custom/unpriced-model', variant: 'low' },
+        ],
+      },
+    ];
+
+    expect(
+      resolveFastDecision(
+        { providerID: 'openai', modelID: 'gpt-6-sol', variant: 'high' },
+        [parent, cheaper, pricier, pricierInput],
+        { routes },
+      ),
+    ).toMatchObject({
+      reason: 'explicit_route',
+      rungs: [
+        { providerID: 'openai', modelID: 'gpt-6-luna', variant: 'low' },
+        { providerID: 'custom', modelID: 'unpriced-model', variant: 'low' },
+      ],
+    });
+
+    expect(
+      resolveFastDecision({ providerID: 'openai', modelID: 'gpt-6-sol', variant: 'high' }, [parent, pricier], {
+        routes: [{ parent: { model: 'openai/gpt-6-sol' }, fast: [{ model: 'openai/gpt-6-astra', variant: 'low' }] }],
+      }),
+    ).toMatchObject({
+      reason: 'same_model_low',
+      rungs: [{ providerID: 'openai', modelID: 'gpt-6-sol', variant: 'low' }],
     });
   });
 

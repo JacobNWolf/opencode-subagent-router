@@ -54,10 +54,11 @@ type T3Delegation =
 export const isT3DelegateTool = (tool: string) => DELEGATE_TOOL.test(tool);
 
 function optionsWithVariant(selections: Array<Selection>, variant?: string): Array<Selection> {
+  const withoutVariant = selections.filter(({ id }) => id !== 'variant');
   if (variant === undefined) {
-    return selections;
+    return withoutVariant;
   }
-  return [...selections, { id: 'variant', value: variant }];
+  return [...withoutVariant, { id: 'variant', value: variant }];
 }
 
 type MutableTarget = {

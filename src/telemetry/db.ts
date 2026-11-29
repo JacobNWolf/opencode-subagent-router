@@ -72,6 +72,40 @@ export const RoutingRunSettleSchema = Schema.Struct({
 });
 export type RoutingRunSettle = typeof RoutingRunSettleSchema.Type;
 
+export const PromptVectorInsertSchema = Schema.Struct({
+  runId: Schema.String,
+  modelName: Schema.String,
+  canonicalModel: Schema.String,
+  qualifiedModel: Schema.String,
+  canonicalResolved: Schema.Int,
+  dims: Schema.Int,
+  vec: Schema.Uint8Array,
+});
+export type PromptVectorInsert = typeof PromptVectorInsertSchema.Type;
+
+export const SettledVectorQuerySchema = Schema.Struct({
+  modelName: Schema.String,
+  dims: Schema.Int,
+  canonicalModel: Schema.String,
+  qualifiedModel: Schema.NullOr(Schema.String),
+  canonicalResolved: Schema.Int,
+  agent: Schema.NullOr(Schema.String),
+  limit: Schema.Int,
+});
+export type SettledVectorQuery = typeof SettledVectorQuerySchema.Type;
+
+export const SettledVectorRowSchema = Schema.Struct({
+  runId: Schema.String,
+  agent: Schema.NullOr(Schema.String),
+  chosenModel: Schema.String,
+  qualifiedModel: Schema.String,
+  canonicalResolved: Schema.Int,
+  outcome: OutcomeSchema,
+  dims: Schema.Int,
+  vec: Schema.Uint8Array,
+});
+export type SettledVectorRow = typeof SettledVectorRowSchema.Type;
+
 export const telemetryRepo = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
 
@@ -105,12 +139,57 @@ export const telemetryRepo = Effect.gen(function* () {
     execute: ({ id }) => sql`
       UPDATE routing_runs
       SET parent_retried = 1,
-          outcome = CASE WHEN outcome IN ('error', 'interrupted') THEN outcome ELSE 'retried' END
+          outcome = CASE WHEN outcome IN ('error', 'interrupted', 'thrash') THEN outcome ELSE 'retried' END
       WHERE id = ${id}
     `,
   });
 
-  return { insertRun, settleRun, markRetried };
+  const insertVector = SqlSchema.void({
+    Request: PromptVectorInsertSchema,
+    execute: (req) => sql`
+      INSERT OR REPLACE INTO prompt_vectors (
+        run_id, model_name, canonical_model, qualified_model, canonical_resolved, dims, vec
+      )
+      VALUES (
+        ${req.runId}, ${req.modelName}, ${req.canonicalModel}, ${req.qualifiedModel},
+        ${req.canonicalResolved}, ${req.dims}, ${req.vec}
+      )
+    `,
+  });
+
+  const findSettledVectors = SqlSchema.findAll({
+    Request: SettledVectorQuerySchema,
+    Result: SettledVectorRowSchema,
+    execute: (req) => sql`
+      SELECT
+        rr.id AS runId,
+        rr.agent AS agent,
+        pv.canonical_model AS chosenModel,
+        pv.qualified_model AS qualifiedModel,
+        pv.canonical_resolved AS canonicalResolved,
+        rr.outcome AS outcome,
+        pv.dims AS dims,
+        pv.vec AS vec
+      FROM prompt_vectors pv
+      INNER JOIN routing_runs rr ON rr.id = pv.run_id
+      WHERE pv.model_name = ${req.modelName}
+        AND pv.dims = ${req.dims}
+        AND (
+          pv.canonical_model = ${req.canonicalModel}
+          OR (
+            ${req.qualifiedModel} IS NOT NULL
+            AND pv.qualified_model = ${req.qualifiedModel}
+            AND (pv.canonical_resolved = 0 OR ${req.canonicalResolved} = 0)
+          )
+        )
+        AND rr.agent IS ${req.agent}
+        AND rr.outcome IS NOT NULL
+      ORDER BY rr.created_at DESC
+      LIMIT ${req.limit}
+    `,
+  });
+
+  return { insertRun, settleRun, markRetried, insertVector, findSettledVectors };
 });
 
 export const makeTelemetryRepo = telemetryRepo;

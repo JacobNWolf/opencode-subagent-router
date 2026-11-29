@@ -1,6 +1,6 @@
 import { Agent } from '@opencode/plugin/effect';
 import type { Plugin as V2 } from '@opencode/plugin/effect';
-import { Cause, Duration, Effect, Exit, Option, Schema, Stream } from 'effect';
+import { Cause, Duration, Effect, Exit, Match, Option, Schema, Stream } from 'effect';
 import type { Scope } from 'effect';
 import { compact as compactArray } from 'es-toolkit';
 
@@ -17,6 +17,7 @@ import {
   sameModelRef,
 } from './instructions';
 import { loadModelMetadata } from './models-dev';
+import { resolveModelIdentity } from './routing/identity';
 import { formatModelRef, resolveFastDecision } from './routing/resolve-fast';
 import type { FastResolution, ModelRef, ResolutionDetails } from './routing/resolve-fast';
 import type { EnabledModel } from './routing/types';
@@ -26,6 +27,8 @@ import { isT3DelegateTool, readT3Delegation } from './t3';
 import { defaultTelemetryDbPath } from './telemetry/db';
 import type { ChosenTier, DecisionSource } from './telemetry/db';
 import { noopTelemetryTracker, openTelemetryTracker } from './telemetry/tracker';
+import type { EscalationMatch } from './telemetry/tracker';
+import { createEmbedderHandle, stepUpTarget } from './telemetry/vectors';
 
 const ID = 'opencode-subagent-router';
 const SERVICE = 'subagent-router';
@@ -44,6 +47,10 @@ type LogExtra = {
     readonly rungs: ReadonlyArray<ModelRef>;
     readonly rung?: number;
   };
+  readonly escalation?: EscalationMatch & {
+    readonly from: string;
+    readonly to: string;
+  };
   readonly incoming?: unknown;
 };
 
@@ -52,12 +59,14 @@ type Log = (level: 'debug' | 'info' | 'warn' | 'error', message: string, extra?:
 export type RouterDependencies = {
   readonly evaluate: typeof evaluateWithModel;
   readonly loadModelMetadata: typeof loadModelMetadata;
+  readonly createEmbedder: typeof createEmbedderHandle;
 };
 
 function withDefaults(overrides: Partial<RouterDependencies>): RouterDependencies {
   return {
     evaluate: overrides.evaluate ?? evaluateWithModel,
     loadModelMetadata: overrides.loadModelMetadata ?? loadModelMetadata,
+    createEmbedder: overrides.createEmbedder ?? createEmbedderHandle,
   };
 }
 
@@ -173,7 +182,7 @@ function makeRouter(
         catalog ?? [],
         modelsDev === undefined ? { routes: options.routes } : { routes: options.routes, modelsDev },
       );
-      return { catalog, resolution };
+      return { catalog, modelsDev, resolution };
     });
 
   const route = (
@@ -372,15 +381,30 @@ export function attachRouter(
       ctx.experimental.generate.text,
     );
 
-    const tracker = options.telemetry
-      ? yield* openTelemetryTracker(options.telemetryPath ?? defaultTelemetryDbPath()).pipe(
+    const trackerOptions = Match.value(options.vectors.enabled).pipe(
+      Match.when(true, () => ({
+        createEmbedder: () =>
+          dependencies.createEmbedder(options.vectors, {
+            onError: (cause) => hostLog('warn', 'embedder_load_failed', { error: Cause.pretty(cause) }),
+          }),
+      })),
+      Match.when(false, () => ({})),
+      Match.exhaustive,
+    );
+
+    const tracker = yield* Match.value(options.telemetry).pipe(
+      Match.when(true, () =>
+        openTelemetryTracker(options.telemetryPath ?? defaultTelemetryDbPath(), Date.now, trackerOptions).pipe(
           Effect.catchCause((cause) =>
             hostLog('warn', 'telemetry_init_failed', { error: Cause.pretty(cause) }).pipe(
               Effect.as(noopTelemetryTracker),
             ),
           ),
-        )
-      : noopTelemetryTracker;
+        ),
+      ),
+      Match.when(false, () => Effect.succeed(noopTelemetryTracker)),
+      Match.exhaustive,
+    );
 
     const syncedInstructions = new Map<string, string | null>();
 
@@ -521,37 +545,116 @@ export function attachRouter(
           }
         }
 
-        const { catalog, resolution } = yield* resolve(parent);
+        const { catalog, modelsDev, resolution } = yield* resolve(parent);
         const choice = classifyParentModel(rawModel, parent, resolution.ladder, catalog);
         const task = target.kind === 't3' ? target.t3.task : { agent: target.input.agent, prompt: target.input.prompt };
         const parentModel = formatModelRef(parent);
-        const recordRun = (chosenModel: string, chosenTier: ChosenTier, decisionSource: DecisionSource) =>
-          tracker.recordStart({
+        const identityOf = (ref: ModelRef) => resolveModelIdentity(ref, catalog, modelsDev);
+        const recordRun = (chosenRef: ModelRef, chosenTier: ChosenTier, decisionSource: DecisionSource) => {
+          const identity = identityOf(chosenRef);
+          return tracker.recordStart({
             id: event.id,
             parentSession: event.sessionID,
             transport: target.kind,
             agent: task.agent,
             parentModel,
-            chosenModel,
+            chosenModel: formatModelRef(chosenRef),
+            canonicalModel: identity.canonical,
+            qualifiedModel: identity.qualified,
+            canonicalResolved: identity.resolved,
             chosenTier,
             decisionSource,
             prompt: task.prompt,
           });
+        };
+
+        const applyEscalation = (
+          chosenIndex: number,
+          chosenModel: string,
+          fromParentChoice: boolean,
+          escalation: EscalationMatch,
+        ) =>
+          Match.value(stepUpTarget(parent, resolution.ladder, chosenIndex)).pipe(
+            Match.tagsExhaustive({
+              Rung: ({ rung }) =>
+                Effect.gen(function* () {
+                  const escalatedModel = formatModelRef(rung.ref);
+                  if (target.kind === 'native') {
+                    target.input.model = escalatedModel;
+                    yield* hostLog('info', 'history_escalated', {
+                      parent,
+                      fast: rung.ref,
+                      escalation: { from: chosenModel, to: escalatedModel, ...escalation },
+                    });
+                    yield* recordRun(rung.ref, rung.tier, 'escalated');
+                    return;
+                  }
+
+                  const skipped = target.t3.apply(rung.ref, parent);
+                  if (skipped) {
+                    if (fromParentChoice) {
+                      target.t3.stripModel();
+                    }
+                    yield* hostLog(skipped.level, skipped.skip);
+                    yield* recordRun(parent, 'parent', 'fallback_keep');
+                    return;
+                  }
+
+                  yield* hostLog('info', 'history_escalated', {
+                    parent,
+                    fast: rung.ref,
+                    escalation: { from: chosenModel, to: escalatedModel, ...escalation },
+                  });
+                  yield* recordRun(rung.ref, rung.tier, 'escalated');
+                }),
+              Parent: ({ ref }) =>
+                Effect.gen(function* () {
+                  const escalatedModel = formatModelRef(ref);
+                  if (fromParentChoice) {
+                    if (target.kind === 'native') {
+                      target.input.model = escalatedModel;
+                    } else {
+                      target.t3.stripModel();
+                    }
+                  }
+                  yield* hostLog('info', 'history_escalated', {
+                    parent,
+                    escalation: { from: chosenModel, to: escalatedModel, ...escalation },
+                  });
+                  yield* recordRun(ref, 'parent', 'escalated');
+                }),
+            }),
+          );
 
         switch (choice.kind) {
           case ParentChoiceKind.keptParent:
             yield* hostLog('info', 'parent_kept', { parent, incoming: rawModel });
-            yield* recordRun(formatModelRef(choice.ref), 'parent', 'parent');
+            yield* recordRun(choice.ref, 'parent', 'parent');
             return;
-          case ParentChoiceKind.downgraded:
+          case ParentChoiceKind.downgraded: {
+            const chosenModel = formatModelRef(choice.rung.ref);
+            const chosenIdentity = identityOf(choice.rung.ref);
+            const escalation = yield* tracker.checkEscalation({
+              chosenModel: chosenIdentity.canonical,
+              qualifiedModel: chosenIdentity.qualified,
+              canonicalResolved: chosenIdentity.resolved,
+              agent: task.agent,
+              prompt: task.prompt,
+            });
+            if (escalation) {
+              const chosenIndex = resolution.ladder.indexOf(choice.rung);
+              yield* applyEscalation(chosenIndex, chosenModel, true, escalation);
+              return;
+            }
             yield* hostLog('info', 'parent_downgraded', { parent, fast: choice.rung.ref, incoming: rawModel });
-            yield* recordRun(formatModelRef(choice.rung.ref), choice.rung.tier, 'parent');
+            yield* recordRun(choice.rung.ref, choice.rung.tier, 'parent');
             return;
+          }
           case ParentChoiceKind.pinned:
             yield* hostLog('info', 'pinned_model', { parent, incoming: rawModel });
             return;
           case ParentChoiceKind.invalid: {
-            let fallbackModel = parentModel;
+            let fallbackRef = parent;
             let fallbackTier: ChosenTier = 'parent';
             if (target.kind === 'native') {
               delete target.input.model;
@@ -560,16 +663,14 @@ export function attachRouter(
               );
               const configured = Option.getOrUndefined(decodeAgentModel(agent?.data.model));
               if (configured) {
-                const configuredRef = toModelRef(configured);
-                fallbackModel = formatModelRef(configuredRef);
-                fallbackTier =
-                  resolution.ladder.find((rung) => sameModelRef(rung.ref, configuredRef))?.tier ?? 'parent';
+                fallbackRef = toModelRef(configured);
+                fallbackTier = resolution.ladder.find((rung) => sameModelRef(rung.ref, fallbackRef))?.tier ?? 'parent';
               }
             } else {
               target.t3.stripModel();
             }
             yield* hostLog('warn', 'invalid_parent_model', { parent, incoming: choice.raw });
-            yield* recordRun(fallbackModel, fallbackTier, 'fallback_keep');
+            yield* recordRun(fallbackRef, fallbackTier, 'fallback_keep');
             return;
           }
           case ParentChoiceKind.omitted:
@@ -578,32 +679,45 @@ export function attachRouter(
 
         if (options.mode === 'parent') {
           yield* hostLog('info', 'parent_omitted', { parent });
-          yield* recordRun(parentModel, 'parent', 'fallback_keep');
+          yield* recordRun(parent, 'parent', 'fallback_keep');
           return;
         }
 
         const routed = yield* route(parent, task, resolution);
         if (routed?.verdict.action !== 'downgrade') {
-          yield* recordRun(parentModel, 'parent', routed ? 'evaluator' : 'fallback_keep');
+          yield* recordRun(parent, 'parent', routed ? 'evaluator' : 'fallback_keep');
           return;
         }
 
         const { fast } = routed;
         const fastModel = formatModelRef(fast);
+        const fastIdentity = identityOf(fast);
+        const escalation = yield* tracker.checkEscalation({
+          chosenModel: fastIdentity.canonical,
+          qualifiedModel: fastIdentity.qualified,
+          canonicalResolved: fastIdentity.resolved,
+          agent: task.agent,
+          prompt: task.prompt,
+        });
+        if (escalation) {
+          yield* applyEscalation(routed.verdict.index, fastModel, false, escalation);
+          return;
+        }
+
         if (target.kind === 'native') {
           target.input.model = fastModel;
-          yield* recordRun(fastModel, routed.verdict.rung.tier, 'evaluator');
+          yield* recordRun(fast, routed.verdict.rung.tier, 'evaluator');
           return;
         }
 
         const skipped = target.t3.apply(fast, parent);
         if (skipped) {
           yield* hostLog(skipped.level, skipped.skip);
-          yield* recordRun(parentModel, 'parent', 'fallback_keep');
+          yield* recordRun(parent, 'parent', 'fallback_keep');
           return;
         }
 
-        yield* recordRun(fastModel, routed.verdict.rung.tier, 'evaluator');
+        yield* recordRun(fast, routed.verdict.rung.tier, 'evaluator');
       }).pipe(
         Effect.catchCause((cause) => hostLog('warn', 'routing_failed', { error: Cause.pretty(cause) })),
         Effect.annotateLogs({ transport: isT3 ? 't3' : 'native' }),

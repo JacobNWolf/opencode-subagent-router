@@ -2,6 +2,12 @@ import { describe, expect, test } from 'bun:test';
 
 import { catalogFromModels, parseOptions } from '../src/runtime';
 
+const EXPECTED_DISABLED_VECTORS = {
+  enabled: false,
+  backend: 'model2vec',
+  model: 'minishlab/potion-base-2M',
+} as const;
+
 describe('parseOptions', () => {
   test('uses defaults for absent or invalid values', () => {
     expect(parseOptions()).toEqual({
@@ -11,6 +17,7 @@ describe('parseOptions', () => {
       confidenceMin: 0.6,
       routes: [],
       telemetry: true,
+      vectors: EXPECTED_DISABLED_VECTORS,
     });
     expect(
       parseOptions({
@@ -21,6 +28,7 @@ describe('parseOptions', () => {
         routes: 'nope',
         telemetry: 'yes',
         telemetryPath: '   ',
+        vectors: 'invalid',
       }),
     ).toEqual({
       mode: 'hybrid',
@@ -29,6 +37,7 @@ describe('parseOptions', () => {
       confidenceMin: 0.6,
       routes: [],
       telemetry: true,
+      vectors: EXPECTED_DISABLED_VECTORS,
     });
     expect(
       parseOptions({
@@ -38,6 +47,7 @@ describe('parseOptions', () => {
         confidenceMin: Number.POSITIVE_INFINITY,
         telemetry: 1,
         telemetryPath: 123,
+        vectors: { enabled: 'yes', backend: 'onnx', model: '   ' },
       }),
     ).toEqual({
       mode: 'hybrid',
@@ -46,6 +56,7 @@ describe('parseOptions', () => {
       confidenceMin: 0.6,
       routes: [],
       telemetry: true,
+      vectors: EXPECTED_DISABLED_VECTORS,
     });
   });
 
@@ -67,6 +78,7 @@ describe('parseOptions', () => {
         confidenceMin: 0,
         telemetry: false,
         telemetryPath: '/tmp/router.db',
+        vectors: { enabled: true, backend: 'ngram', model: 'minishlab/potion-base-8M' },
         routes: [
           null,
           {},
@@ -91,6 +103,12 @@ describe('parseOptions', () => {
       routes: [valid, stringVariant, ladder],
       telemetry: false,
       telemetryPath: '/tmp/router.db',
+      vectors: { enabled: true, backend: 'ngram', model: 'minishlab/potion-base-8M' },
+    });
+    expect(parseOptions({ vectors: { enabled: true } }).vectors).toEqual({
+      enabled: true,
+      backend: 'model2vec',
+      model: 'minishlab/potion-base-2M',
     });
     expect(parseOptions({ mode: 'classifier' }).mode).toBe('classifier');
     expect(parseOptions({ evaluator: 'openai/gpt-6-luna#low' }).evaluator).toEqual({
