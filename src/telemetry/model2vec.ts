@@ -3,6 +3,7 @@ import { chmod, rename, rm } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 
+import { Tokenizer } from '@huggingface/tokenizers';
 import { regex } from 'arkregex';
 import { Effect, Function as Fn, Match, Option, Record as EffectRecord, Schema, Stream } from 'effect';
 import { FetchHttpClient, HttpClient, HttpClientResponse } from 'effect/http';
@@ -15,17 +16,9 @@ import type { OperationTimeoutError } from '../errors';
 export const DEFAULT_DOWNLOAD_TIMEOUT_MS = 30_000;
 export const MAX_REDIRECTS = 5;
 export const MAX_SAFETENSORS_HEADER_BYTES = 1024 * 1024;
-const MAX_WORDPIECE_WORD_LENGTH = 100;
 
 const MODEL_ID_PATTERN = regex.as<string>(String.raw`^[a-zA-Z0-9][a-zA-Z0-9._-]*\/[a-zA-Z0-9][a-zA-Z0-9._-]*$`);
 const REVISION_PATTERN = regex.as<string>(String.raw`^[0-9a-f]{40}$`);
-const CLEAN_CONTROL_PATTERN = regex.as<string, { flags: 'gu' }>(
-  String.raw`(?!\t|\n|\r)[\u0000\uFFFD\p{Cc}\p{Cf}]`,
-  'gu',
-);
-const WHITESPACE_PATTERN = regex.as<string, { flags: 'gu' }>(String.raw`[\t\n\r\p{Zs}]`, 'gu');
-const COMBINING_MARK_PATTERN = regex.as<string, { flags: 'gu' }>(String.raw`\p{Mn}`, 'gu');
-const WORD_PATTERN = regex.as<string, { flags: 'g' }>(String.raw`[a-z0-9_]+`, 'g');
 const REDIRECT_STATUSES: ReadonlySet<number> = new Set([301, 302, 303, 307, 308]);
 
 export const Model2VecErrorReasonSchema = Schema.Literals([
@@ -107,18 +100,18 @@ const TensorMetaSchema = Schema.Struct({
   data_offsets: Schema.Tuple([NonNegativeInt, PositiveInt]),
 });
 
-const SafetensorsHeaderSchema = Schema.fromJsonString(Schema.Record(Schema.String, Schema.Unknown));
+const JsonObjectSchema = Schema.fromJsonString(Schema.Record(Schema.String, Schema.Unknown));
 
-const TokenizerSchema = Schema.fromJsonString(
-  Schema.Struct({
-    model: Schema.Struct({
-      vocab: Schema.Record(Schema.String, NonNegativeInt),
-    }),
-  }),
-);
+export type Model2VecTokenizer = {
+  readonly model?: { readonly unk_token_id?: number } | null;
+  readonly encode: (
+    text: string,
+    options?: { readonly add_special_tokens?: boolean },
+  ) => { readonly ids: ReadonlyArray<number> };
+};
 
 export type Model2VecWeights = {
-  readonly vocab: ReadonlyMap<string, number>;
+  readonly tokenizer: Model2VecTokenizer;
   readonly embeddings: Float32Array;
   readonly vocabSize: number;
   readonly dims: number;
@@ -404,7 +397,7 @@ export function parseSafetensors(input: ArrayBufferLike | Uint8Array): Effect.Ef
 
   const headerText = new TextDecoder().decode(bytes.subarray(8, 8 + headerLen));
 
-  return Schema.decodeUnknownEffect(SafetensorsHeaderSchema)(headerText).pipe(
+  return Schema.decodeUnknownEffect(JsonObjectSchema)(headerText).pipe(
     Effect.mapError((cause) => model2VecError('invalid_artifact', 'Malformed safetensors JSON header', cause)),
     Effect.flatMap((header) => {
       const tensorKey = Object.keys(header).find((key) => key !== '__metadata__');
@@ -427,71 +420,32 @@ export function parseSafetensors(input: ArrayBufferLike | Uint8Array): Effect.Ef
   );
 }
 
-export function parseTokenizerVocab(bytes: Uint8Array): Effect.Effect<ReadonlyMap<string, number>, Model2VecError> {
+export function parseTokenizer(bytes: Uint8Array): Effect.Effect<Tokenizer, Model2VecError> {
   const text = new TextDecoder().decode(bytes);
-  return Schema.decodeUnknownEffect(TokenizerSchema)(text).pipe(
-    Effect.mapError((cause) => model2VecError('invalid_artifact', 'Invalid tokenizer.json vocabulary', cause)),
-    Effect.flatMap((parsed) => {
-      const entries = Object.entries(parsed.model.vocab);
-      if (entries.length === 0) {
-        return Effect.fail(model2VecError('invalid_artifact', 'Empty tokenizer vocabulary'));
-      }
-      return Effect.succeed(new Map<string, number>(entries));
-    }),
+  return Schema.decodeUnknownEffect(JsonObjectSchema)(text).pipe(
+    Effect.mapError((cause) => model2VecError('invalid_artifact', 'Invalid tokenizer.json JSON', cause)),
+    Effect.flatMap((parsed) =>
+      Effect.try({
+        try: () => new Tokenizer(parsed, {}),
+        catch: (cause) => model2VecError('invalid_artifact', 'Invalid tokenizer.json configuration', cause),
+      }),
+    ),
+    Effect.flatMap((tokenizer) =>
+      tokenizer.get_vocab().size === 0
+        ? Effect.fail(model2VecError('invalid_artifact', 'Empty tokenizer vocabulary'))
+        : Effect.succeed(tokenizer),
+    ),
   );
-}
-
-/** Applies the pinned `BertNormalizer` pipeline (`clean_text`, `lowercase`, and accent stripping). */
-export function normalizeBertText(text: string): string {
-  return text
-    .replaceAll(CLEAN_CONTROL_PATTERN, '')
-    .replaceAll(WHITESPACE_PATTERN, ' ')
-    .toLowerCase()
-    .normalize('NFD')
-    .replaceAll(COMBINING_MARK_PATTERN, '');
-}
-
-/** Greedy WordPiece tokenizer over `tokenizer.json`'s `model.vocab` map. */
-export function tokenizeWordPiece(text: string, vocab: ReadonlyMap<string, number>): ReadonlyArray<number> {
-  const ids: Array<number> = [];
-  for (const word of normalizeBertText(text).match(WORD_PATTERN) ?? []) {
-    if (word.length > MAX_WORDPIECE_WORD_LENGTH) {
-      continue;
-    }
-
-    let cursor = 0;
-    while (cursor < word.length) {
-      let matchedId: number | undefined;
-      let matchedEnd = cursor;
-      for (let end = word.length; end > cursor; end -= 1) {
-        const piece = Match.value(cursor).pipe(
-          Match.when(0, () => word.slice(cursor, end)),
-          Match.orElse(() => `##${word.slice(cursor, end)}`),
-        );
-        const id = vocab.get(piece);
-        if (id !== undefined) {
-          matchedId = id;
-          matchedEnd = end;
-          break;
-        }
-      }
-      if (matchedId === undefined) {
-        break;
-      }
-      ids.push(matchedId);
-      cursor = matchedEnd;
-    }
-  }
-  return ids;
 }
 
 export function embedModel2Vec(weights: Model2VecWeights, text: string): Float32Array {
   const out = new Float32Array(weights.dims);
-  const tokenIds = tokenizeWordPiece(text, weights.vocab);
+  const { ids } = weights.tokenizer.encode(text, { add_special_tokens: false });
+  const unkId = weights.tokenizer.model?.unk_token_id;
   let count = 0;
 
-  for (const id of tokenIds) {
-    if (id < 0 || id >= weights.vocabSize) {
+  for (const id of ids) {
+    if (id === unkId || id < 0 || id >= weights.vocabSize) {
       continue;
     }
     const base = id * weights.dims;
@@ -576,13 +530,10 @@ export function loadModel2Vec(
       { concurrency: 2 },
     );
 
-    const [vocab, tensor] = yield* Effect.all([
-      parseTokenizerVocab(tokenizerBytes),
-      parseSafetensors(safetensorsBytes),
-    ]);
+    const [tokenizer, tensor] = yield* Effect.all([parseTokenizer(tokenizerBytes), parseSafetensors(safetensorsBytes)]);
 
     return {
-      vocab,
+      tokenizer,
       embeddings: tensor.embeddings,
       vocabSize: tensor.vocabSize,
       dims: tensor.dims,

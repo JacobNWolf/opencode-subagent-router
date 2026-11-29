@@ -248,11 +248,13 @@ describe('resolveCanonicalID', () => {
     ).toEqual({
       canonical: 'anthropic/claude-haiku-4-5#low',
       qualified: 'claude-agent/haiku#low',
+      resolved: true,
     });
     expect(resolveModelIdentity({ providerID: 'claude-agent', modelID: 'haiku', variant: 'low' }, enabledList)).toEqual(
       {
         canonical: 'claude-agent/haiku#low',
         qualified: 'claude-agent/haiku#low',
+        resolved: false,
       },
     );
     expect(qualifiedModelKey({ providerID: 'Anthropic', modelID: 'claude-haiku-4-5-20251001' })).toBe(

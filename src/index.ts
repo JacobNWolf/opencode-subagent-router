@@ -561,6 +561,7 @@ export function attachRouter(
             chosenModel: formatModelRef(chosenRef),
             canonicalModel: identity.canonical,
             qualifiedModel: identity.qualified,
+            canonicalResolved: identity.resolved,
             chosenTier,
             decisionSource,
             prompt: task.prompt,
@@ -636,6 +637,7 @@ export function attachRouter(
             const escalation = yield* tracker.checkEscalation({
               chosenModel: chosenIdentity.canonical,
               qualifiedModel: chosenIdentity.qualified,
+              canonicalResolved: chosenIdentity.resolved,
               agent: task.agent,
               prompt: task.prompt,
             });
@@ -693,6 +695,7 @@ export function attachRouter(
         const escalation = yield* tracker.checkEscalation({
           chosenModel: fastIdentity.canonical,
           qualifiedModel: fastIdentity.qualified,
+          canonicalResolved: fastIdentity.resolved,
           agent: task.agent,
           prompt: task.prompt,
         });

@@ -34,12 +34,13 @@ export const telemetryMigrations = Migrator.fromRecord({
     const sql = yield* SqlClient.SqlClient;
     yield* sql`
       CREATE TABLE IF NOT EXISTS prompt_vectors (
-        run_id          TEXT PRIMARY KEY REFERENCES routing_runs(id) ON DELETE CASCADE,
-        model_name      TEXT NOT NULL,
-        canonical_model TEXT NOT NULL,
-        qualified_model TEXT NOT NULL,
-        dims            INTEGER NOT NULL,
-        vec             BLOB NOT NULL
+        run_id             TEXT PRIMARY KEY REFERENCES routing_runs(id) ON DELETE CASCADE,
+        model_name         TEXT NOT NULL,
+        canonical_model    TEXT NOT NULL,
+        qualified_model    TEXT NOT NULL,
+        canonical_resolved INTEGER NOT NULL DEFAULT 0,
+        dims               INTEGER NOT NULL,
+        vec                BLOB NOT NULL
       )
     `;
     yield* sql`CREATE INDEX IF NOT EXISTS idx_vectors_lookup ON prompt_vectors(model_name, canonical_model)`;

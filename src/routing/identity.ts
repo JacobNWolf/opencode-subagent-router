@@ -173,6 +173,7 @@ function normalizeGatewayModelID(modelID: string): string {
 export type ModelIdentityKeys = {
   readonly canonical: string;
   readonly qualified: string;
+  readonly resolved: boolean;
 };
 
 function withVariant(base: string, variant?: string): string {
@@ -214,6 +215,7 @@ export function resolveModelIdentity(
   return {
     canonical: withVariant(stripTrailingDate(resolved ?? canonical ?? fallback), ref.variant),
     qualified: qualifiedModelKey(ref),
+    resolved: resolved !== undefined || canonical !== undefined,
   };
 }
 

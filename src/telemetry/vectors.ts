@@ -9,7 +9,7 @@ import type { LadderRung, ModelRef } from '../routing/types';
 import type { VectorsConfig } from '../runtime';
 import type { Outcome, SettledVectorRow } from './db';
 import { embedModel2Vec, loadModel2Vec } from './model2vec';
-import type { LoadModel2VecOptions, Model2VecError } from './model2vec';
+import type { LoadModel2VecOptions, Model2VecError, Model2VecWeights } from './model2vec';
 
 export const NGRAM_DIMS = 256;
 export const NGRAM_MODEL_NAME = 'ngram-256';
@@ -35,8 +35,8 @@ export function dotProduct(a: Float32Array, b: Float32Array): number {
   return sum;
 }
 
-export function formatEmbeddingText(task: { readonly agent?: string | undefined; readonly prompt: string }): string {
-  return task.prompt.slice(0, EMBED_TEXT_LIMIT);
+export function formatEmbeddingText(prompt: string): string {
+  return prompt.slice(0, EMBED_TEXT_LIMIT);
 }
 
 /** Zero-download offline fallback embedder: L2-normalized 256-dim hashed token + character trigram TF vector. */
@@ -88,15 +88,7 @@ export type EmbedderHandle = {
 };
 
 export type CreateEmbedderOptions = {
-  readonly loadModel2Vec?: (options: LoadModel2VecOptions) => Effect.Effect<
-    {
-      readonly vocab: ReadonlyMap<string, number>;
-      readonly embeddings: Float32Array;
-      readonly vocabSize: number;
-      readonly dims: number;
-    },
-    EmbedderError
-  >;
+  readonly loadModel2Vec?: (options: LoadModel2VecOptions) => Effect.Effect<Model2VecWeights, EmbedderError>;
   readonly cacheRoot?: string;
   readonly timeoutMs?: number;
   readonly onError?: (cause: Cause.Cause<EmbedderError>) => Effect.Effect<void>;
@@ -165,6 +157,7 @@ export type NeighborOutcome = {
   readonly agent: string | null;
   readonly chosenModel: string;
   readonly qualifiedModel?: string | undefined;
+  readonly canonicalResolved?: boolean | undefined;
   readonly outcome: Outcome;
   readonly similarity: number;
 };
@@ -204,6 +197,7 @@ export function rankNeighbors(
         agent: row.agent,
         chosenModel: row.chosenModel,
         qualifiedModel: row.qualifiedModel,
+        canonicalResolved: row.canonicalResolved !== 0,
         outcome: row.outcome,
         similarity,
       });
@@ -218,12 +212,15 @@ export function analyzeEscalation(
   neighbors: ReadonlyArray<NeighborOutcome>,
   config: Pick<EscalationConfig, 'minSimilarity' | 'minSamples' | 'maxFailureRate'> = DEFAULT_ESCALATION_CONFIG,
   qualifiedModel?: string,
+  canonicalResolved = false,
 ): EscalationAnalysis {
   const expectedAgent = agent ?? null;
   const relevant = neighbors.filter(
     (neighbor) =>
       (neighbor.chosenModel === chosenModel ||
-        (qualifiedModel !== undefined && neighbor.qualifiedModel === qualifiedModel)) &&
+        (qualifiedModel !== undefined &&
+          neighbor.qualifiedModel === qualifiedModel &&
+          (!neighbor.canonicalResolved || !canonicalResolved))) &&
       neighbor.agent === expectedAgent &&
       neighbor.similarity >= config.minSimilarity,
   );
@@ -246,8 +243,9 @@ export function shouldEscalate(
   neighbors: ReadonlyArray<NeighborOutcome>,
   config: Pick<EscalationConfig, 'minSimilarity' | 'minSamples' | 'maxFailureRate'> = DEFAULT_ESCALATION_CONFIG,
   qualifiedModel?: string,
+  canonicalResolved = false,
 ): boolean {
-  return analyzeEscalation(chosenModel, agent, neighbors, config, qualifiedModel).escalate;
+  return analyzeEscalation(chosenModel, agent, neighbors, config, qualifiedModel, canonicalResolved).escalate;
 }
 
 export type EscalatedTarget = Data.TaggedEnum<{

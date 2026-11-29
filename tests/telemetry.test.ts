@@ -141,7 +141,7 @@ describe('telemetry db', () => {
     ]);
   });
 
-  test('markRetried sets parent_retried = 1 while preserving error and interrupted outcomes', async () => {
+  test('markRetried sets parent_retried = 1 while preserving error, interrupted, and thrash outcomes', async () => {
     const rows = await Effect.runPromise(
       Effect.gen(function* () {
         const repo = yield* makeTelemetryRepo;
@@ -151,6 +151,7 @@ describe('telemetry db', () => {
           ['run_err', 'error', 'error'],
           ['run_int', 'interrupted', 'interrupted'],
           ['run_thrash', 'completed', 'thrash'],
+          ['run_ok', 'completed', 'ok'],
         ] as const) {
           yield* repo.insertRun({
             id,
@@ -190,7 +191,8 @@ describe('telemetry db', () => {
     expect(rows).toEqual([
       { id: 'run_err', parent_retried: 1, outcome: 'error' },
       { id: 'run_int', parent_retried: 1, outcome: 'interrupted' },
-      { id: 'run_thrash', parent_retried: 1, outcome: 'retried' },
+      { id: 'run_ok', parent_retried: 1, outcome: 'retried' },
+      { id: 'run_thrash', parent_retried: 1, outcome: 'thrash' },
     ]);
   });
 });
@@ -566,7 +568,7 @@ describe('plugin telemetry integration', () => {
         result: { metadata: { sessionID: 'ses_child_1' } },
       });
 
-      // 2. Parent retries overlapping prompt with parent model -> marks call_thrash as retried
+      // 2. Parent retries overlapping prompt with parent model -> sets parent_retried = 1 while preserving thrash
       await fixture.run(
         'subagent',
         {
@@ -639,7 +641,7 @@ describe('plugin telemetry integration', () => {
         child_steps: 2,
         tool_errors: 3,
         parent_retried: 1,
-        outcome: 'retried',
+        outcome: 'thrash',
       });
 
       const second = rows.find((row) => row.id === 'call_retry');

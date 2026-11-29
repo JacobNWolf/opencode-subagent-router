@@ -106,11 +106,11 @@ export const classifyOutcome = Match.type<{
   Match.withReturnType<Outcome>(),
   Match.when({ status: 'error' }, () => 'error'),
   Match.when({ status: 'interrupted' }, () => 'interrupted'),
-  Match.when({ parentRetried: true }, () => 'retried'),
   Match.when(
     (run) => run.toolErrors >= 3 || (run.chosenTier === 'lookup' && run.childSteps >= 12),
     () => 'thrash',
   ),
+  Match.when({ parentRetried: true }, () => 'retried'),
   Match.orElse(() => 'ok'),
 );
 
@@ -122,6 +122,7 @@ export type TelemetryWrite = Data.TaggedEnum<{
     readonly runId: string;
     readonly canonicalModel: string;
     readonly qualifiedModel: string;
+    readonly canonicalResolved: boolean;
     readonly embeddingText: string;
   };
 }>;
@@ -132,6 +133,7 @@ type PendingVector = {
   readonly runId: string;
   readonly canonicalModel: string;
   readonly qualifiedModel: string;
+  readonly canonicalResolved: boolean;
   readonly embeddingText: string;
 };
 
@@ -151,7 +153,7 @@ export const executeTelemetryWrite = (repo: TelemetryRepo, write: TelemetryWrite
       Insert: ({ run }) => repo.insertRun(run),
       Settle: ({ settled }) => repo.settleRun(settled),
       MarkRetried: ({ id }) => repo.markRetried({ id }),
-      SaveVector: ({ runId, canonicalModel, qualifiedModel, embeddingText }) =>
+      SaveVector: ({ runId, canonicalModel, qualifiedModel, canonicalResolved, embeddingText }) =>
         Effect.gen(function* () {
           const { embedder, closing } = runtime;
           if (!embedder) {
@@ -174,6 +176,7 @@ export const executeTelemetryWrite = (repo: TelemetryRepo, write: TelemetryWrite
             modelName: ready.modelName,
             canonicalModel,
             qualifiedModel,
+            canonicalResolved: canonicalResolved ? 1 : 0,
             dims: ready.dims,
             vec: encodeVector(vec),
           });
@@ -232,6 +235,7 @@ export type RecordRunInput = {
   readonly chosenModel: string;
   readonly canonicalModel?: string;
   readonly qualifiedModel?: string;
+  readonly canonicalResolved?: boolean;
   readonly chosenTier: ChosenTier;
   readonly decisionSource: DecisionSource;
   readonly prompt: string;
@@ -424,6 +428,7 @@ export function settleRunInStore(
 export type EscalationCheckInput = {
   readonly chosenModel: string;
   readonly qualifiedModel?: string;
+  readonly canonicalResolved?: boolean;
   readonly agent: string | undefined;
   readonly prompt: string;
 };
@@ -516,7 +521,8 @@ export function makeTelemetryTracker(
                 runId: input.id,
                 canonicalModel: input.canonicalModel ?? input.chosenModel.toLowerCase(),
                 qualifiedModel: input.qualifiedModel ?? input.chosenModel.toLowerCase(),
-                embeddingText: formatEmbeddingText({ agent: input.agent, prompt: input.prompt }),
+                canonicalResolved: input.canonicalResolved ?? false,
+                embeddingText: formatEmbeddingText(input.prompt),
               }
             : undefined;
           for (const write of writes) {
@@ -550,13 +556,15 @@ export function makeTelemetryTracker(
             return undefined;
           }
 
-          const queryVec = ready.embed(formatEmbeddingText({ agent: input.agent, prompt: input.prompt }));
+          const queryVec = ready.embed(formatEmbeddingText(input.prompt));
+          const canonicalResolved = input.canonicalResolved ?? false;
           const rows = yield* repo
             .findSettledVectors({
               modelName: ready.modelName,
               dims: ready.dims,
               canonicalModel: input.chosenModel,
               qualifiedModel: input.qualifiedModel ?? null,
+              canonicalResolved: canonicalResolved ? 1 : 0,
               agent: input.agent ?? null,
               limit: escalationConfig.maxCandidates,
             })
@@ -569,6 +577,7 @@ export function makeTelemetryTracker(
             neighbors,
             escalationConfig,
             input.qualifiedModel,
+            canonicalResolved,
           );
           if (!analysis.escalate) {
             return undefined;

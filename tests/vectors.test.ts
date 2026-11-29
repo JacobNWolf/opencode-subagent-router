@@ -18,12 +18,10 @@ import {
   MAX_REDIRECTS,
   MAX_SAFETENSORS_HEADER_BYTES,
   model2VecError,
-  normalizeBertText,
   parseSafetensors,
-  parseTokenizerVocab,
+  parseTokenizer,
   resolveModelCacheDir,
   sha256Hex,
-  tokenizeWordPiece,
   validateRemoteUrl,
   VERIFIED_MODEL2VEC_MODELS,
   writeArtifactAtomic,
@@ -96,7 +94,33 @@ function buildSafetensors(rows: ReadonlyArray<ReadonlyArray<number>>, withMetada
 }
 
 function buildTokenizerBytes(vocab: Readonly<Record<string, number>>): Uint8Array {
-  return encoder.encode(JSON.stringify({ version: '1.0', model: { type: 'WordPiece', vocab } }));
+  return encoder.encode(
+    JSON.stringify({
+      version: '1.0',
+      added_tokens: [],
+      normalizer: {
+        type: 'BertNormalizer',
+        clean_text: true,
+        handle_chinese_chars: true,
+        strip_accents: null,
+        lowercase: true,
+      },
+      pre_tokenizer: { type: 'BertPreTokenizer' },
+      post_processor: null,
+      decoder: { type: 'WordPiece', prefix: '##', cleanup: true },
+      model: {
+        type: 'WordPiece',
+        unk_token: '[UNK]',
+        continuing_subword_prefix: '##',
+        max_input_chars_per_word: 100,
+        vocab,
+      },
+    }),
+  );
+}
+
+function buildTestTokenizer(vocab: Readonly<Record<string, number>>) {
+  return Effect.runSync(parseTokenizer(buildTokenizerBytes(vocab)));
 }
 
 function buildTestManifest(tokenizerBytes: Uint8Array, safetensorsBytes: Uint8Array) {
@@ -498,7 +522,7 @@ describe('model2vec security and artifact loading', () => {
       const third = await Effect.runPromise(
         loadModel2Vec({ model: 'minishlab/test-model', cacheRoot: dir, fetch: mockFetch, manifest }),
       );
-      expect(third.vocab.get('auth')).toBe(0);
+      expect(third.tokenizer.encode('auth', { add_special_tokens: false }).ids).toEqual([0]);
       expect(fetchedUrls).toHaveLength(3);
 
       // Oversized cached file is also rejected and re-downloaded
@@ -530,7 +554,7 @@ describe('model2vec security and artifact loading', () => {
             }),
         }),
       );
-      expect(fromUnwritableCache.vocab.get('auth')).toBe(0);
+      expect(fromUnwritableCache.tokenizer.encode('auth', { add_special_tokens: false }).ids).toEqual([0]);
       expect(fromUnwritableCache.dims).toBe(2);
       expect(cacheErrors).toHaveLength(1);
       expect(cacheErrors[0]?.reason).toBe('cache_error');
@@ -538,7 +562,7 @@ describe('model2vec security and artifact loading', () => {
       const silentUnwritable = await Effect.runPromise(
         loadModel2Vec({ model: 'minishlab/test-model', cacheRoot: dir, fetch: mockFetch, manifest }),
       );
-      expect(silentUnwritable.vocab.get('auth')).toBe(0);
+      expect(silentUnwritable.tokenizer.encode('auth', { add_special_tokens: false }).ids).toEqual([0]);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -618,72 +642,108 @@ describe('model2vec security and artifact loading', () => {
     expect(String(await Effect.runPromiseExit(parseSafetensors(badOffsetsBuf)))).toContain('invalid_artifact');
 
     // Tokenizer parsing
-    const vocab = await Effect.runPromise(parseTokenizerVocab(buildTokenizerBytes({ hello: 0, '##world': 1 })));
-    expect(vocab.get('hello')).toBe(0);
-    expect(String(await Effect.runPromiseExit(parseTokenizerVocab(encoder.encode('not-json'))))).toContain(
+    const tokenizer = await Effect.runPromise(parseTokenizer(buildTokenizerBytes({ hello: 0, '##world': 1 })));
+    expect(tokenizer.token_to_id('hello')).toBe(0);
+    expect(String(await Effect.runPromiseExit(parseTokenizer(encoder.encode('not-json'))))).toContain(
       'invalid_artifact',
     );
-    expect(String(await Effect.runPromiseExit(parseTokenizerVocab(buildTokenizerBytes({}))))).toContain(
-      'invalid_artifact',
-    );
+    expect(String(await Effect.runPromiseExit(parseTokenizer(encoder.encode('{}'))))).toContain('invalid_artifact');
+    expect(String(await Effect.runPromiseExit(parseTokenizer(buildTokenizerBytes({}))))).toContain('invalid_artifact');
   });
 
-  test('tokenizes greedy WordPiece subwords and computes L2-normalized mean embeddings', () => {
+  test('computes L2-normalized mean embeddings via @huggingface/tokenizers and skips [UNK]', () => {
     const weights: Model2VecWeights = {
-      vocab: new Map([
-        ['run', 0],
-        ['##ning', 1],
-        ['zero', 2],
-        ['oob', 99],
-      ]),
-      embeddings: new Float32Array([1, 0, 0, 1, 0, 0]),
-      vocabSize: 3,
+      tokenizer: buildTestTokenizer({
+        run: 0,
+        '##ning': 1,
+        zero: 2,
+        '[UNK]': 3,
+        oob: 99,
+      }),
+      embeddings: new Float32Array([1, 0, 0, 1, 0, 0, 10, 10]),
+      vocabSize: 4,
       dims: 2,
     };
 
-    expect(tokenizeWordPiece(`Running unknown ${'a'.repeat(120)}`, weights.vocab)).toEqual([0, 1]);
-    expect(tokenizeWordPiece('!!!', weights.vocab)).toEqual([]);
-
-    const embedded = embedModel2Vec(weights, 'running oob');
+    // Unknown words map to [UNK] (id 3) and are skipped before pooling, just like Model2Vec StaticModel
+    const embedded = embedModel2Vec(weights, 'Running unknownword oob');
     expect(embedded[0]).toBeCloseTo(Math.SQRT1_2, 5);
     expect(embedded[1]).toBeCloseTo(Math.SQRT1_2, 5);
 
-    // No matched tokens -> zero vector
-    expect(Array.from(embedModel2Vec(weights, 'unmatched'))).toEqual([0, 0]);
+    // All-unknown / whitespace input -> zero vector
+    expect(Array.from(embedModel2Vec(weights, 'unknownword'))).toEqual([0, 0]);
+    expect(Array.from(embedModel2Vec(weights, '   '))).toEqual([0, 0]);
     // Matched zero-norm vector -> stays zero without NaN
     expect(Array.from(embedModel2Vec(weights, 'zero'))).toEqual([0, 0]);
   });
 
-  test('matches pinned minishlab/potion-base-8M BertNormalizer and WordPiece token IDs', () => {
+  test('matches pinned minishlab/potion-base-8M BertNormalizer, BertPreTokenizer, and WordPiece token IDs', async () => {
     // Exact token IDs from pinned minishlab/potion-base-8M@bf8b056651a2c21b8d2565580b8569da283cab23 tokenizer.json
-    const pinnedVocab = new Map<string, number>([
-      ['cafe', 6674],
-      ['caf', 23_695],
-      ['cafes', 22_818],
-      ['naive', 14_749],
-      ['resume', 12_752],
-      ['##s', 1021],
-      ['uber', 18_175],
-      ['facade', 7514],
-      ['fiancee', 18_461],
-      ['running', 1776],
-      ['search', 2951],
-      ['files', 5770],
-    ]);
+    const tokenizer = await Effect.runPromise(
+      parseTokenizer(
+        buildTokenizerBytes({
+          '[UNK]': 1,
+          '!': 5,
+          "'": 11,
+          ',': 16,
+          '-': 17,
+          '/': 19,
+          ':': 30,
+          '=': 33,
+          _: 41,
+          a: 43,
+          b: 44,
+          c: 45,
+          d: 46,
+          t: 62,
+          '##s': 1021,
+          world: 1094,
+          don: 1129,
+          '##z': 1486,
+          stop: 1650,
+          running: 1776,
+          bar: 2353,
+          search: 2951,
+          '42': 3419,
+          user: 4316,
+          files: 5770,
+          hello: 6598,
+          cafe: 6674,
+          facade: 7514,
+          ba: 7676,
+          id: 7915,
+          resume: 12_752,
+          naive: 14_749,
+          uber: 18_175,
+          fiancee: 18_461,
+          cafes: 22_818,
+          caf: 23_695,
+          foo: 28_385,
+        }),
+      ),
+    );
+    const encodeIds = (text: string) => tokenizer.encode(text, { add_special_tokens: false }).ids;
 
-    expect(normalizeBertText('ca\u0000\u200bfé\u00a0résumé')).toBe('cafe resume');
-    expect(tokenizeWordPiece('café', pinnedVocab)).toEqual([6674]);
-    expect(tokenizeWordPiece('cafe', pinnedVocab)).toEqual([6674]);
-    expect(tokenizeWordPiece('CAFÉ', pinnedVocab)).toEqual([6674]);
-    expect(tokenizeWordPiece('ca\u0000\u200bfé', pinnedVocab)).toEqual([6674]);
-    expect(tokenizeWordPiece('cafés', pinnedVocab)).toEqual([22_818]);
-    expect(tokenizeWordPiece('cafes', pinnedVocab)).toEqual([22_818]);
-    expect(tokenizeWordPiece('naïve résumé', pinnedVocab)).toEqual([14_749, 12_752]);
-    expect(tokenizeWordPiece('naive resume', pinnedVocab)).toEqual([14_749, 12_752]);
-    expect(tokenizeWordPiece('résumés', pinnedVocab)).toEqual([12_752, 1021]);
-    expect(tokenizeWordPiece('resumes', pinnedVocab)).toEqual([12_752, 1021]);
-    expect(tokenizeWordPiece('Über façade fiancée', pinnedVocab)).toEqual([18_175, 7514, 18_461]);
-    expect(tokenizeWordPiece('Running search files', pinnedVocab)).toEqual([1776, 2951, 5770]);
+    expect(encodeIds('   ')).toEqual([]);
+    expect(encodeIds('café')).toEqual([6674]);
+    expect(encodeIds('cafe')).toEqual([6674]);
+    expect(encodeIds('CAFÉ')).toEqual([6674]);
+    expect(encodeIds('ca\u0000\u200bfé')).toEqual([6674]);
+    expect(encodeIds('café!')).toEqual([6674, 5]);
+    expect(encodeIds('!!!')).toEqual([5, 5, 5]);
+    expect(encodeIds('hello, world!')).toEqual([6598, 16, 1094, 5]);
+    expect(encodeIds('foo_bar_baz')).toEqual([28_385, 41, 2353, 41, 7676, 1486]);
+    expect(encodeIds('user_id=42')).toEqual([4316, 41, 7915, 33, 3419]);
+    expect(encodeIds("don't stop")).toEqual([1129, 11, 62, 1650]);
+    expect(encodeIds('a-b/c:d')).toEqual([43, 17, 44, 19, 45, 30, 46]);
+    expect(encodeIds('cafés')).toEqual([22_818]);
+    expect(encodeIds('cafes')).toEqual([22_818]);
+    expect(encodeIds('naïve résumé')).toEqual([14_749, 12_752]);
+    expect(encodeIds('naive resume')).toEqual([14_749, 12_752]);
+    expect(encodeIds('résumés')).toEqual([12_752, 1021]);
+    expect(encodeIds('resumes')).toEqual([12_752, 1021]);
+    expect(encodeIds('Über façade fiancée')).toEqual([18_175, 7514, 18_461]);
+    expect(encodeIds('Running search files!')).toEqual([1776, 2951, 5770, 5]);
   });
 });
 
@@ -698,8 +758,8 @@ describe('vectors, ngram embedder, deferred handle, and escalation policy', () =
 
     expect(dotProduct(new Float32Array([1, 0]), new Float32Array([0.5, 0.5, 9]))).toBeCloseTo(0.5, 5);
 
-    expect(formatEmbeddingText({ agent: 'explore', prompt: 'find routes' })).toBe('find routes');
-    expect(formatEmbeddingText({ prompt: 'x'.repeat(2500) })).toHaveLength(2000);
+    expect(formatEmbeddingText('find routes')).toBe('find routes');
+    expect(formatEmbeddingText('x'.repeat(2500))).toHaveLength(2000);
   });
 
   test('computes deterministic unit-norm ngram embeddings', () => {
@@ -729,7 +789,7 @@ describe('vectors, ngram embedder, deferred handle, and escalation policy', () =
       // 2. Model2Vec handle stays non-blocking while loading, then becomes ready
       const gate = Effect.runSync(Deferred.make<Model2VecWeights>());
       const weights: Model2VecWeights = {
-        vocab: new Map([['auth', 0]]),
+        tokenizer: buildTestTokenizer({ auth: 0 }),
         embeddings: new Float32Array([1, 0]),
         vocabSize: 1,
         dims: 2,
@@ -808,6 +868,7 @@ describe('vectors, ngram embedder, deferred handle, and escalation policy', () =
           agent: 'explore',
           chosenModel: 'openai/luna#low',
           qualifiedModel: 'openai/luna#low',
+          canonicalResolved: 1,
           outcome: 'thrash',
           dims: 2,
           vec: encodeVector(new Float32Array([0.5, Math.sqrt(0.75)])),
@@ -817,6 +878,7 @@ describe('vectors, ngram embedder, deferred handle, and escalation policy', () =
           agent: 'explore',
           chosenModel: 'openai/luna#low',
           qualifiedModel: 'openai/luna#low',
+          canonicalResolved: 1,
           outcome: 'error',
           dims: 2,
           vec: encodeVector(new Float32Array([0.9, Math.sqrt(0.19)])),
@@ -826,6 +888,7 @@ describe('vectors, ngram embedder, deferred handle, and escalation policy', () =
           agent: 'explore',
           chosenModel: 'openai/luna#low',
           qualifiedModel: 'openai/luna#low',
+          canonicalResolved: 0,
           outcome: 'ok',
           dims: 2,
           vec: encodeVector(new Float32Array([1, 0])),
@@ -867,13 +930,14 @@ describe('vectors, ngram embedder, deferred handle, and escalation policy', () =
       ]),
     ).toMatchObject({ escalate: false, failureRate: 1 / 3 });
 
-    // Canonical keys can change as metadata becomes available.
+    // Qualified fallback matches unresolved <-> resolved, but never matches two different resolved canonical models.
     const driftedNeighbors: ReadonlyArray<NeighborOutcome> = [
       {
         runId: 'd1',
         agent: 'explore',
         chosenModel: 'claude-agent/haiku#low',
         qualifiedModel: 'claude-agent/haiku#low',
+        canonicalResolved: false,
         outcome: 'error',
         similarity: 0.95,
       },
@@ -882,6 +946,7 @@ describe('vectors, ngram embedder, deferred handle, and escalation policy', () =
         agent: 'explore',
         chosenModel: 'anthropic/claude-haiku-4-5#low',
         qualifiedModel: 'openrouter/anthropic/claude-haiku-4.5#low',
+        canonicalResolved: true,
         outcome: 'interrupted',
         similarity: 0.94,
       },
@@ -893,6 +958,48 @@ describe('vectors, ngram embedder, deferred handle, and escalation policy', () =
         driftedNeighbors,
         undefined,
         'claude-agent/haiku#low',
+        true,
+      ),
+    ).toBe(true);
+
+    const distinctResolvedNeighbors: ReadonlyArray<NeighborOutcome> = [
+      {
+        runId: 'h45_1',
+        agent: 'explore',
+        chosenModel: 'anthropic/claude-haiku-4-5#low',
+        qualifiedModel: 'claude-agent/haiku#low',
+        canonicalResolved: true,
+        outcome: 'error',
+        similarity: 0.96,
+      },
+      {
+        runId: 'h45_2',
+        agent: 'explore',
+        chosenModel: 'anthropic/claude-haiku-4-5#low',
+        qualifiedModel: 'claude-agent/haiku#low',
+        canonicalResolved: true,
+        outcome: 'error',
+        similarity: 0.95,
+      },
+    ];
+    expect(
+      shouldEscalate(
+        'anthropic/claude-haiku-5-5#low',
+        'explore',
+        distinctResolvedNeighbors,
+        undefined,
+        'claude-agent/haiku#low',
+        true,
+      ),
+    ).toBe(false);
+    expect(
+      shouldEscalate(
+        'claude-agent/haiku#low',
+        'explore',
+        distinctResolvedNeighbors,
+        undefined,
+        'claude-agent/haiku#low',
+        false,
       ),
     ).toBe(true);
 
@@ -986,6 +1093,7 @@ describe('vector persistence, tracker escalation, and plugin integration', () =>
             runId: 'run_1',
             canonicalModel: 'anthropic/claude-haiku-5-5#low',
             qualifiedModel: 'claude-agent/haiku#low',
+            canonicalResolved: true,
             embeddingText: 'debug race',
           }),
         ),
@@ -1003,6 +1111,7 @@ describe('vector persistence, tracker escalation, and plugin integration', () =>
             runId: 'run_1',
             canonicalModel: 'anthropic/claude-haiku-5-5#low',
             qualifiedModel: 'claude-agent/haiku#low',
+            canonicalResolved: true,
             embeddingText: 'debug race',
           }),
           {
@@ -1023,6 +1132,7 @@ describe('vector persistence, tracker escalation, and plugin integration', () =>
             runId: 'run_1',
             canonicalModel: 'anthropic/claude-haiku-5-5#low',
             qualifiedModel: 'claude-agent/haiku#low',
+            canonicalResolved: true,
             embeddingText: 'debug race',
           }),
           {
@@ -1037,6 +1147,7 @@ describe('vector persistence, tracker escalation, and plugin integration', () =>
           dims: NGRAM_DIMS,
           canonicalModel: 'anthropic/claude-haiku-5-5#low',
           qualifiedModel: null,
+          canonicalResolved: 1,
           agent: null,
           limit: 10,
         }),
@@ -1046,6 +1157,37 @@ describe('vector persistence, tracker escalation, and plugin integration', () =>
       expect(found[0]?.agent).toBeNull();
       expect(found[0]?.outcome).toBe('error');
       expect(found[0]?.qualifiedModel).toBe('claude-agent/haiku#low');
+      expect(found[0]?.canonicalResolved).toBe(1);
+
+      // SQL lookup does not match a different resolved canonical model even with the same qualifiedModel
+      expect(
+        await Effect.runPromise(
+          repo.findSettledVectors({
+            modelName: NGRAM_MODEL_NAME,
+            dims: NGRAM_DIMS,
+            canonicalModel: 'anthropic/claude-haiku-4-5#low',
+            qualifiedModel: 'claude-agent/haiku#low',
+            canonicalResolved: 1,
+            agent: null,
+            limit: 10,
+          }),
+        ),
+      ).toHaveLength(0);
+
+      // SQL lookup DOES match when the query is unresolved (canonicalResolved = 0)
+      expect(
+        await Effect.runPromise(
+          repo.findSettledVectors({
+            modelName: NGRAM_MODEL_NAME,
+            dims: NGRAM_DIMS,
+            canonicalModel: 'claude-agent/haiku#low',
+            qualifiedModel: 'claude-agent/haiku#low',
+            canonicalResolved: 0,
+            agent: null,
+            limit: 10,
+          }),
+        ),
+      ).toHaveLength(1);
 
       // checkEscalation fails open when repo.findSettledVectors fails
       const brokenRepo: typeof repo = {
@@ -1164,10 +1306,7 @@ describe('vector persistence, tracker escalation, and plugin integration', () =>
 
       await Effect.runPromise(
         Deferred.succeed(gate, {
-          vocab: new Map([
-            ['inspect', 0],
-            ['auth', 1],
-          ]),
+          tokenizer: buildTestTokenizer({ inspect: 0, auth: 1 }),
           embeddings: new Float32Array([1, 0, 0, 1]),
           vocabSize: 2,
           dims: 2,
@@ -1482,10 +1621,7 @@ describe('vector persistence, tracker escalation, and plugin integration', () =>
       // Now finish loading model -> queued vector is embedded & persisted asynchronously
       await Effect.runPromise(
         Deferred.succeed(gate, {
-          vocab: new Map([
-            ['auth', 0],
-            ['bug', 1],
-          ]),
+          tokenizer: buildTestTokenizer({ auth: 0, bug: 1 }),
           embeddings: new Float32Array([1, 0, 0, 1]),
           vocabSize: 2,
           dims: 2,
@@ -1709,6 +1845,47 @@ describe('vector persistence, tracker escalation, and plugin integration', () =>
       });
       expect(claudeNoMeta.logs.at(-1)).toBe('history_escalated');
       await claudeNoMeta.close();
+
+      // 4. Same alias resolved to a DIFFERENT canonical model (Haiku 5.5 vs Haiku 4.5) does NOT escalate
+      const claudeHaiku55 = { ...sonnet, providerID: 'claude-agent', id: 'haiku', modelID: 'haiku', name: 'Haiku 5.5' };
+      const upgradedMetadata = {
+        providers: {},
+        models: {
+          ...metadata.models,
+          'anthropic/claude-haiku-5-5': {
+            id: 'anthropic/claude-haiku-5-5',
+            name: 'Claude Haiku 5.5',
+            description: 'Claude Haiku 5.5',
+          },
+        },
+      };
+      const claudeUpgraded = await setupPlugin({
+        models: [opus, claudeHaiku55],
+        loadMetadata: () => Effect.succeed(upgradedMetadata),
+        options: {
+          telemetry: true,
+          telemetryPath: dbPath,
+          routes: [
+            {
+              parent: { model: 'claude-agent/opus' },
+              fast: [
+                { model: 'claude-agent/haiku', variant: 'low' },
+                { model: 'claude-agent/opus', variant: 'low' },
+              ],
+            },
+          ],
+          vectors: { enabled: true, backend: 'ngram', model: 'ngram-256' },
+        },
+      });
+      expect(
+        await claudeUpgraded.run('subagent', subagentTask({ agent: 'explore', prompt }), 'ses_ca_55', 'ca_55_no_esc'),
+      ).toEqual({
+        agent: 'explore',
+        prompt,
+        model: 'claude-agent/haiku#low',
+      });
+      expect(claudeUpgraded.logs.at(-1)).toBe('cheap_task');
+      await claudeUpgraded.close();
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

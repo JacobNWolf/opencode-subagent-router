@@ -230,6 +230,31 @@ describe('resolveFast', () => {
     ).toBeUndefined();
   });
 
+  test('applies parent price ceiling to exact-family sibling fallback', () => {
+    const inverted = legacyModel('openai', 'inverted', {
+      family: 'gpt',
+      capabilities: { ...capabilities, toolCall: true },
+      cost: baseSchedule(1, 50),
+    });
+    const eligible = legacyModel('openai', 'eligible', {
+      family: 'gpt',
+      capabilities: { ...capabilities, toolCall: true },
+      cost: baseSchedule(5, 8),
+    });
+
+    // Rejects lower-input/higher-output sibling and picks another eligible sibling instead
+    expect(resolveFastDecision({ ...sol, variant: 'medium' }, [self, inverted, eligible])).toMatchObject({
+      reason: 'exact_family_sibling',
+      rungs: [{ providerID: 'openai', modelID: 'eligible' }],
+    });
+
+    // Returns no_fast_target when no sibling passes the parent price ceiling
+    expect(resolveFastDecision({ ...sol, variant: 'medium' }, [self, inverted])).toMatchObject({
+      reason: 'no_fast_target',
+      rungs: [],
+    });
+  });
+
   test('chooses the cheapest eligible same-family sibling', () => {
     const catalog: Array<EnabledModel> = [
       self,

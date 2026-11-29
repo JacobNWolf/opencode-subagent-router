@@ -77,6 +77,7 @@ export const PromptVectorInsertSchema = Schema.Struct({
   modelName: Schema.String,
   canonicalModel: Schema.String,
   qualifiedModel: Schema.String,
+  canonicalResolved: Schema.Int,
   dims: Schema.Int,
   vec: Schema.Uint8Array,
 });
@@ -87,6 +88,7 @@ export const SettledVectorQuerySchema = Schema.Struct({
   dims: Schema.Int,
   canonicalModel: Schema.String,
   qualifiedModel: Schema.NullOr(Schema.String),
+  canonicalResolved: Schema.Int,
   agent: Schema.NullOr(Schema.String),
   limit: Schema.Int,
 });
@@ -97,6 +99,7 @@ export const SettledVectorRowSchema = Schema.Struct({
   agent: Schema.NullOr(Schema.String),
   chosenModel: Schema.String,
   qualifiedModel: Schema.String,
+  canonicalResolved: Schema.Int,
   outcome: OutcomeSchema,
   dims: Schema.Int,
   vec: Schema.Uint8Array,
@@ -136,7 +139,7 @@ export const telemetryRepo = Effect.gen(function* () {
     execute: ({ id }) => sql`
       UPDATE routing_runs
       SET parent_retried = 1,
-          outcome = CASE WHEN outcome IN ('error', 'interrupted') THEN outcome ELSE 'retried' END
+          outcome = CASE WHEN outcome IN ('error', 'interrupted', 'thrash') THEN outcome ELSE 'retried' END
       WHERE id = ${id}
     `,
   });
@@ -145,11 +148,11 @@ export const telemetryRepo = Effect.gen(function* () {
     Request: PromptVectorInsertSchema,
     execute: (req) => sql`
       INSERT OR REPLACE INTO prompt_vectors (
-        run_id, model_name, canonical_model, qualified_model, dims, vec
+        run_id, model_name, canonical_model, qualified_model, canonical_resolved, dims, vec
       )
       VALUES (
         ${req.runId}, ${req.modelName}, ${req.canonicalModel}, ${req.qualifiedModel},
-        ${req.dims}, ${req.vec}
+        ${req.canonicalResolved}, ${req.dims}, ${req.vec}
       )
     `,
   });
@@ -163,6 +166,7 @@ export const telemetryRepo = Effect.gen(function* () {
         rr.agent AS agent,
         pv.canonical_model AS chosenModel,
         pv.qualified_model AS qualifiedModel,
+        pv.canonical_resolved AS canonicalResolved,
         rr.outcome AS outcome,
         pv.dims AS dims,
         pv.vec AS vec
@@ -172,7 +176,11 @@ export const telemetryRepo = Effect.gen(function* () {
         AND pv.dims = ${req.dims}
         AND (
           pv.canonical_model = ${req.canonicalModel}
-          OR (${req.qualifiedModel} IS NOT NULL AND pv.qualified_model = ${req.qualifiedModel})
+          OR (
+            ${req.qualifiedModel} IS NOT NULL
+            AND pv.qualified_model = ${req.qualifiedModel}
+            AND (pv.canonical_resolved = 0 OR ${req.canonicalResolved} = 0)
+          )
         )
         AND rr.agent IS ${req.agent}
         AND rr.outcome IS NOT NULL
