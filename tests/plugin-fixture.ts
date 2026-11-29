@@ -48,6 +48,7 @@ export type Setup = {
   modelsFail?: boolean;
   metadataFails?: boolean;
   loadMetadata?: RouterDependencies['loadModelMetadata'];
+  loadLiveMetadata?: RouterDependencies['loadLiveModelMetadata'];
   createEmbedder?: RouterDependencies['createEmbedder'];
   events?: Stream.Stream<unknown, unknown>;
   sessionFails?: boolean;
@@ -186,6 +187,8 @@ export async function setupPlugin(setup: Setup = {}) {
         setup.metadataFails
           ? Effect.fail(modelMetadataLoadError(new Error('metadata unavailable')))
           : Effect.succeed({ providers: {}, models: {} })),
+    loadLiveModelMetadata:
+      setup.loadLiveMetadata ?? (() => Effect.fail(modelMetadataLoadError(new Error('live metadata disabled')))),
     createEmbedder: setup.createEmbedder,
   });
 
