@@ -87,12 +87,15 @@ const loadSnapshot: Effect.Effect<Catalog, ModelMetadataLoadError> = Effect.tryP
   catch: modelMetadataLoadError,
 });
 
+export function loadLiveModelMetadata(timeoutMs = LIVE_CATALOG_TIMEOUT_MS) {
+  return withOperationTimeout(loadModelsDevCatalog, 'models_dev_live_load', timeoutMs).pipe(
+    Effect.catch(() => loadSnapshot),
+  );
+}
+
 export function loadModelMetadata(
   timeoutMs = LIVE_CATALOG_TIMEOUT_MS,
   env: Readonly<Record<string, string | undefined>> = process.env,
 ) {
-  return loadOpenCodeCache(env).pipe(
-    Effect.catch(() => withOperationTimeout(loadModelsDevCatalog, 'models_dev_live_load', timeoutMs)),
-    Effect.catch(() => loadSnapshot),
-  );
+  return loadOpenCodeCache(env).pipe(Effect.catch(() => loadLiveModelMetadata(timeoutMs)));
 }

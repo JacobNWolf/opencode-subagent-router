@@ -1,3 +1,4 @@
+import type { Catalog } from '@opencode-ai/models';
 import { Agent } from '@opencode/plugin/effect';
 import type { Plugin as V2 } from '@opencode/plugin/effect';
 import { Cause, Duration, Effect, Exit, Match, Option, Schema, Stream } from 'effect';
@@ -16,7 +17,7 @@ import {
   ParentChoiceKind,
   sameModelRef,
 } from './instructions';
-import { loadModelMetadata } from './models-dev';
+import { loadLiveModelMetadata, loadModelMetadata } from './models-dev';
 import { resolveModelIdentity } from './routing/identity';
 import { formatModelRef, resolveFastDecision } from './routing/resolve-fast';
 import type { FastResolution, ModelRef, ResolutionDetails } from './routing/resolve-fast';
@@ -59,6 +60,7 @@ type Log = (level: 'debug' | 'info' | 'warn' | 'error', message: string, extra?:
 export type RouterDependencies = {
   readonly evaluate: typeof evaluateWithModel;
   readonly loadModelMetadata: typeof loadModelMetadata;
+  readonly loadLiveModelMetadata: typeof loadLiveModelMetadata;
   readonly createEmbedder: typeof createEmbedderHandle;
 };
 
@@ -66,6 +68,7 @@ function withDefaults(overrides: Partial<RouterDependencies>): RouterDependencie
   return {
     evaluate: overrides.evaluate ?? evaluateWithModel,
     loadModelMetadata: overrides.loadModelMetadata ?? loadModelMetadata,
+    loadLiveModelMetadata: overrides.loadLiveModelMetadata ?? loadLiveModelMetadata,
     createEmbedder: overrides.createEmbedder ?? createEmbedderHandle,
   };
 }
@@ -172,17 +175,43 @@ function makeRouter(
     ),
   );
 
-  const invalidate = Effect.all([invalidateCatalog, invalidateMetadata], { discard: true });
+  const [cachedLiveMetadata, invalidateLiveMetadata] = Effect.runSync(
+    Effect.cachedInvalidateWithTTL(
+      Effect.suspend(() => dependencies.loadLiveModelMetadata()),
+      Duration.minutes(5),
+    ),
+  );
+  const getLiveMetadata = cachedLiveMetadata.pipe(
+    Effect.catchCause((cause) =>
+      log('warn', 'live_model_metadata_load_failed', { error: Cause.pretty(cause) }).pipe(Effect.as(undefined)),
+    ),
+  );
+
+  const invalidate = Effect.all([invalidateCatalog, invalidateMetadata, invalidateLiveMetadata], { discard: true });
+
+  const resolveWith = (
+    parent: ModelRef,
+    catalog: ReadonlyArray<EnabledModel> | undefined,
+    modelsDev: Catalog | undefined,
+  ) => resolveFastDecision(parent, catalog ?? [], compact({ routes: options.routes, modelsDev }));
 
   const resolve = (parent: ModelRef) =>
     Effect.gen(function* () {
       const [catalog, modelsDev] = yield* Effect.all([getCatalog, getModelMetadata], { concurrency: 2 });
-      const resolution = resolveFastDecision(
-        parent,
-        catalog ?? [],
-        modelsDev === undefined ? { routes: options.routes } : { routes: options.routes, modelsDev },
-      );
-      return { catalog, modelsDev, resolution };
+      const resolution = resolveWith(parent, catalog, modelsDev);
+      if (resolution.details?.crossModel !== 'parent_unresolved') {
+        return { catalog, modelsDev, resolution };
+      }
+
+      // OpenCode's models.json cache is not refreshed reliably and can predate the parent model's release.
+      const live = yield* getLiveMetadata;
+      const retried = live === undefined ? undefined : resolveWith(parent, catalog, live);
+      if (retried === undefined || retried.details?.crossModel === 'parent_unresolved') {
+        return { catalog, modelsDev, resolution };
+      }
+
+      yield* log('debug', 'model_metadata_live_fallback', { parent, reason: retried.reason });
+      return { catalog, modelsDev: live, resolution: retried };
     });
 
   const route = (

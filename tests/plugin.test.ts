@@ -1,13 +1,16 @@
 import { describe, expect, test } from 'bun:test';
 
+import type { Model as ModelsDevModel } from '@opencode-ai/models';
 import { Model } from '@opencode/plugin/effect';
 import type { Plugin as V2 } from '@opencode/plugin/effect';
 import { Deferred, Effect, Queue, Stream } from 'effect';
+import { keyBy } from 'es-toolkit';
 
 import type { EvalResult } from '../src/evaluate';
 import plugin from '../src/index';
 import type { RouterHostContext } from '../src/index';
 import { INSTRUCTION_KEY } from '../src/instructions';
+import { catalogFromModelsJson } from '../src/models-dev';
 import type { CatalogModel } from '../src/runtime';
 import { cheapEval, opus, parentCaller, setupPlugin, sonnet } from './plugin-fixture';
 import type { CallerSession } from './plugin-fixture';
@@ -25,6 +28,40 @@ type TaskInput = {
 
 const hardEval: EvalResult = { ...cheapEval, choice: 'keep', kind: 'diagnosis' };
 const task = (overrides: TaskInput = {}): TaskInput => ({ agent: 'explore', prompt: 'find files', ...overrides });
+
+const anthropicModel = (
+  id: string,
+  name: string,
+  family: NonNullable<ModelsDevModel['family']>,
+  input: number,
+  output: number,
+): ModelsDevModel => ({
+  id,
+  name,
+  description: name,
+  family,
+  attachment: false,
+  reasoning: true,
+  tool_call: true,
+  release_date: '2026-10-01',
+  last_updated: '2026-10-01',
+  modalities: { input: ['text'], output: ['text'] },
+  open_weights: false,
+  cost: { input, output },
+  limit: { context: 1_000_000, output: 128_000 },
+});
+
+const anthropicCatalog = (models: ReadonlyArray<ModelsDevModel>) =>
+  catalogFromModelsJson({
+    anthropic: {
+      id: 'anthropic',
+      env: [],
+      npm: '@ai-sdk/anthropic',
+      name: 'Anthropic',
+      doc: 'https://example.test',
+      models: keyBy(models, (model) => model.id),
+    },
+  });
 
 describe('subagent routing', () => {
   test('exports the plugin definition', () => {
@@ -211,6 +248,36 @@ describe('subagent routing', () => {
     } finally {
       await fixture.close();
     }
+  });
+
+  test('retries with live metadata when the cached catalog predates the parent model', async () => {
+    const opusEntry = anthropicModel('claude-opus-5-5', 'Claude Opus 5.5', 'claude-opus', 4, 20);
+    const stale = anthropicCatalog([opusEntry]);
+    const live = anthropicCatalog([
+      opusEntry,
+      anthropicModel('claude-fable-5-2', 'Claude Fable 5.2', 'claude-fable', 10, 50),
+    ]);
+    const fable: CatalogModel = { ...opus, id: 'fable', modelID: 'fable', name: 'Fable 5.2' };
+    const caller = { model: { providerID: 'claude-agent', id: 'fable', variant: 'high' } };
+
+    const offline = await setupPlugin({ caller, models: [fable, opus], loadMetadata: () => Effect.succeed(stale) });
+    expect((await offline.run('subagent', task())).model).toBe('claude-agent/fable#low');
+    expect(offline.logs).toContain('live_model_metadata_load_failed');
+
+    let liveLoads = 0;
+    const fixture = await setupPlugin({
+      caller,
+      models: [fable, opus],
+      loadMetadata: () => Effect.succeed(stale),
+      loadLiveMetadata: () => {
+        liveLoads += 1;
+        return Effect.succeed(live);
+      },
+    });
+    expect((await fixture.run('subagent', task())).model).toBe('claude-agent/opus#low');
+    expect((await fixture.run('subagent', task())).model).toBe('claude-agent/opus#low');
+    expect(fixture.logs).toContain('model_metadata_live_fallback');
+    expect(liveLoads).toBe(1);
   });
 
   test('logs when the event stream fails', async () => {
