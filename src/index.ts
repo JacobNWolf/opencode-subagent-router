@@ -178,7 +178,7 @@ function makeRouter(
   const [cachedLiveMetadata, invalidateLiveMetadata] = Effect.runSync(
     Effect.cachedInvalidateWithTTL(
       Effect.suspend(() => dependencies.loadLiveModelMetadata()),
-      (exit) => (Exit.isSuccess(exit) ? Duration.infinity : Duration.minutes(5)),
+      Duration.minutes(5),
     ),
   );
   const getLiveMetadata = cachedLiveMetadata.pipe(
