@@ -27,7 +27,7 @@ import type { CatalogModel, RouterOptions } from './runtime';
 import { isT3DelegateTool, readT3Delegation } from './t3';
 import { defaultTelemetryDbPath } from './telemetry/db';
 import type { ChosenTier, DecisionSource } from './telemetry/db';
-import { noopTelemetryTracker, openTelemetryTracker } from './telemetry/tracker';
+import { noopTelemetryTracker, openTelemetryTracker, toInterruptReason } from './telemetry/tracker';
 import type { EscalationMatch } from './telemetry/tracker';
 import { createEmbedderHandle, stepUpTarget } from './telemetry/vectors';
 
@@ -123,6 +123,7 @@ const decodeChildSessionEvent = Schema.decodeUnknownOption(
     type: Schema.Literals(['session.step.ended', 'session.tool.failed', 'session.execution.interrupted']),
     data: Schema.Struct({
       sessionID: Schema.String,
+      reason: Schema.optionalKey(Schema.String),
     }),
   }),
 );
@@ -518,6 +519,7 @@ export function attachRouter(
             return tracker.recordChildEvent({
               type: childEvent.type,
               childSession: childEvent.data.sessionID,
+              reason: toInterruptReason(childEvent.data.reason),
             });
           }
 

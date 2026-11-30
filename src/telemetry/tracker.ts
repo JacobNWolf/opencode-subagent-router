@@ -28,16 +28,23 @@ const WRITE_QUEUE_CAPACITY = 256;
 const PROMPT_PREVIEW_LIMIT = 200;
 const WORD_SPLIT = regex.as<string>(String.raw`[^a-z0-9]+`);
 
+const INTERRUPT_REASONS = ['user', 'shutdown', 'superseded', 'inactivity'] as const;
+export type InterruptReason = (typeof INTERRUPT_REASONS)[number];
+
+// Unknown host reasons must not turn a change of mind into a model failure.
+export const toInterruptReason = (reason: string | undefined): InterruptReason =>
+  INTERRUPT_REASONS.find((known) => known === reason) ?? 'user';
+
 export type ChildSessionCounters = {
   readonly childSteps: number;
   readonly toolErrors: number;
-  readonly interrupted: boolean;
+  readonly interruptReason: InterruptReason | undefined;
 };
 
 export const emptyChildCounters: ChildSessionCounters = {
   childSteps: 0,
   toolErrors: 0,
-  interrupted: false,
+  interruptReason: undefined,
 };
 
 export type RunState =
@@ -85,19 +92,24 @@ export const emptyTrackerStore: TrackerStore = {
 export type ChildSessionEvent =
   | { readonly type: 'session.step.ended'; readonly childSession: string }
   | { readonly type: 'session.tool.failed'; readonly childSession: string }
-  | { readonly type: 'session.execution.interrupted'; readonly childSession: string };
+  | {
+      readonly type: 'session.execution.interrupted';
+      readonly childSession: string;
+      readonly reason: InterruptReason;
+    };
 
 export const applyChildEvent = (counters: ChildSessionCounters, event: ChildSessionEvent): ChildSessionCounters =>
   Match.value(event).pipe(
     Match.discriminatorsExhaustive('type')({
       'session.step.ended': () => ({ ...counters, childSteps: counters.childSteps + 1 }),
       'session.tool.failed': () => ({ ...counters, toolErrors: counters.toolErrors + 1 }),
-      'session.execution.interrupted': () => ({ ...counters, interrupted: true }),
+      'session.execution.interrupted': ({ reason }) => ({ ...counters, interruptReason: reason }),
     }),
   );
 
 export const classifyOutcome = Match.type<{
   readonly status: RunStatus;
+  readonly interruptReason?: InterruptReason | undefined;
   readonly chosenTier: ChosenTier;
   readonly childSteps: number;
   readonly toolErrors: number;
@@ -105,11 +117,13 @@ export const classifyOutcome = Match.type<{
 }>().pipe(
   Match.withReturnType<Outcome>(),
   Match.when({ status: 'error' }, () => 'error'),
-  Match.when({ status: 'interrupted' }, () => 'interrupted'),
+  Match.when({ status: 'interrupted', interruptReason: Match.is('shutdown', 'superseded') }, () => 'cancelled'),
+  Match.when({ status: 'interrupted', interruptReason: 'inactivity' }, () => 'interrupted'),
   Match.when(
     (run) => run.toolErrors >= 3 || (run.chosenTier === 'lookup' && run.childSteps >= 12),
     () => 'thrash',
   ),
+  Match.when({ status: 'interrupted' }, () => 'abandoned'),
   Match.when({ parentRetried: true }, () => 'retried'),
   Match.orElse(() => 'ok'),
 );
@@ -377,11 +391,12 @@ export function settleRunInStore(
   const childSession = input.childSession ?? (current.phase === 'running' ? current.childSession : null);
   const counters =
     childSession === null ? emptyChildCounters : (store.childCounters.get(childSession) ?? emptyChildCounters);
-  const { childSteps, toolErrors, interrupted } = counters;
-  const status: RunStatus = input.status === 'error' ? 'error' : interrupted ? 'interrupted' : 'completed';
+  const { childSteps, toolErrors, interruptReason } = counters;
+  const status: RunStatus = interruptReason && input.status !== 'error' ? 'interrupted' : input.status;
   const durationMs = Math.max(0, Math.round(now - current.startedAt));
   const outcome = classifyOutcome({
     status,
+    interruptReason,
     chosenTier: current.chosenTier,
     childSteps,
     toolErrors,

@@ -46,4 +46,9 @@ export const telemetryMigrations = Migrator.fromRecord({
     yield* sql`CREATE INDEX IF NOT EXISTS idx_vectors_lookup ON prompt_vectors(model_name, canonical_model)`;
     yield* sql`CREATE INDEX IF NOT EXISTS idx_vectors_qualified ON prompt_vectors(model_name, qualified_model)`;
   }),
+  // Earlier versions recorded every interrupt as a failure without its reason, so only re-asked ones are kept.
+  '0003_reclassify_unattributed_interrupts': Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    yield* sql`UPDATE routing_runs SET outcome = 'abandoned' WHERE outcome = 'interrupted' AND parent_retried = 0`;
+  }),
 });

@@ -41,7 +41,15 @@ export type DecisionSource = typeof DecisionSourceSchema.Type;
 export const RunStatusSchema = Schema.Literals(['completed', 'error', 'interrupted']);
 export type RunStatus = typeof RunStatusSchema.Type;
 
-export const OutcomeSchema = Schema.Literals(['ok', 'thrash', 'error', 'interrupted', 'retried']);
+export const OutcomeSchema = Schema.Literals([
+  'ok',
+  'thrash',
+  'error',
+  'interrupted',
+  'retried',
+  'cancelled',
+  'abandoned',
+]);
 export type Outcome = typeof OutcomeSchema.Type;
 
 export const RoutingRunInsertSchema = Schema.Struct({
@@ -139,7 +147,11 @@ export const telemetryRepo = Effect.gen(function* () {
     execute: ({ id }) => sql`
       UPDATE routing_runs
       SET parent_retried = 1,
-          outcome = CASE WHEN outcome IN ('error', 'interrupted', 'thrash') THEN outcome ELSE 'retried' END
+          outcome = CASE
+            WHEN outcome = 'abandoned' THEN 'interrupted'
+            WHEN outcome IN ('error', 'interrupted', 'thrash', 'cancelled') THEN outcome
+            ELSE 'retried'
+          END
       WHERE id = ${id}
     `,
   });
@@ -183,7 +195,7 @@ export const telemetryRepo = Effect.gen(function* () {
           )
         )
         AND rr.agent IS ${req.agent}
-        AND rr.outcome IS NOT NULL
+        AND rr.outcome NOT IN ('cancelled', 'abandoned')
       ORDER BY rr.created_at DESC
       LIMIT ${req.limit}
     `,
