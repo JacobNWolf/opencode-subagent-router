@@ -23,7 +23,7 @@ import { isPlainObject } from 'es-toolkit';
 import { parseStrict } from 'jsonc-morph';
 
 const PACKAGE = '@jacobwolf/opencode-subagent-router';
-const opencodeVersion = regex(String.raw`^v?([12])[.]\d+[.]\d+(?:[-+][\w.-]+)?$`);
+const opencodeVersion = regex(String.raw`^(?:opencode\s+)?v?(\d+)[.]\d+[.]\d+(?:[-+][\w.-]+)?$`, 'i');
 const V1_UPGRADE_MESSAGE = 'OpenCode V1 is unsupported. Upgrade to OpenCode v0.5.0 or later.';
 const HELP = `Usage: npx ${PACKAGE} [install] [options]
 
@@ -66,7 +66,12 @@ function detectMajorVersion() {
     throw new Error('Cannot detect OpenCode. Install it first, or pass --opencode-version 2.');
   }
 
-  return opencodeVersion.exec(version)?.[1];
+  const major = opencodeVersion.exec(version)?.[1];
+  if (major === undefined) {
+    throw new Error(`Cannot parse OpenCode version from ${JSON.stringify(version)}; pass --opencode-version 2.`);
+  }
+
+  return major;
 }
 
 function configPath(values) {
@@ -172,7 +177,7 @@ function install() {
     throw new Error(V1_UPGRADE_MESSAGE);
   }
   if (major !== '2') {
-    throw new Error('Supported OpenCode version: 2.');
+    throw new Error(`Unsupported OpenCode version: ${major}. Supported OpenCode version: 2.`);
   }
 
   const key = 'plugins';

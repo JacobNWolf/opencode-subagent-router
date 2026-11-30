@@ -161,11 +161,20 @@ test('global install respects XDG_CONFIG_HOME when OPENCODE_CONFIG is unset', ()
   expect(JSON.parse(readFileSync(join(directory, 'opencode', 'opencode.json'), 'utf8')).plugins).toEqual([packageName]);
 });
 
-for (const [version, key] of [
-  ['1.18.31', undefined],
-  ['v2.2.6-beta.1', 'plugins'],
-  ['3.0.0', undefined],
-  ['unrecognized', undefined],
+for (const [version, error] of [
+  ['2.4.1', undefined],
+  ['v2.2.6-beta.1', undefined],
+  ['opencode v2.4.1', undefined],
+  ['opencode 2.4.1', undefined],
+  ['OpenCode V2.4.1+build.7', undefined],
+  [' \topencode v2.4.1\n', undefined],
+  ['1.18.31', 'OpenCode V1 is unsupported'],
+  ['opencode v1.18.31', 'OpenCode V1 is unsupported'],
+  ['3.0.0', 'Unsupported OpenCode version: 3.'],
+  ['opencode v3.0.0', 'Unsupported OpenCode version: 3.'],
+  ['unrecognized', 'Cannot parse OpenCode version from "unrecognized"; pass --opencode-version 2.'],
+  ['other v2.4.1', 'Cannot parse OpenCode version from "other v2.4.1"; pass --opencode-version 2.'],
+  ['', 'Cannot parse OpenCode version from ""; pass --opencode-version 2.'],
 ] as const) {
   test(`detects version from the OpenCode executable: ${version}`, () => {
     const { config, directory, runWithEnv } = setup();
@@ -176,16 +185,26 @@ for (const [version, key] of [
       mode: 0o755,
     });
 
-    const result = runWithEnv({ PATH: `${bin}:${process.env.PATH}` }, 'install');
+    const env = { PATH: `${bin}:${process.env.PATH}` };
+    const preview = runWithEnv(env, 'install', '--dry-run');
+    expect(readdirSync(directory)).toEqual(['bin']);
 
-    if (!key) {
+    const result = runWithEnv(env, 'install');
+
+    if (error) {
+      expect(preview.status).toBe(1);
+      expect(preview.stderr).toContain(error);
       expect(result.status).toBe(1);
+      expect(result.stderr).toContain(error);
       expect(readdirSync(directory)).toEqual(['bin']);
       return;
     }
 
+    expect(preview.status).toBe(0);
+    expect(preview.stdout).toContain('Would configure OpenCode V2');
+    expect(preview.stdout).toContain(packageName);
     expect(result.status).toBe(0);
-    expect(JSON.parse(readFileSync(config, 'utf8'))[key]).toEqual([packageName]);
+    expect(JSON.parse(readFileSync(config, 'utf8')).plugins).toEqual([packageName]);
   });
 }
 
