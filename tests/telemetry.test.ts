@@ -141,7 +141,7 @@ describe('telemetry db', () => {
     ]);
   });
 
-  test('markRetried sets parent_retried = 1 while preserving error, interrupted, and thrash outcomes', async () => {
+  test('markRetried preserves failure and cancelled outcomes and confirms abandoned runs as interrupted', async () => {
     const rows = await Effect.runPromise(
       Effect.gen(function* () {
         const repo = yield* makeTelemetryRepo;
@@ -152,6 +152,8 @@ describe('telemetry db', () => {
           ['run_int', 'interrupted', 'interrupted'],
           ['run_thrash', 'completed', 'thrash'],
           ['run_ok', 'completed', 'ok'],
+          ['run_abandoned', 'interrupted', 'abandoned'],
+          ['run_cancelled', 'interrupted', 'cancelled'],
         ] as const) {
           yield* repo.insertRun({
             id,
@@ -189,11 +191,99 @@ describe('telemetry db', () => {
     );
 
     expect(rows).toEqual([
+      { id: 'run_abandoned', parent_retried: 1, outcome: 'interrupted' },
+      { id: 'run_cancelled', parent_retried: 1, outcome: 'cancelled' },
       { id: 'run_err', parent_retried: 1, outcome: 'error' },
       { id: 'run_int', parent_retried: 1, outcome: 'interrupted' },
       { id: 'run_ok', parent_retried: 1, outcome: 'retried' },
       { id: 'run_thrash', parent_retried: 1, outcome: 'thrash' },
     ]);
+  });
+
+  test('migration 0003 reclassifies unretried legacy interrupts as abandoned', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'subagent-router-migrate-'));
+    const dbPath = join(dir, 'runs.db');
+    try {
+      await Effect.runPromise(Effect.void.pipe(Effect.provide(makeTelemetryLayer(dbPath))));
+      const db = new Database(dbPath);
+      db.run(`INSERT INTO routing_runs (
+        id, created_at, parent_session, transport, parent_model, chosen_model, chosen_tier,
+        decision_source, prompt_hash, prompt_preview, prompt_chars, status, parent_retried, outcome
+      ) VALUES
+        ('legacy_unretried', 1, 'ses', 'native', 'p', 'c', 'lookup', 'parent', 'h', 'x', 1, 'interrupted', 0, 'interrupted'),
+        ('legacy_retried', 1, 'ses', 'native', 'p', 'c', 'lookup', 'parent', 'h', 'x', 1, 'interrupted', 1, 'interrupted')`);
+      db.run('DELETE FROM effect_sql_migrations WHERE migration_id = 3');
+      db.close();
+
+      await Effect.runPromise(Effect.void.pipe(Effect.provide(makeTelemetryLayer(dbPath))));
+
+      expect(readRuns(dbPath).map(({ id, outcome }) => ({ id, outcome }))).toEqual([
+        { id: 'legacy_retried', outcome: 'interrupted' },
+        { id: 'legacy_unretried', outcome: 'abandoned' },
+      ]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('findSettledVectors excludes cancelled and abandoned runs from escalation history', async () => {
+    const outcomes = await Effect.runPromise(
+      Effect.gen(function* () {
+        const repo = yield* makeTelemetryRepo;
+        for (const [outcome, status] of [
+          ['error', 'error'],
+          ['cancelled', 'interrupted'],
+          ['abandoned', 'interrupted'],
+          ['ok', 'completed'],
+        ] as const) {
+          yield* repo.insertRun({
+            id: outcome,
+            createdAt: 1000,
+            parentSession: 'ses_root',
+            transport: 'native',
+            agent: 'explore',
+            parentModel: 'p',
+            chosenModel: 'c',
+            chosenTier: 'lookup',
+            decisionSource: 'parent',
+            promptHash: hashPrompt(outcome),
+            promptPreview: outcome,
+            promptChars: outcome.length,
+          });
+          yield* repo.settleRun({
+            id: outcome,
+            childSession: null,
+            status,
+            durationMs: 1,
+            childSteps: 1,
+            toolErrors: 0,
+            parentRetried: 0,
+            outcome,
+          });
+          yield* repo.insertVector({
+            runId: outcome,
+            modelName: 'm',
+            canonicalModel: 'c',
+            qualifiedModel: 'c',
+            canonicalResolved: 1,
+            dims: 1,
+            vec: new Uint8Array(4),
+          });
+        }
+        const rows = yield* repo.findSettledVectors({
+          modelName: 'm',
+          dims: 1,
+          canonicalModel: 'c',
+          qualifiedModel: null,
+          canonicalResolved: 1,
+          agent: 'explore',
+          limit: 10,
+        });
+        return rows.map((row) => row.outcome).toSorted();
+      }).pipe(Effect.provide(makeTelemetryLayer(':memory:'))),
+    );
+
+    expect(outcomes).toEqual(['error', 'ok']);
   });
 });
 
@@ -202,15 +292,26 @@ describe('telemetry tracker reducer', () => {
     expect(
       classifyOutcome({ status: 'error', chosenTier: 'lookup', childSteps: 0, toolErrors: 0, parentRetried: false }),
     ).toBe('error');
-    expect(
-      classifyOutcome({
-        status: 'interrupted',
-        chosenTier: 'lookup',
-        childSteps: 2,
-        toolErrors: 0,
-        parentRetried: false,
-      }),
-    ).toBe('interrupted');
+    for (const [interruptReason, childSteps, toolErrors, expected] of [
+      ['inactivity', 2, 0, 'interrupted'],
+      ['shutdown', 2, 3, 'cancelled'],
+      ['superseded', 2, 0, 'cancelled'],
+      ['user', 2, 0, 'abandoned'],
+      [undefined, 2, 0, 'abandoned'],
+      ['user', 2, 3, 'thrash'],
+      ['user', 12, 0, 'thrash'],
+    ] as const) {
+      expect(
+        classifyOutcome({
+          status: 'interrupted',
+          interruptReason,
+          chosenTier: 'lookup',
+          childSteps,
+          toolErrors,
+          parentRetried: false,
+        }),
+      ).toBe(expected);
+    }
     expect(
       classifyOutcome({ status: 'completed', chosenTier: 'lookup', childSteps: 2, toolErrors: 0, parentRetried: true }),
     ).toBe('retried');
@@ -432,8 +533,9 @@ describe('telemetry tracker reducer', () => {
     const interrupted = applyChildEventInStore(tracked, {
       type: 'session.execution.interrupted',
       childSession: 'ses_child',
+      reason: 'inactivity',
     });
-    expect(interrupted.childCounters.get('ses_child')?.interrupted).toBe(true);
+    expect(interrupted.childCounters.get('ses_child')?.interruptReason).toBe('inactivity');
 
     const forgotten = forgetChildSessionInStore(interrupted, 'ses_child');
     expect(forgotten.childCounters.has('ses_child')).toBe(false);
@@ -662,6 +764,66 @@ describe('plugin telemetry integration', () => {
         status: 'error',
         child_steps: 1,
         outcome: 'error',
+      });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('classifies child interrupts by reason and confirms user interrupts only when re-asked', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'subagent-router-interrupts-'));
+    const dbPath = join(dir, 'runs.db');
+    const eventQueue = Effect.runSync(Queue.unbounded<unknown>());
+    const offer = (event: unknown) => Effect.runPromise(Queue.offer(eventQueue, event));
+
+    try {
+      const fixture = await setupPlugin({
+        models: [opus, sonnet],
+        events: Stream.fromQueue(eventQueue),
+        options: { telemetry: true, telemetryPath: dbPath },
+      });
+
+      const interruptedRun = async (id: string, prompt: string, reason?: string) => {
+        const childSession = `ses_${id}`;
+        await fixture.run('subagent', { agent: 'explore', prompt }, 'ses_root', id);
+        await offer({ type: 'session.created', data: { sessionID: childSession, parentID: 'ses_root' } });
+        await offer({
+          type: 'session.execution.interrupted',
+          data: reason === undefined ? { sessionID: childSession } : { sessionID: childSession, reason },
+        });
+        await Bun.sleep(15);
+        await fixture.after({
+          id,
+          tool: 'subagent',
+          sessionID: 'ses_root',
+          status: 'completed',
+          result: { metadata: { sessionID: childSession } },
+        });
+      };
+
+      await interruptedRun('call_stalled', 'summarize changelog entries', 'inactivity');
+      await interruptedRun('call_shutdown', 'count typescript exports', 'shutdown');
+      await interruptedRun('call_changed_mind', 'list docker volumes', 'user');
+      await interruptedRun('call_legacy_host', 'describe vector schema');
+      await interruptedRun('call_future_host', 'inspect snapshot payload', 'future_reason');
+      await interruptedRun('call_stuck', 'locate websocket reconnect handler', 'user');
+      await fixture.run(
+        'subagent',
+        { agent: 'explore', prompt: 'locate websocket reconnect handler again' },
+        'ses_root',
+        'call_reask',
+      );
+
+      await fixture.close();
+
+      const outcomes = Object.fromEntries(readRuns(dbPath).map((row) => [row.id, [row.status, row.outcome]]));
+      expect(outcomes).toMatchObject({
+        call_stalled: ['interrupted', 'interrupted'],
+        call_shutdown: ['interrupted', 'cancelled'],
+        call_changed_mind: ['interrupted', 'abandoned'],
+        call_legacy_host: ['interrupted', 'abandoned'],
+        call_future_host: ['interrupted', 'abandoned'],
+        call_stuck: ['interrupted', 'interrupted'],
       });
     } finally {
       rmSync(dir, { recursive: true, force: true });

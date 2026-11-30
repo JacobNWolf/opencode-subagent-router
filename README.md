@@ -12,7 +12,7 @@ This plugin solves both problems without a third-party router or extra API keys:
 
 1. In each root session, the plugin builds a capability-labeled downgrade ladder from your enabled OpenCode models. It writes that ladder to the session with OpenCode V2's keyed `session.instructions` API so the parent model can select a cheaper rung directly at zero added latency.
 2. If the parent model omits `model`, a stateless fallback evaluator runs on the cheapest rung through OpenCode's native `experimental.generate.text` API.
-3. The plugin records each routing decision and post-execution outcome (`ok`, `thrash`, `error`, `interrupted`, `retried`) in a local SQLite database.
+3. The plugin records each routing decision and post-execution outcome (`ok`, `thrash`, `error`, `interrupted`, `retried`, `cancelled`, `abandoned`) in a local SQLite database.
 4. When vector escalation is enabled, the plugin embeds each prompt locally in pure TypeScript. If a cheap model has failed on similar past tasks for the same agent, the plugin steps the request up one rung or back to the parent model.
 
 The plugin never upgrades above the parent model, never overrides an explicit valid model or variant outside the ladder, and never routes nested subagents. If a timeout or provider error occurs, the plugin fails open to the parent model; if a Model2Vec download fails, the vector check is disabled and ordinary routing continues without vector escalation.
@@ -62,6 +62,16 @@ The escalation guard only steps up. It never uses vectors to downgrade a task, s
 - At least 2 settled runs exist for the same `agent`, canonical model, and `#variant`.
 - Those runs have cosine similarity `>= 0.85` to the current prompt.
 - At least 50% of those matching runs ended with a confirmed failure outcome (`thrash`, `error`, or `interrupted`).
+
+Interrupts count as failures only when they show the model struggled. OpenCode reports why a child session was interrupted, and the router classifies each reason:
+
+| Interrupt reason         | Outcome       | Counts toward escalation?                                       |
+| ------------------------ | ------------- | --------------------------------------------------------------- |
+| `inactivity`             | `interrupted` | Yes: the model stalled.                                         |
+| `shutdown`, `superseded` | `cancelled`   | No: excluded from history.                                      |
+| `user` (or no reason)    | `abandoned`   | Only if the parent re-issues a similar prompt within 2 minutes. |
+
+A user interrupt after the run already thrashed (3+ tool errors, or 12+ steps on a lookup task) records `thrash`. If the parent re-asks a similar task after a user interrupt, the user still wanted the work, so the run becomes `interrupted`. Otherwise the router treats it as a change of mind and excludes it from escalation.
 
 The plugin normalizes each model to its canonical identity while preserving `#variant`, so history transfers across providers. For example, `openrouter/openai/gpt-6-luna#low` matches `openai/gpt-6-luna#low`. Likewise, `claude-agent/haiku#low`, `openrouter/anthropic/claude-haiku-4.5#low`, and `anthropic/claude-haiku-4-5#low` share the same history.
 
