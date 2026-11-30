@@ -1,5 +1,15 @@
 # @jacobwolf/opencode-subagent-router
 
+## 0.7.0
+
+### Minor Changes
+
+- 7998d1c: Classify interrupted subagent runs by OpenCode's interrupt reason so a user changing their mind no longer counts as a model failure. Only `inactivity` interrupts, and user interrupts followed by a similar re-asked task, now count toward vector escalation. Shutdown and superseded runs record `cancelled`, other user interrupts record `abandoned`, and existing unretried `interrupted` history is reclassified as `abandoned`.
+
+### Patch Changes
+
+- 99f8634: Accept the `opencode` prefix in CLI version output during installation and dry runs. Report unparseable output with explicit override guidance separately from unsupported OpenCode versions.
+
 ## 0.6.1
 
 ### Patch Changes
