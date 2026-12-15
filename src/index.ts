@@ -146,6 +146,26 @@ function extractChildSession(metadata: unknown): string | undefined {
   return compactArray([parsed.sessionID, parsed.sessionId, parsed.childSessionID, parsed.childSessionId]).at(0);
 }
 
+function shouldRetryWithLiveMetadata(resolution: FastResolution): boolean {
+  if (resolution.reason === 'same_generation_cheaper') {
+    return false;
+  }
+  const reason = resolution.details?.crossModel;
+  return (
+    reason === 'parent_unresolved' ||
+    reason === 'no_eligible_candidate' ||
+    reason === 'no_unique_cheapest' ||
+    reason === 'incomparable_candidates'
+  );
+}
+
+function acceptsLiveRetry(original: FastResolution, retried: FastResolution): boolean {
+  if (retried.details?.crossModel === 'parent_unresolved') {
+    return false;
+  }
+  return original.details?.crossModel === 'parent_unresolved' || retried.reason === 'same_generation_cheaper';
+}
+
 function makeRouter(
   dependencies: RouterDependencies,
   options: RouterOptions,
@@ -200,14 +220,14 @@ function makeRouter(
     Effect.gen(function* () {
       const [catalog, modelsDev] = yield* Effect.all([getCatalog, getModelMetadata], { concurrency: 2 });
       const resolution = resolveWith(parent, catalog, modelsDev);
-      if (resolution.details?.crossModel !== 'parent_unresolved') {
+      if (!shouldRetryWithLiveMetadata(resolution)) {
         return { catalog, modelsDev, resolution };
       }
 
-      // OpenCode's models.json cache is not refreshed reliably and can predate the parent model's release.
+      // OpenCode's models.json cache is not refreshed reliably and can predate the parent or a cheaper sibling.
       const live = yield* getLiveMetadata;
       const retried = live === undefined ? undefined : resolveWith(parent, catalog, live);
-      if (retried === undefined || retried.details?.crossModel === 'parent_unresolved') {
+      if (retried === undefined || !acceptsLiveRetry(resolution, retried)) {
         return { catalog, modelsDev, resolution };
       }
 
@@ -665,6 +685,7 @@ export function attachRouter(
           case ParentChoiceKind.downgraded: {
             const chosenModel = formatModelRef(choice.rung.ref);
             const chosenIdentity = identityOf(choice.rung.ref);
+            const chosenIndex = resolution.ladder.indexOf(choice.rung);
             const escalation = yield* tracker.checkEscalation({
               chosenModel: chosenIdentity.canonical,
               qualifiedModel: chosenIdentity.qualified,
@@ -673,11 +694,20 @@ export function attachRouter(
               prompt: task.prompt,
             });
             if (escalation) {
-              const chosenIndex = resolution.ladder.indexOf(choice.rung);
               yield* applyEscalation(chosenIndex, chosenModel, true, escalation);
               return;
             }
-            yield* hostLog('info', 'parent_downgraded', { parent, fast: choice.rung.ref, incoming: rawModel });
+            yield* hostLog('info', 'parent_downgraded', {
+              parent,
+              fast: choice.rung.ref,
+              incoming: rawModel,
+              routing: {
+                reason: resolution.reason,
+                rungs: resolution.rungs,
+                rung: chosenIndex,
+                ...resolution.details,
+              },
+            });
             yield* recordRun(choice.rung.ref, choice.rung.tier, 'parent');
             return;
           }

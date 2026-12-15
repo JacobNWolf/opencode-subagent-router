@@ -63,6 +63,50 @@ const anthropicCatalog = (models: ReadonlyArray<ModelsDevModel>) =>
     },
   });
 
+type GatewayModelsDevModel = ModelsDevModel & { readonly canonical_model_id?: string };
+
+const geminiModelDev = (name: string, input: number, output: number, releaseDate: string): GatewayModelsDevModel => ({
+  id: `google/gemini-4-${name}`,
+  name: `Gemini 4 ${name[0]?.toUpperCase()}${name.slice(1)}`,
+  description: name,
+  family: 'gemini',
+  attachment: false,
+  reasoning: true,
+  tool_call: true,
+  release_date: releaseDate,
+  last_updated: releaseDate,
+  modalities: { input: ['text', 'image', 'video', 'audio', 'pdf'], output: ['text'] },
+  open_weights: false,
+  cost: { input, output },
+  limit: { context: 1_048_576, output: 65_536 },
+  canonical_model_id: `google/gemini-4-${name}`,
+});
+
+const openrouterCatalog = (models: ReadonlyArray<GatewayModelsDevModel>) =>
+  catalogFromModelsJson({
+    openrouter: {
+      id: 'openrouter',
+      env: [],
+      npm: '@ai-sdk/openrouter',
+      name: 'OpenRouter',
+      doc: 'https://example.test',
+      models: keyBy(models, (model) => model.id),
+    },
+  });
+
+const geminiModel = (name: string, input: number, output: number, released: string): CatalogModel => ({
+  id: `google/gemini-4-${name}`,
+  modelID: `google/gemini-4-${name}`,
+  providerID: 'openrouter',
+  name: `Gemini 4 ${name[0]?.toUpperCase()}${name.slice(1)}`,
+  family: 'gemini',
+  capabilities: { tools: true, input: ['text', 'image', 'video', 'audio', 'pdf'], output: ['text'] },
+  limit: { context: 1_048_576, output: 65_536 },
+  cost: [{ input, output }],
+  time: { released: Date.parse(released) },
+  variants: [{ id: 'low' }, { id: 'high' }],
+});
+
 describe('subagent routing', () => {
   test('exports the plugin definition', () => {
     expect(hostContextCompatible).toBeTrue();
@@ -264,6 +308,15 @@ describe('subagent routing', () => {
     expect((await offline.run('subagent', task())).model).toBe('claude-agent/fable#low');
     expect(offline.logs).toContain('live_model_metadata_load_failed');
 
+    const stillStale = await setupPlugin({
+      caller,
+      models: [fable, opus],
+      loadMetadata: () => Effect.succeed(stale),
+      loadLiveMetadata: () => Effect.succeed(stale),
+    });
+    expect((await stillStale.run('subagent', task())).model).toBe('claude-agent/fable#low');
+    expect(stillStale.logs).not.toContain('model_metadata_live_fallback');
+
     let liveLoads = 0;
     const fixture = await setupPlugin({
       caller,
@@ -276,6 +329,36 @@ describe('subagent routing', () => {
     });
     expect((await fixture.run('subagent', task())).model).toBe('claude-agent/opus#low');
     expect((await fixture.run('subagent', task())).model).toBe('claude-agent/opus#low');
+    expect(fixture.logs).toContain('model_metadata_live_fallback');
+    expect(liveLoads).toBe(1);
+  });
+
+  test('retries with live metadata when the cached catalog lacks a cheaper Gemini model', async () => {
+    const neonEntry = geminiModelDev('neon', 3, 15, '2026-11-18');
+    const hydrogenEntry = geminiModelDev('hydrogen', 1.5, 7.5, '2026-11-12');
+    const stale = openrouterCatalog([neonEntry]);
+    const live = openrouterCatalog([neonEntry, hydrogenEntry]);
+    const caller = { model: { providerID: 'openrouter', id: 'google/gemini-4-neon', variant: 'high' } };
+    const models = [geminiModel('neon', 3, 15, '2026-11-18'), geminiModel('hydrogen', 1.5, 7.5, '2026-11-12')];
+
+    const fresh = await setupPlugin({ caller, models, loadMetadata: () => Effect.succeed(live) });
+    expect((await fresh.run('subagent', task())).model).toBe('openrouter/google/gemini-4-hydrogen#low');
+
+    const offline = await setupPlugin({ caller, models, loadMetadata: () => Effect.succeed(stale) });
+    expect((await offline.run('subagent', task())).model).toBe('openrouter/google/gemini-4-neon#low');
+    expect(offline.logs).toContain('live_model_metadata_load_failed');
+
+    let liveLoads = 0;
+    const fixture = await setupPlugin({
+      caller,
+      models,
+      loadMetadata: () => Effect.succeed(stale),
+      loadLiveMetadata: () => {
+        liveLoads += 1;
+        return Effect.succeed(live);
+      },
+    });
+    expect((await fixture.run('subagent', task())).model).toBe('openrouter/google/gemini-4-hydrogen#low');
     expect(fixture.logs).toContain('model_metadata_live_fallback');
     expect(liveLoads).toBe(1);
   });

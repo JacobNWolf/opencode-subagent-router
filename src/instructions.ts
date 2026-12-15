@@ -7,9 +7,11 @@ export const INSTRUCTION_KEY = 'subagent-router';
 const WHITESPACE = regex.as<string>(String.raw`\s`);
 
 const TIER_GUIDANCE: Record<LadderRung['tier'], string> = {
-  lookup: 'file search, grep, listing, summarizing/quoting code, simple mechanical renames',
-  bounded: 'scoped edits, writing tests, code review, bounded single-module implementation',
-  focused: 'multi-file implementation or tracing in a known area (same model, lower reasoning effort)',
+  lookup: 'file search, grep, listing, short read-only lookup, summarizing/quoting code, simple mechanical renames',
+  bounded:
+    'read-only research across files or repositories, scoped edits, writing tests, code review, bounded single-module implementation',
+  focused:
+    'multi-file implementation or detailed tracing that needs editing context (same model, lower reasoning effort)',
 };
 
 export function buildRoutingInstruction(parent: ModelRef, ladder: ReadonlyArray<LadderRung>): string {
@@ -18,6 +20,7 @@ export function buildRoutingInstruction(parent: ModelRef, ladder: ReadonlyArray<
     'Subagent model routing: When invoking `subagent` (pass `model`) or `delegate_task` (pass `target.model` and `target.options: [{ id: "variant", value }]`), explicitly choose the cheapest tier that fits the task:',
     ...ladder.map((rung) => `- \`${rung.label}\` (${rung.tier}): ${TIER_GUIDANCE[rung.tier]}.`),
     `- \`${parentSpec}\` (parent): architecture, cross-system design, subtle debugging/race conditions, or when uncertain.`,
+    'Prefer a cheaper rung over `focused` for read-only research.',
     'Never pick a model outside this list unless the user explicitly requested it. Always specify the model (including the parent model for hard work).',
   ];
   return lines.join('\n');
