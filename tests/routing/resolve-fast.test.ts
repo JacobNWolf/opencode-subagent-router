@@ -1182,6 +1182,61 @@ describe('resolveFast', () => {
     ]);
   });
 
+  test('builds the openrouter Gemini 4 ladder from canonical models.dev metadata', () => {
+    const gemini = [
+      ['gemini-4-neon', 'gemini', 3, 15, '2026-11-18', 65_536],
+      ['gemini-4-hydrogen', 'gemini', 1.5, 7.5, '2026-11-12', 65_536],
+      ['gemini-4-carbon', 'gemini', 2, 10, '2026-11-10', 32_768],
+      ['gemini-4-argon', 'gemini', 2, 10, '2026-10-13', 65_536],
+    ] as const;
+
+    const enabled = gemini.map(([id, family, input, output, releaseDate, maxOut]) =>
+      enabledModel('openrouter', `google/${id}`, baseSchedule(input, output), {
+        family,
+        releaseDate,
+        limits: { context: 1_048_576, output: maxOut },
+      }),
+    );
+    const modelsDev = syntheticCatalog(
+      gemini.map(([id, family, input, output, releaseDate]) => ({
+        canonicalID: `google/${id}`,
+        providerID: 'openrouter',
+        modelID: `google/${id}`,
+        family,
+        cost: { input, output },
+        releaseDate,
+      })),
+    );
+
+    const decision = resolveFastDecision(
+      { providerID: 'openrouter', modelID: 'google/gemini-4-neon', variant: 'high' },
+      enabled,
+      { modelsDev },
+    );
+    expect(decision).toEqual({
+      rungs: [
+        { providerID: 'openrouter', modelID: 'google/gemini-4-hydrogen', variant: 'low' },
+        { providerID: 'openrouter', modelID: 'google/gemini-4-neon', variant: 'low' },
+      ],
+      ladder: [
+        {
+          ref: { providerID: 'openrouter', modelID: 'google/gemini-4-hydrogen', variant: 'low' },
+          tier: 'bounded',
+          costRatio: 0.5,
+          label: 'openrouter/google/gemini-4-hydrogen#low',
+        },
+        {
+          ref: { providerID: 'openrouter', modelID: 'google/gemini-4-neon', variant: 'low' },
+          tier: 'focused',
+          costRatio: 1,
+          label: 'openrouter/google/gemini-4-neon#low',
+        },
+      ],
+      reason: 'same_generation_cheaper',
+      details: { superseded: 1 },
+    });
+  });
+
   test('labels ladder rungs and formats model refs consistently', () => {
     const parent: ModelRef = { providerID: 'openai', modelID: 'gpt-6.1-sol', variant: 'high' };
     expect(formatModelRef(parent)).toBe('openai/gpt-6.1-sol#high');

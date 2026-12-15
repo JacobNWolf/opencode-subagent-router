@@ -186,6 +186,8 @@ describe('resolveCanonicalID', () => {
       metadata('openai/gpt-4.1-mini', 'gpt-mini', { name: 'GPT-4.1 Mini' }),
       metadata('anthropic/claude-haiku-4-5', 'claude-haiku', { name: 'Claude Haiku 4.5 (latest)' }),
       metadata('anthropic/claude-haiku-4-5-20251001', 'claude-haiku', { name: 'Claude Haiku 4.5' }),
+      metadata('google/gemini-4-neon', 'gemini', { name: 'Gemini 4 Neon' }),
+      metadata('google/gemini-4-hydrogen', 'gemini', { name: 'Gemini 4 Hydrogen' }),
     ]);
     const enabledList = [
       enabled('openai', 'gpt-6-luna'),
@@ -193,6 +195,8 @@ describe('resolveCanonicalID', () => {
       enabled('openrouter', 'openai/gpt-6-luna:free'),
       claudeAgent('haiku', 'Haiku 4.5'),
       enabled('openrouter', 'anthropic/claude-haiku-4.5'),
+      enabled('openrouter', 'google/gemini-4-neon'),
+      enabled('google', 'gemini-4-hydrogen'),
       enabled('anthropic', 'claude-haiku-4-5'),
       enabled('gateway', 'custom-haiku', { canonical: 'anthropic/claude-haiku-4-5' }),
     ];
@@ -242,6 +246,18 @@ describe('resolveCanonicalID', () => {
     expect(canonicalModelKey({ providerID: 'gateway', modelID: 'custom-haiku' }, enabledList)).toBe(
       'anthropic/claude-haiku-4-5',
     );
+
+    // OpenRouter Gemini <-> Google direct
+    expect(
+      canonicalModelKey(
+        { providerID: 'openrouter', modelID: 'google/gemini-4-neon', variant: 'low' },
+        enabledList,
+        models,
+      ),
+    ).toBe('google/gemini-4-neon#low');
+    expect(
+      canonicalModelKey({ providerID: 'google', modelID: 'gemini-4-hydrogen', variant: 'low' }, enabledList, models),
+    ).toBe('google/gemini-4-hydrogen#low');
 
     expect(
       resolveModelIdentity({ providerID: 'claude-agent', modelID: 'haiku', variant: 'low' }, enabledList, models),

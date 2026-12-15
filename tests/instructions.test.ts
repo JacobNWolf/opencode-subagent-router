@@ -46,8 +46,10 @@ describe('buildRoutingInstruction', () => {
     const text = buildRoutingInstruction(parent, ladder);
     expect(text).toContain('`openai/gpt-6-luna#low` (lookup):');
     expect(text).toContain('`openai/gpt-6.1-terra#low` (bounded):');
+    expect(text).toContain('`openai/gpt-6.1-terra#low` (bounded): read-only research across files or repositories');
     expect(text).toContain('`openai/gpt-6.1-sol#low` (focused):');
     expect(text).toContain('`openai/gpt-6.1-sol#high` (parent):');
+    expect(text).toContain('Prefer a cheaper rung over `focused` for read-only research.');
     expect(text).toContain('Always specify the model');
   });
 
