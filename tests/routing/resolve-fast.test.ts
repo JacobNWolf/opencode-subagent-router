@@ -906,6 +906,25 @@ describe('resolveFast', () => {
       reason: 'same_model_low',
       rungs: [{ providerID: 'openai', modelID: 'gpt-6-sol', variant: 'low' }],
     });
+
+    // Explicit route variants that are no longer supported by the known catalog model are dropped.
+    const lunaNoneOnly: EnabledModel = { ...cheaper, variants: new Set(['none']) };
+    expect(
+      resolveFastDecision({ providerID: 'openai', modelID: 'gpt-6-sol', variant: 'high' }, [parent, lunaNoneOnly], {
+        routes: [
+          {
+            parent: { model: 'openai/gpt-6-sol' },
+            fast: [
+              { model: 'openai/gpt-6-luna', variant: 'low' },
+              { model: 'openai/gpt-6-luna', variant: 'none' },
+            ],
+          },
+        ],
+      }),
+    ).toMatchObject({
+      reason: 'explicit_route',
+      rungs: [{ providerID: 'openai', modelID: 'gpt-6-luna', variant: 'none' }],
+    });
   });
 
   test('falls through when every explicit rung is invalid', () => {
@@ -1658,5 +1677,61 @@ describe('resolveFast', () => {
         modelsDev,
       }).rungs.map((rung) => rung.modelID),
     ).toEqual(['claude-haiku-4-5', 'claude-opus-4-6']);
+  });
+
+  test('prefers none then minimal then low effort on lookup rungs while keeping low on bounded and focused rungs', () => {
+    const modelsDev = syntheticCatalog([
+      { canonicalID: 'openai/gpt-6.3-astra', family: 'gpt-astra', cost: { input: 8, output: 40 } },
+      { canonicalID: 'openai/gpt-6.2-sol', family: 'gpt-sol', cost: { input: 2, output: 10 } },
+      { canonicalID: 'openai/gpt-6-luna', family: 'gpt-luna', cost: { input: 0.1, output: 0.5 } },
+      { canonicalID: 'google/gemini-4-neon', family: 'gemini', cost: { input: 3, output: 15 } },
+      { canonicalID: 'google/gemini-4-lite', family: 'gemini-lite', cost: { input: 0.2, output: 1 } },
+    ]);
+
+    const openaiEnabled = [
+      enabledModel('openai', 'gpt-6.3-astra', baseSchedule(8, 40), {
+        family: 'gpt-astra',
+        variants: new Set(['low', 'medium', 'high']),
+      }),
+      enabledModel('openai', 'gpt-6.2-sol', baseSchedule(2, 10), {
+        family: 'gpt-sol',
+        variants: new Set(['none', 'low', 'medium', 'high']),
+      }),
+      enabledModel('openai', 'gpt-6-luna', baseSchedule(0.1, 0.5), {
+        family: 'gpt-luna',
+        variants: new Set(['none', 'low', 'medium', 'high']),
+      }),
+    ];
+
+    expect(
+      resolveFastDecision({ providerID: 'openai', modelID: 'gpt-6.3-astra', variant: 'high' }, openaiEnabled, {
+        modelsDev,
+      }).ladder.map((rung) => `${rung.label}:${rung.tier}`),
+    ).toEqual(['openai/gpt-6-luna#none:lookup', 'openai/gpt-6.2-sol#low:bounded', 'openai/gpt-6.3-astra#low:focused']);
+
+    const googleEnabled = [
+      enabledModel('google', 'gemini-4-neon', baseSchedule(3, 15), {
+        family: 'gemini',
+        variants: new Set(['low', 'high']),
+      }),
+      enabledModel('google', 'gemini-4-lite', baseSchedule(0.2, 1), {
+        family: 'gemini-lite',
+        variants: new Set(['minimal', 'low', 'high']),
+      }),
+    ];
+    expect(
+      resolveFastDecision({ providerID: 'google', modelID: 'gemini-4-neon', variant: 'high' }, googleEnabled, {
+        modelsDev,
+      }).ladder.map((rung) => `${rung.label}:${rung.tier}`),
+    ).toEqual(['google/gemini-4-lite#minimal:lookup', 'google/gemini-4-neon#low:focused']);
+
+    // Minimal effort is ranked strictly below low for explicit same-model overrides.
+    expect(
+      resolveFast({ providerID: 'google', modelID: 'gemini-4-lite', variant: 'low' }, googleEnabled, {
+        routes: [
+          { parent: { model: 'google/gemini-4-lite' }, fast: { model: 'google/gemini-4-lite', variant: 'minimal' } },
+        ],
+      }),
+    ).toEqual({ providerID: 'google', modelID: 'gemini-4-lite', variant: 'minimal' });
   });
 });

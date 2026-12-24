@@ -1,5 +1,5 @@
 import { regex } from 'arkregex';
-import { Cause, Data, Deferred, Effect, Exit, Function as Fn, Match, Option } from 'effect';
+import { Cause, Data, Deferred, Effect, Exit, Function as Fn, Iterable, Match, Option } from 'effect';
 import type { Scope } from 'effect';
 import { meanBy, orderBy } from 'es-toolkit';
 
@@ -259,11 +259,15 @@ export function stepUpTarget(
   parent: ModelRef,
   ladder: ReadonlyArray<LadderRung>,
   chosenIndex: number,
+  isEligible: (rung: LadderRung) => boolean = () => true,
 ): EscalatedTarget {
-  for (const [offset, rung] of ladder.slice(chosenIndex + 1).entries()) {
-    if (rung.costRatio === undefined || rung.costRatio <= 1) {
-      return EscalatedTarget.Rung({ rung, index: chosenIndex + 1 + offset });
-    }
-  }
-  return EscalatedTarget.Parent({ ref: parent });
+  return Iterable.findFirst(
+    ladder.entries(),
+    ([index, rung]) => index > chosenIndex && (rung.costRatio === undefined || rung.costRatio <= 1) && isEligible(rung),
+  ).pipe(
+    Option.match({
+      onNone: () => EscalatedTarget.Parent({ ref: parent }),
+      onSome: ([index, rung]) => EscalatedTarget.Rung({ rung, index }),
+    }),
+  );
 }

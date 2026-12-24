@@ -79,6 +79,7 @@ export function classifyParentModel(
   parent: ModelRef,
   ladder: ReadonlyArray<LadderRung>,
   catalog: ReadonlyArray<EnabledModel> | undefined,
+  advertisedLadder?: ReadonlyArray<LadderRung>,
 ): ParentChoice {
   if (rawModel === undefined) {
     return { kind: ParentChoiceKind.omitted };
@@ -98,10 +99,13 @@ export function classifyParentModel(
     return { kind: ParentChoiceKind.downgraded, rung: matched };
   }
 
-  if (catalog === undefined) {
-    return { kind: ParentChoiceKind.pinned, ref: parsed };
+  const advertised = advertisedLadder?.find((rung) => sameModelRef(rung.ref, parsed));
+  if (advertised) {
+    return { kind: ParentChoiceKind.downgraded, rung: advertised };
   }
 
-  const exists = catalog.some((model) => model.providerID === parsed.providerID && model.modelID === parsed.modelID);
+  const exists =
+    catalog === undefined ||
+    catalog.some((model) => model.providerID === parsed.providerID && model.modelID === parsed.modelID);
   return exists ? { kind: ParentChoiceKind.pinned, ref: parsed } : { kind: ParentChoiceKind.invalid, raw: rawModel };
 }

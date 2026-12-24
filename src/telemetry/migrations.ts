@@ -51,4 +51,16 @@ export const telemetryMigrations = Migrator.fromRecord({
     const sql = yield* SqlClient.SqlClient;
     yield* sql`UPDATE routing_runs SET outcome = 'abandoned' WHERE outcome = 'interrupted' AND parent_retried = 0`;
   }),
+  '0004_add_rich_step_telemetry': Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    yield* sql`ALTER TABLE routing_runs ADD COLUMN input_tokens INTEGER`;
+    yield* sql`ALTER TABLE routing_runs ADD COLUMN output_tokens INTEGER`;
+    yield* sql`ALTER TABLE routing_runs ADD COLUMN reasoning_tokens INTEGER`;
+    yield* sql`ALTER TABLE routing_runs ADD COLUMN cache_read_tokens INTEGER`;
+    yield* sql`ALTER TABLE routing_runs ADD COLUMN cache_write_tokens INTEGER`;
+    yield* sql`ALTER TABLE routing_runs ADD COLUMN cost_usd REAL`;
+    yield* sql`ALTER TABLE routing_runs ADD COLUMN ttft_ms INTEGER`;
+    yield* sql`ALTER TABLE routing_runs ADD COLUMN finish_reason TEXT`;
+    yield* sql`ALTER TABLE routing_runs ADD COLUMN files_touched TEXT`;
+  }),
 });

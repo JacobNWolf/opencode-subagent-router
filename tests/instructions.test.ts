@@ -137,5 +137,31 @@ describe('classifyParentModel', () => {
       kind: ParentChoiceKind.pinned,
       ref: { providerID: 'openai', modelID: 'does-not-exist' },
     });
+
+    // Previously advertised rung remains downgraded after a variant refresh or catalog removal so execute.before uses parent fallback.
+    const refreshedLadder: ReadonlyArray<LadderRung> = [
+      {
+        ref: { providerID: 'openai', modelID: 'gpt-6-luna', variant: 'none' },
+        tier: 'lookup',
+        costRatio: 0.08,
+        label: 'openai/gpt-6-luna#none',
+      },
+    ];
+    expect(classifyParentModel('openai/gpt-6-luna#low', parent, refreshedLadder, catalog, ladder)).toEqual({
+      kind: ParentChoiceKind.downgraded,
+      rung: ladder[0]!,
+    });
+    expect(classifyParentModel('openai/gpt-6-luna#low', parent, refreshedLadder, [], ladder)).toEqual({
+      kind: ParentChoiceKind.downgraded,
+      rung: ladder[0]!,
+    });
+    expect(classifyParentModel('openai/unadvertised-removed', parent, refreshedLadder, [], ladder)).toEqual({
+      kind: ParentChoiceKind.invalid,
+      raw: 'openai/unadvertised-removed',
+    });
+    expect(classifyParentModel('anthropic/claude-sonnet-5-5', parent, refreshedLadder, catalog, ladder)).toEqual({
+      kind: ParentChoiceKind.pinned,
+      ref: { providerID: 'anthropic', modelID: 'claude-sonnet-5-5' },
+    });
   });
 });

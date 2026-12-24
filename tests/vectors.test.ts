@@ -1082,6 +1082,15 @@ describe('vector persistence, tracker escalation, and plugin integration', () =>
           toolErrors: 2,
           parentRetried: 0,
           outcome: 'error',
+          inputTokens: null,
+          outputTokens: null,
+          reasoningTokens: null,
+          cacheReadTokens: null,
+          cacheWriteTokens: null,
+          costUsd: null,
+          ttftMs: null,
+          finishReason: null,
+          filesTouched: null,
         }),
       );
 

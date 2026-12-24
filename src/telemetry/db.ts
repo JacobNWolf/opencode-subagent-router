@@ -35,16 +35,33 @@ export const makeTelemetryLayer = telemetryLayer;
 export const ChosenTierSchema = Schema.Literals(['lookup', 'bounded', 'focused', 'parent']);
 export type ChosenTier = typeof ChosenTierSchema.Type;
 
-export const DecisionSourceSchema = Schema.Literals(['parent', 'evaluator', 'escalated', 'fallback_keep']);
+export const DecisionSourceSchema = Schema.Literals([
+  'parent',
+  'evaluator',
+  'escalated',
+  'circuit_breaker',
+  'fallback_keep',
+]);
 export type DecisionSource = typeof DecisionSourceSchema.Type;
 
 export const RunStatusSchema = Schema.Literals(['completed', 'error', 'interrupted']);
 export type RunStatus = typeof RunStatusSchema.Type;
 
+export const FinishReasonSchema = Schema.Literals([
+  'stop',
+  'length',
+  'tool-calls',
+  'content-filter',
+  'error',
+  'unknown',
+]);
+export type FinishReason = typeof FinishReasonSchema.Type;
+
 export const OutcomeSchema = Schema.Literals([
   'ok',
   'thrash',
   'error',
+  'provider_error',
   'interrupted',
   'retried',
   'cancelled',
@@ -77,6 +94,15 @@ export const RoutingRunSettleSchema = Schema.Struct({
   toolErrors: Schema.Int,
   parentRetried: Schema.Int,
   outcome: OutcomeSchema,
+  inputTokens: Schema.NullOr(Schema.Int),
+  outputTokens: Schema.NullOr(Schema.Int),
+  reasoningTokens: Schema.NullOr(Schema.Int),
+  cacheReadTokens: Schema.NullOr(Schema.Int),
+  cacheWriteTokens: Schema.NullOr(Schema.Int),
+  costUsd: Schema.NullOr(Schema.Finite),
+  ttftMs: Schema.NullOr(Schema.Int),
+  finishReason: Schema.NullOr(FinishReasonSchema),
+  filesTouched: Schema.NullOr(Schema.String),
 });
 export type RoutingRunSettle = typeof RoutingRunSettleSchema.Type;
 
@@ -137,7 +163,11 @@ export const telemetryRepo = Effect.gen(function* () {
       UPDATE routing_runs
       SET child_session = ${req.childSession}, status = ${req.status}, duration_ms = ${req.durationMs},
           child_steps = ${req.childSteps}, tool_errors = ${req.toolErrors},
-          parent_retried = ${req.parentRetried}, outcome = ${req.outcome}
+          parent_retried = ${req.parentRetried}, outcome = ${req.outcome},
+          input_tokens = ${req.inputTokens}, output_tokens = ${req.outputTokens},
+          reasoning_tokens = ${req.reasoningTokens}, cache_read_tokens = ${req.cacheReadTokens},
+          cache_write_tokens = ${req.cacheWriteTokens}, cost_usd = ${req.costUsd},
+          ttft_ms = ${req.ttftMs}, finish_reason = ${req.finishReason}, files_touched = ${req.filesTouched}
       WHERE id = ${req.id}
     `,
   });
@@ -149,7 +179,7 @@ export const telemetryRepo = Effect.gen(function* () {
       SET parent_retried = 1,
           outcome = CASE
             WHEN outcome = 'abandoned' THEN 'interrupted'
-            WHEN outcome IN ('error', 'interrupted', 'thrash', 'cancelled') THEN outcome
+            WHEN outcome IN ('error', 'provider_error', 'interrupted', 'thrash', 'cancelled') THEN outcome
             ELSE 'retried'
           END
       WHERE id = ${id}
@@ -195,7 +225,7 @@ export const telemetryRepo = Effect.gen(function* () {
           )
         )
         AND rr.agent IS ${req.agent}
-        AND rr.outcome NOT IN ('cancelled', 'abandoned')
+        AND rr.outcome NOT IN ('cancelled', 'abandoned', 'provider_error')
       ORDER BY rr.created_at DESC
       LIMIT ${req.limit}
     `,

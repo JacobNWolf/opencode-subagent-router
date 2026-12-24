@@ -10,10 +10,11 @@ Static routing rules also have a limit: some tasks look simple from the prompt a
 
 This plugin solves both problems without a third-party router or extra API keys:
 
-1. In each root session, the plugin builds a capability-labeled downgrade ladder from your enabled OpenCode models. It writes that ladder to the session with OpenCode V2's keyed `session.instructions` API so the parent model can select a cheaper rung directly at zero added latency.
-2. If the parent model omits `model`, a stateless fallback evaluator runs on the cheapest rung through OpenCode's native `experimental.generate.text` API.
-3. The plugin records each routing decision and post-execution outcome (`ok`, `thrash`, `error`, `interrupted`, `retried`, `cancelled`, `abandoned`) in a local SQLite database.
-4. When vector escalation is enabled, the plugin embeds each prompt locally in pure TypeScript. If a cheap model has failed on similar past tasks for the same agent, the plugin steps the request up one rung or back to the parent model.
+1. In each root session, the plugin builds a capability-labeled downgrade ladder from your enabled OpenCode models. It writes that ladder to the session with OpenCode V2's keyed `session.instructions` API and pins it while the parent model stays unchanged so background metadata refreshes do not invalidate the parent session's prompt prefix cache.
+2. If the parent model omits `model`, a stateless fallback evaluator runs on the cheapest healthy rung through OpenCode's native `experimental.generate.text` API.
+3. The plugin records each routing decision, step usage (`input_tokens`, `output_tokens`, `reasoning_tokens`, `cache_read_tokens`, `cache_write_tokens`, `cost_usd`, `ttft_ms`, `finish_reason`, `files_touched`), and post-execution outcome (`ok`, `thrash`, `error`, `provider_error`, `interrupted`, `retried`, `cancelled`, `abandoned`) in a local SQLite database.
+4. When a cheap rung fails with a transient provider error (HTTP `408`, `429`, `5xx`, `529`, or `Retry-After`), the plugin records `provider_error` (excluding it from capability escalation history) and opens a short in-memory circuit breaker that steps subsequent calls up to the next healthy rung until cooldown expires.
+5. When vector escalation is enabled, the plugin embeds each prompt locally in pure TypeScript. If a cheap model has failed on similar past tasks for the same agent, the plugin steps the request up one rung or back to the parent model.
 
 The plugin never upgrades above the parent model, never overrides an explicit valid model or variant outside the ladder, and never routes nested subagents. If a timeout or provider error occurs, the plugin fails open to the parent model; if a Model2Vec download fails, the vector check is disabled and ordinary routing continues without vector escalation.
 
@@ -123,7 +124,7 @@ When `backend` is `model2vec`, the plugin downloads `tokenizer.json` and `model.
 The router builds the downgrade ladder from OpenCode's enabled provider catalog in this order:
 
 1. The last matching route override, if it changes the model or lowers reasoning effort.
-2. Every compatible, strictly cheaper model in the same lab generation, ordered cheapest first. Models that cannot be ordered by price are skipped.
+2. Every compatible, strictly cheaper model in the same lab generation, ordered cheapest first. Models that cannot be ordered by price are skipped. `lookup` rungs prefer `none`, then `minimal`, then `low` effort when available; `bounded` and `focused` rungs use `low`.
 3. The same model at `low` effort (`parent#low`) when the parent uses `high`, `xhigh`, or `max`, appended as the top `focused` rung.
 4. The cheapest eligible exact-family sibling.
 

@@ -50,12 +50,14 @@ export type Setup = {
   loadMetadata?: RouterDependencies['loadModelMetadata'];
   loadLiveMetadata?: RouterDependencies['loadLiveModelMetadata'];
   createEmbedder?: RouterDependencies['createEmbedder'];
+  now?: RouterDependencies['now'];
   events?: Stream.Stream<unknown, unknown>;
   sessionFails?: boolean;
   instructionFails?: boolean;
   options?: RawRouterOptions;
   evaluation?: EvalResult;
   generateFails?: boolean;
+  generateText?: GenerateText;
 };
 
 type BeforeHookCallback = (event: {
@@ -168,6 +170,9 @@ export async function setupPlugin(setup: Setup = {}) {
       generate: {
         text: (input) => {
           generated.push(input);
+          if (setup.generateText) {
+            return setup.generateText(input);
+          }
           if (setup.generateFails) {
             return Effect.fail(new Error('evaluator unavailable'));
           }
@@ -190,6 +195,7 @@ export async function setupPlugin(setup: Setup = {}) {
     loadLiveModelMetadata:
       setup.loadLiveMetadata ?? (() => Effect.fail(modelMetadataLoadError(new Error('live metadata disabled')))),
     createEmbedder: setup.createEmbedder,
+    now: setup.now,
   });
 
   expect(createPlugin(dependencies).id).toBe('opencode-subagent-router');

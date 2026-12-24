@@ -1,13 +1,14 @@
 import { regex } from 'arkregex';
 import { Data, Deferred, Effect, Fiber, Iterable, Layer, Match, Option, Queue, Ref, Stream } from 'effect';
 import type { Cause, Scope } from 'effect';
-import { partition } from 'es-toolkit';
+import { partition, uniq } from 'es-toolkit';
 
 import { compact } from '../compact';
 import { telemetryLayer, telemetryRepo } from './db';
 import type {
   ChosenTier,
   DecisionSource,
+  FinishReason,
   Outcome,
   RoutingRunInsert,
   RoutingRunSettle,
@@ -35,9 +36,21 @@ export type InterruptReason = (typeof INTERRUPT_REASONS)[number];
 export const toInterruptReason = (reason: string | undefined): InterruptReason =>
   INTERRUPT_REASONS.find((known) => known === reason) ?? 'user';
 
+export type StepTokens = {
+  readonly input: number;
+  readonly output: number;
+  readonly reasoning: number;
+  readonly cacheRead: number;
+  readonly cacheWrite: number;
+};
+
 export type ChildExecutionTerminal = Data.TaggedEnum<{
   readonly Succeeded: { readonly endedAt: number };
-  readonly Failed: { readonly endedAt: number };
+  readonly Failed: {
+    readonly endedAt: number;
+    readonly transient?: boolean | undefined;
+    readonly retryAfterMs?: number | undefined;
+  };
   readonly Interrupted: { readonly reason: InterruptReason; readonly endedAt: number };
 }>;
 
@@ -49,18 +62,47 @@ export type ChildSessionCounters = {
   readonly terminal: ChildExecutionTerminal | undefined;
   /** Parent session for speculatively tracked counters; cleared once bound to a run. */
   readonly speculativeParent?: string | undefined;
+  readonly hasTokenUsage: boolean;
+  readonly hasCost: boolean;
+  readonly inputTokens: number;
+  readonly outputTokens: number;
+  readonly reasoningTokens: number;
+  readonly cacheReadTokens: number;
+  readonly cacheWriteTokens: number;
+  readonly costUsd: number;
+  readonly firstStepStartedAt: number | undefined;
+  readonly firstStepId: string | undefined;
+  readonly firstStepClosed: boolean;
+  readonly ttftMs: number | undefined;
+  readonly finishReason: FinishReason | undefined;
+  readonly filesTouched: ReadonlyArray<string>;
 };
 
 export const emptyChildCounters: ChildSessionCounters = {
   childSteps: 0,
   toolErrors: 0,
   terminal: undefined,
+  hasTokenUsage: false,
+  hasCost: false,
+  inputTokens: 0,
+  outputTokens: 0,
+  reasoningTokens: 0,
+  cacheReadTokens: 0,
+  cacheWriteTokens: 0,
+  costUsd: 0,
+  firstStepStartedAt: undefined,
+  firstStepId: undefined,
+  firstStepClosed: false,
+  ttftMs: undefined,
+  finishReason: undefined,
+  filesTouched: [],
 };
 
 type RunBase = {
   readonly id: string;
   readonly parentSession: string;
   readonly agent: string | undefined;
+  readonly chosenModel: string;
   readonly chosenTier: ChosenTier;
   readonly promptTokens: ReadonlySet<string>;
   readonly startedAt: number;
@@ -92,15 +134,55 @@ export const emptyTrackerStore: TrackerStore = {
 };
 
 export type ChildSessionEvent =
-  | { readonly type: 'session.step.ended'; readonly childSession: string }
+  | {
+      readonly type: 'session.step.started';
+      readonly childSession: string;
+      readonly stepId?: string | undefined;
+      readonly startedAt?: number | undefined;
+    }
+  | {
+      readonly type: 'session.step.first-token';
+      readonly childSession: string;
+      readonly stepId?: string | undefined;
+      readonly at?: number | undefined;
+    }
+  | {
+      readonly type: 'session.step.ended';
+      readonly childSession: string;
+      readonly stepId?: string | undefined;
+      readonly tokens?: StepTokens | undefined;
+      readonly costUsd?: number | undefined;
+      readonly finish?: FinishReason | undefined;
+      readonly files?: ReadonlyArray<string> | undefined;
+    }
   | { readonly type: 'session.tool.failed'; readonly childSession: string }
   | { readonly type: 'session.execution.succeeded'; readonly childSession: string }
-  | { readonly type: 'session.execution.failed'; readonly childSession: string }
+  | {
+      readonly type: 'session.execution.failed';
+      readonly childSession: string;
+      readonly transient?: boolean | undefined;
+      readonly retryAfterMs?: number | undefined;
+    }
   | {
       readonly type: 'session.execution.interrupted';
       readonly childSession: string;
       readonly reason: InterruptReason;
     };
+
+function isNonNegativeFinite(value: number | undefined): value is number {
+  return value !== undefined && Number.isFinite(value) && value >= 0;
+}
+
+function isValidStepTokens(tokens: StepTokens | undefined): tokens is StepTokens {
+  return (
+    tokens !== undefined &&
+    isNonNegativeFinite(tokens.input) &&
+    isNonNegativeFinite(tokens.output) &&
+    isNonNegativeFinite(tokens.reasoning) &&
+    isNonNegativeFinite(tokens.cacheRead) &&
+    isNonNegativeFinite(tokens.cacheWrite)
+  );
+}
 
 export const applyChildEvent = (
   counters: ChildSessionCounters,
@@ -114,15 +196,60 @@ export const applyChildEvent = (
 
   return Match.value(event).pipe(
     Match.discriminatorsExhaustive('type')({
-      'session.step.ended': () => ({ ...counters, childSteps: counters.childSteps + 1 }),
+      'session.step.started': ({ stepId, startedAt }) => {
+        if (counters.firstStepStartedAt === undefined) {
+          return counters.childSteps === 0 && !counters.firstStepClosed
+            ? { ...counters, firstStepStartedAt: startedAt ?? now, firstStepId: stepId }
+            : counters;
+        }
+        if (
+          !counters.firstStepClosed &&
+          counters.firstStepId !== undefined &&
+          stepId !== undefined &&
+          stepId !== counters.firstStepId
+        ) {
+          return { ...counters, firstStepClosed: true };
+        }
+        return counters;
+      },
+      'session.step.first-token': ({ stepId, at }) => {
+        if (
+          counters.ttftMs !== undefined ||
+          counters.firstStepStartedAt === undefined ||
+          counters.firstStepClosed ||
+          (counters.firstStepId !== undefined && stepId !== undefined && stepId !== counters.firstStepId)
+        ) {
+          return counters;
+        }
+        return { ...counters, ttftMs: Math.max(0, Math.round((at ?? now) - counters.firstStepStartedAt)) };
+      },
+      'session.step.ended': ({ tokens, costUsd, finish, files }) => {
+        const validTokens = isValidStepTokens(tokens) ? tokens : undefined;
+        const validCost = isNonNegativeFinite(costUsd) ? costUsd : undefined;
+        return {
+          ...counters,
+          childSteps: counters.childSteps + 1,
+          firstStepClosed: true,
+          hasTokenUsage: counters.hasTokenUsage || validTokens !== undefined,
+          hasCost: counters.hasCost || validCost !== undefined,
+          inputTokens: counters.inputTokens + (validTokens?.input ?? 0),
+          outputTokens: counters.outputTokens + (validTokens?.output ?? 0),
+          reasoningTokens: counters.reasoningTokens + (validTokens?.reasoning ?? 0),
+          cacheReadTokens: counters.cacheReadTokens + (validTokens?.cacheRead ?? 0),
+          cacheWriteTokens: counters.cacheWriteTokens + (validTokens?.cacheWrite ?? 0),
+          costUsd: counters.costUsd + (validCost ?? 0),
+          finishReason: finish ?? counters.finishReason,
+          filesTouched: files && files.length > 0 ? uniq([...counters.filesTouched, ...files]) : counters.filesTouched,
+        };
+      },
       'session.tool.failed': () => ({ ...counters, toolErrors: counters.toolErrors + 1 }),
       'session.execution.succeeded': () => ({
         ...counters,
         terminal: ChildExecutionTerminal.Succeeded({ endedAt: now }),
       }),
-      'session.execution.failed': () => ({
+      'session.execution.failed': ({ transient, retryAfterMs }) => ({
         ...counters,
-        terminal: ChildExecutionTerminal.Failed({ endedAt: now }),
+        terminal: ChildExecutionTerminal.Failed(compact({ endedAt: now, transient, retryAfterMs })),
       }),
       'session.execution.interrupted': ({ reason }) => ({
         ...counters,
@@ -132,20 +259,25 @@ export const applyChildEvent = (
   );
 };
 
+// Keep outcome directly derivable from persisted run fields (status, final finish_reason, child_steps, tool_errors).
 export const classifyOutcome = Match.type<{
   readonly status: RunStatus;
+  readonly transientError?: boolean | undefined;
   readonly interruptReason?: InterruptReason | undefined;
+  readonly finishReason?: FinishReason | undefined;
   readonly chosenTier: ChosenTier;
   readonly childSteps: number;
   readonly toolErrors: number;
   readonly parentRetried: boolean;
 }>().pipe(
   Match.withReturnType<Outcome>(),
+  Match.when({ status: 'error', transientError: true }, () => 'provider_error'),
   Match.when({ status: 'error' }, () => 'error'),
   Match.when({ status: 'interrupted', interruptReason: Match.is('shutdown', 'superseded') }, () => 'cancelled'),
   Match.when({ status: 'interrupted', interruptReason: 'inactivity' }, () => 'interrupted'),
   Match.when(
-    (run) => run.toolErrors >= 3 || (run.chosenTier === 'lookup' && run.childSteps >= 12),
+    (run) =>
+      run.toolErrors >= 3 || (run.chosenTier === 'lookup' && run.childSteps >= 12) || run.finishReason === 'length',
     () => 'thrash',
   ),
   Match.when({ status: 'interrupted' }, () => 'abandoned'),
@@ -153,9 +285,20 @@ export const classifyOutcome = Match.type<{
   Match.orElse(() => 'ok'),
 );
 
+export type SettledRunNotice = {
+  readonly chosenModel: string;
+  readonly outcome: Outcome;
+  readonly confirmedSuccess: boolean;
+  readonly settledAt: number;
+  readonly retryAfterMs?: number | undefined;
+};
+
 export type TelemetryWrite = Data.TaggedEnum<{
   readonly Insert: { readonly run: RoutingRunInsert };
-  readonly Settle: { readonly settled: RoutingRunSettle };
+  readonly Settle: {
+    readonly settled: RoutingRunSettle;
+    readonly notice?: SettledRunNotice | undefined;
+  };
   readonly MarkRetried: { readonly id: string };
   readonly SaveVector: {
     readonly runId: string;
@@ -309,6 +452,7 @@ export function startRunInStore(
     id: input.id,
     parentSession: input.parentSession,
     agent: input.agent,
+    chosenModel: input.chosenModel,
     chosenTier: input.chosenTier,
     promptTokens,
     startedAt: now,
@@ -366,12 +510,7 @@ function bindCounters(
 ): Map<string, ChildSessionCounters> {
   const existing = counters.get(childSession);
   const next = new Map(counters);
-  next.set(
-    childSession,
-    existing
-      ? { childSteps: existing.childSteps, toolErrors: existing.toolErrors, terminal: existing.terminal }
-      : emptyChildCounters,
-  );
+  next.set(childSession, existing ? { ...existing, speculativeParent: undefined } : emptyChildCounters);
   return next;
 }
 
@@ -413,6 +552,8 @@ export function bindChildSessionInStore(
 
 type ResolvedTerminal = {
   readonly status: RunStatus;
+  readonly transientError: boolean;
+  readonly retryAfterMs: number | undefined;
   readonly interruptReason: InterruptReason | undefined;
   readonly endedAt: number;
 };
@@ -423,17 +564,75 @@ function resolveTerminal(
   fallbackNow: number,
 ): ResolvedTerminal {
   if (toolStatus === 'error') {
-    return { status: 'error', interruptReason: undefined, endedAt: fallbackNow };
+    const transientFailure = terminal
+      ? Match.value(terminal).pipe(
+          Match.tag('Failed', ({ endedAt, transient, retryAfterMs }) =>
+            transient === true
+              ? {
+                  status: 'error' as const,
+                  transientError: true,
+                  retryAfterMs,
+                  interruptReason: undefined,
+                  endedAt,
+                }
+              : undefined,
+          ),
+          Match.orElse(() => undefined),
+        )
+      : undefined;
+    return (
+      transientFailure ?? {
+        status: 'error',
+        transientError: false,
+        retryAfterMs: undefined,
+        interruptReason: undefined,
+        endedAt: fallbackNow,
+      }
+    );
   }
   if (!terminal) {
-    return { status: 'completed', interruptReason: undefined, endedAt: fallbackNow };
+    return {
+      status: 'completed',
+      transientError: false,
+      retryAfterMs: undefined,
+      interruptReason: undefined,
+      endedAt: fallbackNow,
+    };
   }
   return Match.value(terminal).pipe(
     Match.tagsExhaustive({
-      Succeeded: ({ endedAt }) => ({ status: 'completed' as const, interruptReason: undefined, endedAt }),
-      Failed: ({ endedAt }) => ({ status: 'error' as const, interruptReason: undefined, endedAt }),
-      Interrupted: ({ reason, endedAt }) => ({ status: 'interrupted' as const, interruptReason: reason, endedAt }),
+      Succeeded: ({ endedAt }) => ({
+        status: 'completed' as const,
+        transientError: false,
+        retryAfterMs: undefined,
+        interruptReason: undefined,
+        endedAt,
+      }),
+      Failed: ({ endedAt, transient, retryAfterMs }) => ({
+        status: 'error' as const,
+        transientError: transient === true,
+        retryAfterMs,
+        interruptReason: undefined,
+        endedAt,
+      }),
+      Interrupted: ({ reason, endedAt }) => ({
+        status: 'interrupted' as const,
+        transientError: false,
+        retryAfterMs: undefined,
+        interruptReason: reason,
+        endedAt,
+      }),
     }),
+  );
+}
+
+function isConfirmedSuccess(terminal: ChildExecutionTerminal | undefined): boolean {
+  return (
+    terminal !== undefined &&
+    Match.value(terminal).pipe(
+      Match.tag('Succeeded', () => true),
+      Match.orElse(() => false),
+    )
   );
 }
 
@@ -450,7 +649,9 @@ function finalizeRun(
   const durationMs = Math.max(0, Math.round(resolved.endedAt - current.startedAt));
   const outcome = classifyOutcome({
     status: resolved.status,
+    transientError: resolved.transientError,
     interruptReason: resolved.interruptReason,
+    finishReason: counters.finishReason,
     chosenTier: current.chosenTier,
     childSteps,
     toolErrors,
@@ -489,7 +690,23 @@ function finalizeRun(
       toolErrors,
       parentRetried: 0,
       outcome,
+      inputTokens: counters.hasTokenUsage ? Math.round(counters.inputTokens) : null,
+      outputTokens: counters.hasTokenUsage ? Math.round(counters.outputTokens) : null,
+      reasoningTokens: counters.hasTokenUsage ? Math.round(counters.reasoningTokens) : null,
+      cacheReadTokens: counters.hasTokenUsage ? Math.round(counters.cacheReadTokens) : null,
+      cacheWriteTokens: counters.hasTokenUsage ? Math.round(counters.cacheWriteTokens) : null,
+      costUsd: counters.hasCost ? counters.costUsd : null,
+      ttftMs: counters.ttftMs ?? null,
+      finishReason: counters.finishReason ?? null,
+      filesTouched: counters.filesTouched.length > 0 ? JSON.stringify(counters.filesTouched) : null,
     },
+    notice: compact({
+      chosenModel: current.chosenModel,
+      outcome,
+      confirmedSuccess: isConfirmedSuccess(counters.terminal) && outcome === 'ok',
+      settledAt: resolved.endedAt,
+      retryAfterMs: resolved.retryAfterMs,
+    }),
   });
 
   return [write, { active: nextActive, childCounters: prunedCounters, recent: nextRecent }];
@@ -675,9 +892,63 @@ export const noopTelemetryTracker: TelemetryTracker = {
   checkEscalation: () => Effect.succeed(undefined),
 };
 
+function notifySettle(write: TelemetryWrite, onSettled: ((notice: SettledRunNotice) => void) | undefined): void {
+  if (!onSettled) {
+    return;
+  }
+  Match.value(write).pipe(
+    Match.tag('Settle', ({ notice }) => {
+      if (notice) {
+        onSettled(notice);
+      }
+    }),
+    Match.orElse(() => undefined),
+  );
+}
+
+/** Tracks in-memory run lifecycle for circuit-breaker callbacks when SQLite persistence is disabled or unavailable. */
+export function createInMemoryTracker(
+  clock: () => number = Date.now,
+  onSettled?: (notice: SettledRunNotice) => void,
+): Effect.Effect<TelemetryTracker> {
+  return Effect.gen(function* () {
+    const storeRef = yield* Ref.make<TrackerStore>(emptyTrackerStore);
+
+    const modifyAndNotify = (
+      update: (store: TrackerStore) => readonly [write: TelemetryWrite | undefined, next: TrackerStore],
+    ) =>
+      Effect.gen(function* () {
+        const write = yield* Ref.modify(storeRef, update);
+        if (write) {
+          notifySettle(write, onSettled);
+        }
+      });
+
+    return {
+      recordStart: (input) =>
+        Ref.modify(storeRef, (store) => startRunInStore(store, input, clock())).pipe(Effect.asVoid),
+      trackChildSession: (input) => Ref.update(storeRef, (store) => trackChildSessionInStore(store, input)),
+      bindChildSession: (input) => Ref.update(storeRef, (store) => bindChildSessionInStore(store, input)),
+      recordChildEvent: (event) => modifyAndNotify((store) => recordChildEventInStore(store, event, clock())),
+      forgetChildSession: (childSession) =>
+        Effect.gen(function* () {
+          const writes = yield* Ref.modify(storeRef, (store) =>
+            forgetChildSessionInStore(store, childSession, clock()),
+          );
+          for (const write of writes) {
+            notifySettle(write, onSettled);
+          }
+        }),
+      recordEnd: (input) => modifyAndNotify((store) => settleRunInStore(store, input, clock())),
+      checkEscalation: () => Effect.succeed(undefined),
+    };
+  });
+}
+
 export type TrackerVectorOptions = {
   readonly embedder?: EmbedderHandle;
   readonly escalation?: EscalationConfig;
+  readonly onSettled?: (notice: SettledRunNotice) => void;
 };
 
 export function makeTelemetryTracker(
@@ -713,13 +984,18 @@ export function makeTelemetryTracker(
       Effect.forkDetach,
     );
 
-    const enqueue = (job: RunWriteJob) => Queue.offer(writeQueue, job).pipe(Effect.asVoid);
+    const enqueue = (job: RunWriteJob, notify = true) => {
+      if (notify) {
+        notifySettle(job.write, vectorOptions.onSettled);
+      }
+      return Queue.offer(writeQueue, job).pipe(Effect.asVoid);
+    };
 
     yield* Effect.addFinalizer(() =>
       Effect.gen(function* () {
         const deferredWrites = yield* Ref.modify(storeRef, (store) => settleDeferredRunsInStore(store, clock()));
         for (const write of deferredWrites) {
-          yield* enqueue({ write });
+          yield* enqueue({ write }, false);
         }
         yield* Deferred.succeed(closing, undefined);
         yield* Queue.end(writeQueue);
@@ -824,6 +1100,7 @@ export function makeTelemetryTracker(
 export type OpenTelemetryTrackerOptions = {
   readonly createEmbedder?: () => Effect.Effect<EmbedderHandle, never, Scope.Scope>;
   readonly escalation?: EscalationConfig;
+  readonly onSettled?: (notice: SettledRunNotice) => void;
 };
 
 export function openTelemetryTracker(
@@ -844,6 +1121,7 @@ export function openTelemetryTracker(
       compact({
         embedder,
         escalation: options.escalation,
+        onSettled: options.onSettled,
       }),
     );
   });

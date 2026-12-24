@@ -1,7 +1,7 @@
 import type { Catalog } from '@opencode-ai/models';
 import { Agent } from '@opencode/plugin/effect';
 import type { Plugin as V2 } from '@opencode/plugin/effect';
-import { Cause, Duration, Effect, Exit, Match, Option, Schema, Stream } from 'effect';
+import { Data, Cause, Duration, Effect, Exit, Match, Option, Schema, Stream } from 'effect';
 import type { Scope } from 'effect';
 import { compact as compactArray } from 'es-toolkit';
 
@@ -9,7 +9,7 @@ import { compact } from './compact';
 import { openCodeError, withOperationTimeout } from './errors';
 import type { OpenCodeError } from './errors';
 import { evaluateWithModel, selectEvaluator, verdictFromEval } from './evaluate';
-import type { EvalResult, GenerateText } from './evaluate';
+import type { EvalError, EvalResult, GenerateText } from './evaluate';
 import {
   buildRoutingInstruction,
   classifyParentModel,
@@ -18,18 +18,20 @@ import {
   sameModelRef,
 } from './instructions';
 import { loadLiveModelMetadata, loadModelMetadata } from './models-dev';
+import { createCircuitBreaker, isTransientProviderError } from './routing/circuit-breaker';
+import type { CircuitBreaker } from './routing/circuit-breaker';
 import { resolveModelIdentity } from './routing/identity';
 import { formatModelRef, resolveFastDecision } from './routing/resolve-fast';
 import type { FastResolution, ModelRef, ResolutionDetails } from './routing/resolve-fast';
-import type { EnabledModel } from './routing/types';
+import type { EnabledModel, LadderRung } from './routing/types';
 import { catalogFromModels, parseOptions } from './runtime';
 import type { CatalogModel, RouterOptions } from './runtime';
 import { isT3DelegateTool, readT3Delegation } from './t3';
-import { defaultTelemetryDbPath } from './telemetry/db';
+import { defaultTelemetryDbPath, FinishReasonSchema } from './telemetry/db';
 import type { ChosenTier, DecisionSource } from './telemetry/db';
-import { noopTelemetryTracker, openTelemetryTracker, toInterruptReason } from './telemetry/tracker';
-import type { ChildSessionEvent, EscalationMatch } from './telemetry/tracker';
-import { createEmbedderHandle, stepUpTarget } from './telemetry/vectors';
+import { createInMemoryTracker, openTelemetryTracker, toInterruptReason } from './telemetry/tracker';
+import type { EscalationMatch, SettledRunNotice } from './telemetry/tracker';
+import { createEmbedderHandle } from './telemetry/vectors';
 
 const ID = 'opencode-subagent-router';
 const SERVICE = 'subagent-router';
@@ -52,6 +54,11 @@ type LogExtra = {
     readonly from: string;
     readonly to: string;
   };
+  readonly circuitBreaker?: {
+    readonly from: string;
+    readonly to: string;
+    readonly cooldownUntil: number;
+  };
   readonly incoming?: unknown;
 };
 
@@ -62,6 +69,7 @@ export type RouterDependencies = {
   readonly loadModelMetadata: typeof loadModelMetadata;
   readonly loadLiveModelMetadata: typeof loadLiveModelMetadata;
   readonly createEmbedder: typeof createEmbedderHandle;
+  readonly now: () => number;
 };
 
 function withDefaults(overrides: Partial<RouterDependencies>): RouterDependencies {
@@ -70,6 +78,7 @@ function withDefaults(overrides: Partial<RouterDependencies>): RouterDependencie
     loadModelMetadata: overrides.loadModelMetadata ?? loadModelMetadata,
     loadLiveModelMetadata: overrides.loadLiveModelMetadata ?? loadLiveModelMetadata,
     createEmbedder: overrides.createEmbedder ?? createEmbedderHandle,
+    now: overrides.now ?? Date.now,
   };
 }
 
@@ -81,35 +90,6 @@ function toModelRef(model: {
   return compact({ providerID: model.providerID, modelID: model.id, variant: model.variant });
 }
 
-const decodeSessionDeleted = Schema.decodeUnknownOption(
-  Schema.Struct({
-    type: Schema.Literal('session.deleted'),
-    data: Schema.Struct({
-      sessionID: Schema.String,
-    }),
-  }),
-);
-
-const decodeSessionCreated = Schema.decodeUnknownOption(
-  Schema.Struct({
-    type: Schema.Literal('session.created'),
-    data: Schema.Struct({
-      sessionID: Schema.String,
-      parentID: Schema.optionalKey(Schema.String),
-    }),
-  }),
-);
-
-const decodeToolProgress = Schema.decodeUnknownOption(
-  Schema.Struct({
-    type: Schema.Literal('session.tool.progress'),
-    data: Schema.Struct({
-      id: Schema.String,
-      metadata: Schema.Unknown,
-    }),
-  }),
-);
-
 const decodeAgentModel = Schema.decodeUnknownOption(
   Schema.Struct({
     providerID: Schema.String,
@@ -118,29 +98,142 @@ const decodeAgentModel = Schema.decodeUnknownOption(
   }),
 );
 
-const decodeChildSessionEvent = Schema.decodeUnknownOption(
+const NonNegativeFinite = Schema.Finite.check(Schema.isGreaterThanOrEqualTo(0));
+const PositiveInt = Schema.Int.check(Schema.isGreaterThan(0));
+
+const decodeString = Schema.decodeUnknownOption(Schema.String);
+const decodeFinite = Schema.decodeUnknownOption(Schema.Finite);
+const decodeStepTokens = Schema.decodeUnknownOption(
   Schema.Struct({
-    type: Schema.Literals([
-      'session.step.ended',
-      'session.tool.failed',
-      'session.execution.succeeded',
-      'session.execution.failed',
-      'session.execution.interrupted',
-    ]),
-    data: Schema.Struct({
-      sessionID: Schema.String,
-      reason: Schema.optionalKey(Schema.String),
+    input: NonNegativeFinite,
+    output: NonNegativeFinite,
+    reasoning: NonNegativeFinite,
+    cache: Schema.Struct({
+      read: NonNegativeFinite,
+      write: NonNegativeFinite,
     }),
   }),
 );
+const decodeCost = Schema.decodeUnknownOption(NonNegativeFinite);
+const decodeFinish = Schema.decodeUnknownOption(FinishReasonSchema);
+const decodeFiles = Schema.decodeUnknownOption(Schema.Array(Schema.String));
+const decodeExecutionError = Schema.decodeUnknownOption(
+  Schema.Struct({
+    status: Schema.optionalKey(Schema.Unknown),
+    statusCode: Schema.optionalKey(Schema.Unknown),
+    retryAfterMs: Schema.optionalKey(Schema.Unknown),
+  }),
+);
+const decodeStatus = Schema.decodeUnknownOption(Schema.Int);
+const decodeRetryAfter = Schema.decodeUnknownOption(PositiveInt);
+
+function extractTransientEvalFailure(error: EvalError) {
+  return Match.value(error).pipe(
+    Match.tag('EvalTransportError', ({ cause }) => {
+      const parsed = Option.getOrUndefined(decodeExecutionError(cause));
+      if (!parsed) {
+        return undefined;
+      }
+      const info = compact({
+        status:
+          Option.getOrUndefined(decodeStatus(parsed.status)) ?? Option.getOrUndefined(decodeStatus(parsed.statusCode)),
+        retryAfterMs: Option.getOrUndefined(decodeRetryAfter(parsed.retryAfterMs)),
+      });
+      return isTransientProviderError(info) ? info : undefined;
+    }),
+    Match.orElse(() => undefined),
+  );
+}
+
+const decodeHostEvent = Schema.decodeUnknownOption(
+  Schema.Union([
+    Schema.Struct({ type: Schema.Literal('model.updated') }),
+    Schema.Struct({ type: Schema.Literal('models-dev.refreshed') }),
+    Schema.Struct({
+      type: Schema.Literal('session.deleted'),
+      data: Schema.Struct({ sessionID: Schema.String }),
+    }),
+    Schema.Struct({
+      type: Schema.Literal('session.created'),
+      data: Schema.Struct({
+        sessionID: Schema.String,
+        parentID: Schema.optionalKey(Schema.Unknown),
+      }),
+    }),
+    Schema.Struct({
+      type: Schema.Literal('session.tool.progress'),
+      data: Schema.Struct({
+        id: Schema.String,
+        metadata: Schema.Unknown,
+      }),
+    }),
+    Schema.Struct({
+      type: Schema.Literal('session.step.started'),
+      created: Schema.optionalKey(Schema.Unknown),
+      data: Schema.Struct({
+        sessionID: Schema.String,
+        assistantMessageID: Schema.optionalKey(Schema.Unknown),
+        started: Schema.optionalKey(Schema.Unknown),
+      }),
+    }),
+    Schema.Struct({
+      type: Schema.Literal('session.step.first-token'),
+      created: Schema.optionalKey(Schema.Unknown),
+      data: Schema.Struct({
+        sessionID: Schema.String,
+        assistantMessageID: Schema.optionalKey(Schema.Unknown),
+      }),
+    }),
+    Schema.Struct({
+      type: Schema.Literal('session.step.ended'),
+      data: Schema.Struct({
+        sessionID: Schema.String,
+        assistantMessageID: Schema.optionalKey(Schema.Unknown),
+        tokens: Schema.optionalKey(Schema.Unknown),
+        cost: Schema.optionalKey(Schema.Unknown),
+        finish: Schema.optionalKey(Schema.Unknown),
+        files: Schema.optionalKey(Schema.Unknown),
+      }),
+    }),
+    Schema.Struct({
+      type: Schema.Literal('session.tool.failed'),
+      data: Schema.Struct({ sessionID: Schema.String }),
+    }),
+    Schema.Struct({
+      type: Schema.Literal('session.execution.succeeded'),
+      data: Schema.Struct({ sessionID: Schema.String }),
+    }),
+    Schema.Struct({
+      type: Schema.Literal('session.execution.failed'),
+      data: Schema.Struct({
+        sessionID: Schema.String,
+        error: Schema.optionalKey(Schema.Unknown),
+      }),
+    }),
+    Schema.Struct({
+      type: Schema.Literal('session.execution.interrupted'),
+      data: Schema.Struct({
+        sessionID: Schema.String,
+        reason: Schema.optionalKey(Schema.Unknown),
+      }),
+    }),
+  ]),
+);
+
+type StepUpReason = Data.TaggedEnum<{
+  readonly History: { readonly escalation: EscalationMatch };
+  readonly CircuitBreaker: { readonly cooldownUntil: number };
+}>;
+
+const StepUpReason = Data.taggedEnum<StepUpReason>();
 
 const decodeChildSessionMetadata = Schema.decodeUnknownOption(
   Schema.Struct({
-    sessionID: Schema.optionalKey(Schema.String),
-    sessionId: Schema.optionalKey(Schema.String),
-    childSessionID: Schema.optionalKey(Schema.String),
-    childSessionId: Schema.optionalKey(Schema.String),
-    status: Schema.optionalKey(Schema.String),
+    sessionID: Schema.optionalKey(Schema.Unknown),
+    sessionId: Schema.optionalKey(Schema.Unknown),
+    childSessionID: Schema.optionalKey(Schema.Unknown),
+    childSessionId: Schema.optionalKey(Schema.Unknown),
+    status: Schema.optionalKey(Schema.Unknown),
   }),
 );
 
@@ -151,10 +244,12 @@ function extractChildMetadata(metadata: unknown) {
   }
 
   return {
-    childSession: compactArray([parsed.sessionID, parsed.sessionId, parsed.childSessionID, parsed.childSessionId]).at(
-      0,
-    ),
-    childRunning: parsed.status === 'running',
+    childSession: compactArray(
+      [parsed.sessionID, parsed.sessionId, parsed.childSessionID, parsed.childSessionId].map((value) =>
+        Option.getOrUndefined(decodeString(value)),
+      ),
+    ).at(0),
+    childRunning: Option.getOrUndefined(decodeString(parsed.status)) === 'running',
   };
 }
 
@@ -184,6 +279,7 @@ function makeRouter(
   log: Log,
   catalogLoad: Effect.Effect<ReadonlyArray<EnabledModel>, OpenCodeError>,
   generateText: GenerateText,
+  breaker: CircuitBreaker,
 ) {
   const [cachedCatalog, invalidateCatalog] = Effect.runSync(
     Effect.cachedInvalidateWithTTL(withOperationTimeout(catalogLoad, 'catalog_load', options.timeoutMs), (exit) =>
@@ -202,9 +298,14 @@ function makeRouter(
       (exit) => (Exit.isSuccess(exit) ? Duration.infinity : 0),
     ),
   );
+  let lastKnownMetadata: Catalog | undefined;
   const getModelMetadata = cachedMetadata.pipe(
+    Effect.tap((metadata) => {
+      lastKnownMetadata = metadata;
+      return Effect.void;
+    }),
     Effect.catchCause((cause) =>
-      log('warn', 'model_metadata_load_failed', { error: Cause.pretty(cause) }).pipe(Effect.as(undefined)),
+      log('warn', 'model_metadata_load_failed', { error: Cause.pretty(cause) }).pipe(Effect.as(lastKnownMetadata)),
     ),
   );
 
@@ -226,7 +327,10 @@ function makeRouter(
     parent: ModelRef,
     catalog: ReadonlyArray<EnabledModel> | undefined,
     modelsDev: Catalog | undefined,
-  ) => resolveFastDecision(parent, catalog ?? [], compact({ routes: options.routes, modelsDev }));
+  ): FastResolution =>
+    catalog === undefined
+      ? { rungs: [], ladder: [], reason: 'no_fast_target' }
+      : resolveFastDecision(parent, catalog, compact({ routes: options.routes, modelsDev }));
 
   const resolve = (parent: ModelRef) =>
     Effect.gen(function* () {
@@ -260,19 +364,35 @@ function makeRouter(
         return undefined;
       }
 
-      const evaluator = selectEvaluator(options.evaluator, ladder);
+      const healthy = ladder.filter((rung) => !breaker.isOpen(rung.ref));
+      const configured = healthy.length > 0 ? selectEvaluator(options.evaluator, healthy) : undefined;
+      // Keep explicit evaluator failover within the configured provider so classifier prompts never cross provider boundaries.
+      const evaluator =
+        configured && breaker.isOpen(configured)
+          ? healthy.find((rung) => rung.ref.providerID === configured.providerID)?.ref
+          : configured;
       if (!evaluator) {
-        yield* log('info', 'evaluator_disabled', { parent });
+        yield* log('info', options.evaluator === 'none' ? 'evaluator_disabled' : 'all_rungs_in_cooldown', { parent });
         return undefined;
       }
 
-      const evaluation = yield* dependencies.evaluate(generateText, {
-        evaluator,
-        parent,
-        ladder,
-        task,
-        timeoutMs: options.timeoutMs,
-      });
+      const evaluation = yield* dependencies
+        .evaluate(generateText, {
+          evaluator,
+          parent,
+          ladder,
+          task,
+          timeoutMs: options.timeoutMs,
+        })
+        .pipe(
+          Effect.tapError((error) => {
+            const failure = extractTransientEvalFailure(error);
+            if (failure) {
+              breaker.trip(formatModelRef(evaluator), failure.retryAfterMs);
+            }
+            return Effect.void;
+          }),
+        );
 
       const verdict = verdictFromEval(evaluation, ladder, options.confidenceMin);
       const fast = verdict.action === 'downgrade' ? verdict.rung.ref : cheapest.ref;
@@ -381,6 +501,8 @@ export type RouterHostContext = {
         | 'session.deleted'
         | 'session.created'
         | 'session.tool.progress'
+        | 'session.step.started'
+        | 'session.step.first-token'
         | 'session.step.ended'
         | 'session.tool.failed'
         | 'session.execution.succeeded'
@@ -434,6 +556,7 @@ export function attachRouter(
 
   return Effect.gen(function* () {
     const options = parseOptions(ctx.options);
+    const breaker = createCircuitBreaker(dependencies.now);
     const { resolve, route, invalidate } = makeRouter(
       dependencies,
       options,
@@ -443,34 +566,51 @@ export function attachRouter(
         Effect.suspend(() => ctx.model.list()),
       ).pipe(Effect.map((response) => catalogFromModels(response.data))),
       ctx.experimental.generate.text,
+      breaker,
     );
 
-    const trackerOptions = Match.value(options.vectors.enabled).pipe(
-      Match.when(true, () => ({
-        createEmbedder: () =>
-          dependencies.createEmbedder(options.vectors, {
-            onError: (cause) => hostLog('warn', 'embedder_load_failed', { error: Cause.pretty(cause) }),
-          }),
-      })),
-      Match.when(false, () => ({})),
-      Match.exhaustive,
-    );
+    const onSettled = (notice: SettledRunNotice) => {
+      if (notice.outcome === 'provider_error') {
+        breaker.trip(notice.chosenModel, notice.retryAfterMs, notice.settledAt);
+      } else if (notice.confirmedSuccess) {
+        breaker.recordSuccess(notice.chosenModel, notice.settledAt);
+      }
+    };
 
+    const trackerOptions = {
+      onSettled,
+      ...Match.value(options.vectors.enabled).pipe(
+        Match.when(true, () => ({
+          createEmbedder: () =>
+            dependencies.createEmbedder(options.vectors, {
+              onError: (cause) => hostLog('warn', 'embedder_load_failed', { error: Cause.pretty(cause) }),
+            }),
+        })),
+        Match.when(false, () => ({})),
+        Match.exhaustive,
+      ),
+    };
+
+    const fallbackTracker = createInMemoryTracker(dependencies.now, onSettled);
     const tracker = yield* Match.value(options.telemetry).pipe(
       Match.when(true, () =>
-        openTelemetryTracker(options.telemetryPath ?? defaultTelemetryDbPath(), Date.now, trackerOptions).pipe(
+        openTelemetryTracker(options.telemetryPath ?? defaultTelemetryDbPath(), dependencies.now, trackerOptions).pipe(
           Effect.catchCause((cause) =>
             hostLog('warn', 'telemetry_init_failed', { error: Cause.pretty(cause) }).pipe(
-              Effect.as(noopTelemetryTracker),
+              Effect.andThen(fallbackTracker),
             ),
           ),
         ),
       ),
-      Match.when(false, () => Effect.succeed(noopTelemetryTracker)),
+      Match.when(false, () => fallbackTracker),
       Match.exhaustive,
     );
 
-    const syncedInstructions = new Map<string, string | null>();
+    // Pin each root session's routing instructions per parent model to avoid mid-session KV prefix cache invalidation.
+    const syncedInstructions = new Map<
+      string,
+      { readonly parent: string; readonly instruction: string | null; readonly ladder: ReadonlyArray<LadderRung> }
+    >();
 
     const syncSessionInstructions = (sessionID: SessionID) =>
       Effect.gen(function* () {
@@ -484,25 +624,42 @@ export function attachRouter(
         }
 
         const parent = toModelRef(session.model);
-        const { resolution } = yield* resolve(parent);
-        const next = resolution.ladder.length > 0 ? buildRoutingInstruction(parent, resolution.ladder) : null;
-
-        if (syncedInstructions.get(sessionID) === next) {
+        const parentKey = formatModelRef(parent);
+        const existing = syncedInstructions.get(sessionID);
+        if (existing?.parent === parentKey) {
           return;
         }
 
-        if (next === null) {
-          yield* hostRequest(
-            'session.instructions.remove',
-            ctx.session.instructions.entry.remove({ sessionID, key: INSTRUCTION_KEY }),
-          );
-        } else {
-          yield* hostRequest(
-            'session.instructions.put',
-            ctx.session.instructions.entry.put({ sessionID, key: INSTRUCTION_KEY, value: next }),
-          );
+        const { catalog, modelsDev, resolution } = yield* resolve(parent);
+        if (catalog === undefined || (modelsDev === undefined && resolution.reason === 'explicit_route')) {
+          if (existing !== undefined) {
+            if (existing.instruction !== null) {
+              yield* hostRequest(
+                'session.instructions.remove',
+                ctx.session.instructions.entry.remove({ sessionID, key: INSTRUCTION_KEY }),
+              );
+            }
+            syncedInstructions.delete(sessionID);
+          }
+          return;
         }
-        syncedInstructions.set(sessionID, next);
+
+        const next = resolution.ladder.length > 0 ? buildRoutingInstruction(parent, resolution.ladder) : null;
+
+        if (existing === undefined || existing.instruction !== next) {
+          if (next === null) {
+            yield* hostRequest(
+              'session.instructions.remove',
+              ctx.session.instructions.entry.remove({ sessionID, key: INSTRUCTION_KEY }),
+            );
+          } else {
+            yield* hostRequest(
+              'session.instructions.put',
+              ctx.session.instructions.entry.put({ sessionID, key: INSTRUCTION_KEY, value: next }),
+            );
+          }
+        }
+        syncedInstructions.set(sessionID, { parent: parentKey, instruction: next, ladder: resolution.ladder });
       }).pipe(Effect.catchCause((cause) => hostLog('warn', 'instruction_sync_failed', { error: Cause.pretty(cause) })));
 
     yield* ctx.session.hook('prompt', (event) => syncSessionInstructions(event.sessionID));
@@ -515,6 +672,8 @@ export function attachRouter(
           'session.deleted',
           'session.created',
           'session.tool.progress',
+          'session.step.started',
+          'session.step.first-token',
           'session.step.ended',
           'session.tool.failed',
           'session.execution.succeeded',
@@ -523,50 +682,100 @@ export function attachRouter(
         ],
       })
       .pipe(
-        Stream.runForEach((event) => {
-          const deleted = Option.getOrUndefined(decodeSessionDeleted(event));
-          if (deleted) {
-            syncedInstructions.delete(deleted.data.sessionID);
-            return tracker.forgetChildSession(deleted.data.sessionID);
-          }
-
-          const created = Option.getOrUndefined(decodeSessionCreated(event));
-          if (created) {
-            if (created.data.parentID) {
-              return tracker.trackChildSession({
-                childSession: created.data.sessionID,
-                parentSession: created.data.parentID,
-              });
-            }
+        Stream.runForEach((rawEvent) => {
+          const event = Option.getOrUndefined(decodeHostEvent(rawEvent));
+          if (!event) {
             return Effect.void;
           }
 
-          const progress = Option.getOrUndefined(decodeToolProgress(event));
-          if (progress) {
-            const { childSession } = extractChildMetadata(progress.data.metadata);
-            if (childSession) {
-              return tracker.bindChildSession({ id: progress.data.id, childSession });
-            }
-            return Effect.void;
-          }
-
-          const childEvent = Option.getOrUndefined(decodeChildSessionEvent(event));
-          if (childEvent) {
-            const { sessionID, reason } = childEvent.data;
-            return tracker.recordChildEvent(
-              Match.value(childEvent.type).pipe(
-                Match.withReturnType<ChildSessionEvent>(),
-                Match.when('session.execution.interrupted', () => ({
+          return Match.value(event).pipe(
+            Match.discriminatorsExhaustive('type')({
+              'model.updated': () => invalidate,
+              'models-dev.refreshed': () => invalidate,
+              'session.deleted': ({ data }) => {
+                syncedInstructions.delete(data.sessionID);
+                return tracker.forgetChildSession(data.sessionID);
+              },
+              'session.created': ({ data }) => {
+                const parentID = Option.getOrUndefined(decodeString(data.parentID));
+                return parentID
+                  ? tracker.trackChildSession({ childSession: data.sessionID, parentSession: parentID })
+                  : Effect.void;
+              },
+              'session.tool.progress': ({ data }) => {
+                const { childSession } = extractChildMetadata(data.metadata);
+                return childSession ? tracker.bindChildSession({ id: data.id, childSession }) : Effect.void;
+              },
+              'session.step.started': ({ created, data }) =>
+                tracker.recordChildEvent(
+                  compact({
+                    type: 'session.step.started' as const,
+                    childSession: data.sessionID,
+                    stepId: Option.getOrUndefined(decodeString(data.assistantMessageID)),
+                    startedAt:
+                      Option.getOrUndefined(decodeFinite(data.started)) ?? Option.getOrUndefined(decodeFinite(created)),
+                  }),
+                ),
+              'session.step.first-token': ({ created, data }) =>
+                tracker.recordChildEvent(
+                  compact({
+                    type: 'session.step.first-token' as const,
+                    childSession: data.sessionID,
+                    stepId: Option.getOrUndefined(decodeString(data.assistantMessageID)),
+                    at: Option.getOrUndefined(decodeFinite(created)),
+                  }),
+                ),
+              'session.step.ended': ({ data }) => {
+                const tokens = Option.getOrUndefined(decodeStepTokens(data.tokens));
+                return tracker.recordChildEvent(
+                  compact({
+                    type: 'session.step.ended' as const,
+                    childSession: data.sessionID,
+                    stepId: Option.getOrUndefined(decodeString(data.assistantMessageID)),
+                    tokens: tokens
+                      ? {
+                          input: tokens.input,
+                          output: tokens.output,
+                          reasoning: tokens.reasoning,
+                          cacheRead: tokens.cache.read,
+                          cacheWrite: tokens.cache.write,
+                        }
+                      : undefined,
+                    costUsd: Option.getOrUndefined(decodeCost(data.cost)),
+                    finish: Option.getOrUndefined(decodeFinish(data.finish)),
+                    files: Option.getOrUndefined(decodeFiles(data.files)),
+                  }),
+                );
+              },
+              'session.tool.failed': ({ data }) =>
+                tracker.recordChildEvent({ type: 'session.tool.failed', childSession: data.sessionID }),
+              'session.execution.succeeded': ({ data }) =>
+                tracker.recordChildEvent({ type: 'session.execution.succeeded', childSession: data.sessionID }),
+              'session.execution.failed': ({ data }) => {
+                const rawError = Option.getOrUndefined(decodeExecutionError(data.error));
+                const error = rawError
+                  ? compact({
+                      status: Option.getOrUndefined(decodeStatus(rawError.status)),
+                      retryAfterMs: Option.getOrUndefined(decodeRetryAfter(rawError.retryAfterMs)),
+                    })
+                  : undefined;
+                return tracker.recordChildEvent(
+                  compact({
+                    type: 'session.execution.failed' as const,
+                    childSession: data.sessionID,
+                    transient: isTransientProviderError(error),
+                    retryAfterMs: error?.retryAfterMs,
+                  }),
+                );
+              },
+              'session.execution.interrupted': ({ data }) =>
+                tracker.recordChildEvent({
                   type: 'session.execution.interrupted',
-                  childSession: sessionID,
-                  reason: toInterruptReason(reason),
-                })),
-                Match.orElse((type) => ({ type, childSession: sessionID })),
-              ),
-            );
-          }
-
-          return invalidate;
+                  childSession: data.sessionID,
+                  reason: toInterruptReason(Option.getOrUndefined(decodeString(data.reason))),
+                }),
+            }),
+          );
         }),
         Effect.catchCause((cause) => hostLog('warn', 'event_subscribe_failed', { error: Cause.pretty(cause) })),
         Effect.forkScoped,
@@ -620,10 +829,27 @@ export function attachRouter(
         }
 
         const { catalog, modelsDev, resolution } = yield* resolve(parent);
-        const choice = classifyParentModel(rawModel, parent, resolution.ladder, catalog);
-        const task = target.kind === 't3' ? target.t3.task : { agent: target.input.agent, prompt: target.input.prompt };
         const parentModel = formatModelRef(parent);
+        const pinned = syncedInstructions.get(event.sessionID);
+        const advertisedLadder = pinned?.parent === parentModel ? pinned.ladder : undefined;
+        const choice = classifyParentModel(rawModel, parent, resolution.ladder, catalog, advertisedLadder);
+        const task = target.kind === 't3' ? target.t3.task : { agent: target.input.agent, prompt: target.input.prompt };
         const identityOf = (ref: ModelRef) => resolveModelIdentity(ref, catalog, modelsDev);
+        const checkStepUp = Effect.fnUntraced(function* (ref: ModelRef) {
+          const cooldownUntil = breaker.cooldownUntil(ref);
+          if (cooldownUntil !== undefined) {
+            return StepUpReason.CircuitBreaker({ cooldownUntil });
+          }
+          const identity = identityOf(ref);
+          const escalation = yield* tracker.checkEscalation({
+            chosenModel: identity.canonical,
+            qualifiedModel: identity.qualified,
+            canonicalResolved: identity.resolved,
+            agent: task.agent,
+            prompt: task.prompt,
+          });
+          return escalation ? StepUpReason.History({ escalation }) : undefined;
+        });
         const recordRun = (chosenRef: ModelRef, chosenTier: ChosenTier, decisionSource: DecisionSource) => {
           const identity = identityOf(chosenRef);
           return tracker.recordStart({
@@ -642,25 +868,45 @@ export function attachRouter(
           });
         };
 
-        const applyEscalation = (
+        const applyStepUp = (
           chosenIndex: number,
           chosenModel: string,
           fromParentChoice: boolean,
-          escalation: EscalationMatch,
-        ) =>
-          Match.value(stepUpTarget(parent, resolution.ladder, chosenIndex)).pipe(
+          stepUp: StepUpReason,
+        ) => {
+          const decisionSource: DecisionSource = Match.value(stepUp).pipe(
+            Match.tagsExhaustive({
+              History: () => 'escalated' as const,
+              CircuitBreaker: () => 'circuit_breaker' as const,
+            }),
+          );
+          const logStepUp = (to: string, fast?: ModelRef) =>
+            Match.value(stepUp).pipe(
+              Match.tagsExhaustive({
+                History: ({ escalation }) =>
+                  hostLog(
+                    'info',
+                    'history_escalated',
+                    compact({ parent, fast, escalation: { from: chosenModel, to, ...escalation } }),
+                  ),
+                CircuitBreaker: ({ cooldownUntil }) =>
+                  hostLog(
+                    'info',
+                    'circuit_breaker_step_up',
+                    compact({ parent, fast, circuitBreaker: { from: chosenModel, to, cooldownUntil } }),
+                  ),
+              }),
+            );
+
+          return Match.value(breaker.selectHealthyStepUp(parent, resolution.ladder, chosenIndex)).pipe(
             Match.tagsExhaustive({
               Rung: ({ rung }) =>
                 Effect.gen(function* () {
-                  const escalatedModel = formatModelRef(rung.ref);
+                  const steppedModel = formatModelRef(rung.ref);
                   if (target.kind === 'native') {
-                    target.input.model = escalatedModel;
-                    yield* hostLog('info', 'history_escalated', {
-                      parent,
-                      fast: rung.ref,
-                      escalation: { from: chosenModel, to: escalatedModel, ...escalation },
-                    });
-                    yield* recordRun(rung.ref, rung.tier, 'escalated');
+                    target.input.model = steppedModel;
+                    yield* logStepUp(steppedModel, rung.ref);
+                    yield* recordRun(rung.ref, rung.tier, decisionSource);
                     return;
                   }
 
@@ -674,31 +920,25 @@ export function attachRouter(
                     return;
                   }
 
-                  yield* hostLog('info', 'history_escalated', {
-                    parent,
-                    fast: rung.ref,
-                    escalation: { from: chosenModel, to: escalatedModel, ...escalation },
-                  });
-                  yield* recordRun(rung.ref, rung.tier, 'escalated');
+                  yield* logStepUp(steppedModel, rung.ref);
+                  yield* recordRun(rung.ref, rung.tier, decisionSource);
                 }),
               Parent: ({ ref }) =>
                 Effect.gen(function* () {
-                  const escalatedModel = formatModelRef(ref);
+                  const steppedModel = formatModelRef(ref);
                   if (fromParentChoice) {
                     if (target.kind === 'native') {
-                      target.input.model = escalatedModel;
+                      target.input.model = steppedModel;
                     } else {
                       target.t3.stripModel();
                     }
                   }
-                  yield* hostLog('info', 'history_escalated', {
-                    parent,
-                    escalation: { from: chosenModel, to: escalatedModel, ...escalation },
-                  });
-                  yield* recordRun(ref, 'parent', 'escalated');
+                  yield* logStepUp(steppedModel);
+                  yield* recordRun(ref, 'parent', decisionSource);
                 }),
             }),
           );
+        };
 
         switch (choice.kind) {
           case ParentChoiceKind.keptParent:
@@ -707,17 +947,39 @@ export function attachRouter(
             return;
           case ParentChoiceKind.downgraded: {
             const chosenModel = formatModelRef(choice.rung.ref);
-            const chosenIdentity = identityOf(choice.rung.ref);
-            const chosenIndex = resolution.ladder.indexOf(choice.rung);
-            const escalation = yield* tracker.checkEscalation({
-              chosenModel: chosenIdentity.canonical,
-              qualifiedModel: chosenIdentity.qualified,
-              canonicalResolved: chosenIdentity.resolved,
-              agent: task.agent,
-              prompt: task.prompt,
-            });
-            if (escalation) {
-              yield* applyEscalation(chosenIndex, chosenModel, true, escalation);
+            const exactIndex = resolution.ladder.indexOf(choice.rung);
+            const sameModelIndex =
+              exactIndex >= 0
+                ? exactIndex
+                : resolution.ladder.findIndex(
+                    (rung) =>
+                      rung.ref.providerID === choice.rung.ref.providerID &&
+                      rung.ref.modelID === choice.rung.ref.modelID,
+                  );
+            const chosenIndex = sameModelIndex >= 0 ? sameModelIndex : resolution.ladder.length;
+            const stepUp = yield* checkStepUp(choice.rung.ref);
+            if (stepUp) {
+              yield* applyStepUp(chosenIndex, chosenModel, true, stepUp);
+              return;
+            }
+            const variantStillSupported =
+              exactIndex >= 0 ||
+              choice.rung.ref.variant === undefined ||
+              catalog === undefined ||
+              catalog.some(
+                (model) =>
+                  model.providerID === choice.rung.ref.providerID &&
+                  model.modelID === choice.rung.ref.modelID &&
+                  model.variants?.has(choice.rung.ref.variant ?? ''),
+              );
+            if (sameModelIndex < 0 || !variantStillSupported) {
+              if (target.kind === 'native') {
+                target.input.model = parentModel;
+              } else {
+                target.t3.stripModel();
+              }
+              yield* hostLog('info', 'advertised_rung_ineligible', { parent, incoming: rawModel });
+              yield* recordRun(parent, 'parent', 'fallback_keep');
               return;
             }
             yield* hostLog('info', 'parent_downgraded', {
@@ -727,7 +989,7 @@ export function attachRouter(
               routing: {
                 reason: resolution.reason,
                 rungs: resolution.rungs,
-                rung: chosenIndex,
+                rung: sameModelIndex,
                 ...resolution.details,
               },
             });
@@ -775,16 +1037,9 @@ export function attachRouter(
 
         const { fast } = routed;
         const fastModel = formatModelRef(fast);
-        const fastIdentity = identityOf(fast);
-        const escalation = yield* tracker.checkEscalation({
-          chosenModel: fastIdentity.canonical,
-          qualifiedModel: fastIdentity.qualified,
-          canonicalResolved: fastIdentity.resolved,
-          agent: task.agent,
-          prompt: task.prompt,
-        });
-        if (escalation) {
-          yield* applyEscalation(routed.verdict.index, fastModel, false, escalation);
+        const stepUp = yield* checkStepUp(fast);
+        if (stepUp) {
+          yield* applyStepUp(routed.verdict.index, fastModel, false, stepUp);
           return;
         }
 

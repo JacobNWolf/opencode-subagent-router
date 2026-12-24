@@ -12,6 +12,7 @@ import {
   bindChildSessionInStore,
   ChildExecutionTerminal,
   classifyOutcome,
+  createInMemoryTracker,
   emptyTrackerStore,
   forgetChildSessionInStore,
   hashPrompt,
@@ -24,6 +25,7 @@ import {
   tokenizePrompt,
   trackChildSessionInStore,
 } from '../src/telemetry/tracker';
+import type { SettledRunNotice } from '../src/telemetry/tracker';
 import { opus, setupPlugin, sonnet } from './plugin-fixture';
 
 type RunRow = {
@@ -46,7 +48,28 @@ type RunRow = {
   tool_errors: number;
   parent_retried: number;
   outcome: string | null;
+  input_tokens: number | null;
+  output_tokens: number | null;
+  reasoning_tokens: number | null;
+  cache_read_tokens: number | null;
+  cache_write_tokens: number | null;
+  cost_usd: number | null;
+  ttft_ms: number | null;
+  finish_reason: string | null;
+  files_touched: string | null;
 };
+
+const emptyStepMetrics = {
+  inputTokens: null,
+  outputTokens: null,
+  reasoningTokens: null,
+  cacheReadTokens: null,
+  cacheWriteTokens: null,
+  costUsd: null,
+  ttftMs: null,
+  finishReason: null,
+  filesTouched: null,
+} as const;
 
 type SubagentTaskInput = {
   agent: string;
@@ -58,6 +81,23 @@ const listFilesTask = (): SubagentTaskInput => ({
   agent: 'explore',
   prompt: 'list files',
 });
+
+const startStepRun = (store: typeof emptyTrackerStore, id: string, transport: 'native' | 't3', now: number) =>
+  startRunInStore(
+    store,
+    {
+      id,
+      parentSession: 'ses_root',
+      transport,
+      agent: 'explore',
+      parentModel: 'anthropic/claude-opus#high',
+      chosenModel: 'anthropic/claude-sonnet#low',
+      chosenTier: 'lookup',
+      decisionSource: 'parent',
+      prompt: `task ${id}`,
+    },
+    now,
+  );
 
 function readRuns(dbPath: string): Array<RunRow> {
   const db = new Database(dbPath, { readonly: true });
@@ -109,6 +149,15 @@ describe('telemetry db', () => {
           toolErrors: 1,
           parentRetried: 0,
           outcome: 'ok',
+          inputTokens: 2100,
+          outputTokens: 90,
+          reasoningTokens: 15,
+          cacheReadTokens: 1800,
+          cacheWriteTokens: 200,
+          costUsd: 0.0042,
+          ttftMs: 140,
+          finishReason: 'stop',
+          filesTouched: '["src/index.ts"]',
         });
 
         yield* repo.markRetried({ id: 'run_1' });
@@ -138,11 +187,20 @@ describe('telemetry db', () => {
         tool_errors: 1,
         parent_retried: 1,
         outcome: 'retried',
+        input_tokens: 2100,
+        output_tokens: 90,
+        reasoning_tokens: 15,
+        cache_read_tokens: 1800,
+        cache_write_tokens: 200,
+        cost_usd: 0.0042,
+        ttft_ms: 140,
+        finish_reason: 'stop',
+        files_touched: '["src/index.ts"]',
       },
     ]);
   });
 
-  test('markRetried preserves failure and cancelled outcomes and confirms abandoned runs as interrupted', async () => {
+  test('markRetried preserves failure, provider_error, and cancelled outcomes and confirms abandoned runs as interrupted', async () => {
     const rows = await Effect.runPromise(
       Effect.gen(function* () {
         const repo = yield* makeTelemetryRepo;
@@ -150,6 +208,7 @@ describe('telemetry db', () => {
 
         for (const [id, status, outcome] of [
           ['run_err', 'error', 'error'],
+          ['run_provider_err', 'error', 'provider_error'],
           ['run_int', 'interrupted', 'interrupted'],
           ['run_thrash', 'completed', 'thrash'],
           ['run_ok', 'completed', 'ok'],
@@ -179,6 +238,7 @@ describe('telemetry db', () => {
             toolErrors: 0,
             parentRetried: 0,
             outcome,
+            ...emptyStepMetrics,
           });
           yield* repo.markRetried({ id });
         }
@@ -197,42 +257,65 @@ describe('telemetry db', () => {
       { id: 'run_err', parent_retried: 1, outcome: 'error' },
       { id: 'run_int', parent_retried: 1, outcome: 'interrupted' },
       { id: 'run_ok', parent_retried: 1, outcome: 'retried' },
+      { id: 'run_provider_err', parent_retried: 1, outcome: 'provider_error' },
       { id: 'run_thrash', parent_retried: 1, outcome: 'thrash' },
     ]);
   });
 
-  test('migration 0003 reclassifies unretried legacy interrupts as abandoned', async () => {
+  test('migrations 0003 and 0004 upgrade a pre-0003 database cleanly and reclassify unretried legacy interrupts', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'subagent-router-migrate-'));
     const dbPath = join(dir, 'runs.db');
     try {
-      await Effect.runPromise(Effect.void.pipe(Effect.provide(makeTelemetryLayer(dbPath))));
       const db = new Database(dbPath);
+      db.run(`CREATE TABLE effect_sql_migrations (
+        migration_id INTEGER PRIMARY KEY NOT NULL,
+        created_at DATETIME NOT NULL DEFAULT current_timestamp,
+        name VARCHAR(255) NOT NULL
+      )`);
+      db.run(`INSERT INTO effect_sql_migrations (migration_id, name) VALUES
+        (1, 'create_routing_runs'),
+        (2, 'create_prompt_vectors')`);
+      db.run(`CREATE TABLE routing_runs (
+        id TEXT PRIMARY KEY, created_at INTEGER NOT NULL, parent_session TEXT NOT NULL, child_session TEXT,
+        transport TEXT NOT NULL, agent TEXT, parent_model TEXT NOT NULL, chosen_model TEXT NOT NULL,
+        chosen_tier TEXT NOT NULL, decision_source TEXT NOT NULL, prompt_hash TEXT NOT NULL,
+        prompt_preview TEXT NOT NULL, prompt_chars INTEGER NOT NULL, status TEXT, duration_ms INTEGER,
+        child_steps INTEGER NOT NULL DEFAULT 0, tool_errors INTEGER NOT NULL DEFAULT 0,
+        parent_retried INTEGER NOT NULL DEFAULT 0, outcome TEXT
+      )`);
       db.run(`INSERT INTO routing_runs (
         id, created_at, parent_session, transport, parent_model, chosen_model, chosen_tier,
         decision_source, prompt_hash, prompt_preview, prompt_chars, status, parent_retried, outcome
       ) VALUES
         ('legacy_unretried', 1, 'ses', 'native', 'p', 'c', 'lookup', 'parent', 'h', 'x', 1, 'interrupted', 0, 'interrupted'),
         ('legacy_retried', 1, 'ses', 'native', 'p', 'c', 'lookup', 'parent', 'h', 'x', 1, 'interrupted', 1, 'interrupted')`);
-      db.run('DELETE FROM effect_sql_migrations WHERE migration_id = 3');
       db.close();
 
       await Effect.runPromise(Effect.void.pipe(Effect.provide(makeTelemetryLayer(dbPath))));
 
-      expect(readRuns(dbPath).map(({ id, outcome }) => ({ id, outcome }))).toEqual([
-        { id: 'legacy_retried', outcome: 'interrupted' },
-        { id: 'legacy_unretried', outcome: 'abandoned' },
+      expect(
+        readRuns(dbPath).map(({ id, outcome, input_tokens, files_touched }) => ({
+          id,
+          outcome,
+          input_tokens,
+          files_touched,
+        })),
+      ).toEqual([
+        { id: 'legacy_retried', outcome: 'interrupted', input_tokens: null, files_touched: null },
+        { id: 'legacy_unretried', outcome: 'abandoned', input_tokens: null, files_touched: null },
       ]);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
   });
 
-  test('findSettledVectors excludes cancelled and abandoned runs from escalation history', async () => {
+  test('findSettledVectors excludes cancelled, abandoned, and provider_error runs from escalation history', async () => {
     const outcomes = await Effect.runPromise(
       Effect.gen(function* () {
         const repo = yield* makeTelemetryRepo;
         for (const [outcome, status] of [
           ['error', 'error'],
+          ['provider_error', 'error'],
           ['cancelled', 'interrupted'],
           ['abandoned', 'interrupted'],
           ['ok', 'completed'],
@@ -260,6 +343,7 @@ describe('telemetry db', () => {
             toolErrors: 0,
             parentRetried: 0,
             outcome,
+            ...emptyStepMetrics,
           });
           yield* repo.insertVector({
             runId: outcome,
@@ -336,6 +420,26 @@ describe('telemetry tracker reducer', () => {
     ).toBe('thrash');
     expect(
       classifyOutcome({
+        status: 'error',
+        transientError: true,
+        chosenTier: 'lookup',
+        childSteps: 0,
+        toolErrors: 0,
+        parentRetried: false,
+      }),
+    ).toBe('provider_error');
+    expect(
+      classifyOutcome({
+        status: 'completed',
+        finishReason: 'length',
+        chosenTier: 'bounded',
+        childSteps: 1,
+        toolErrors: 0,
+        parentRetried: false,
+      }),
+    ).toBe('thrash');
+    expect(
+      classifyOutcome({
         status: 'completed',
         chosenTier: 'bounded',
         childSteps: 12,
@@ -397,6 +501,7 @@ describe('telemetry tracker reducer', () => {
         toolErrors: 1,
         parentRetried: 0,
         outcome: 'ok',
+        ...emptyStepMetrics,
       });
     }
 
@@ -974,9 +1079,31 @@ describe('plugin telemetry integration', () => {
         result: { metadata: { sessionID: 'ses_async_1', status: 'running' } },
       });
 
-      // Child runs asynchronously AFTER execute.after has returned.
-      await emit({ type: 'session.step.ended', data: { sessionID: 'ses_async_1' } });
-      await emit({ type: 'session.step.ended', data: { sessionID: 'ses_async_1' } });
+      // Child runs asynchronously AFTER execute.after has returned, with rich step usage and TTFT events.
+      await emit({ type: 'session.step.started', data: { sessionID: 'ses_async_1' } });
+      await emit({ type: 'session.step.started', data: { sessionID: 'ses_async_1' } });
+      await emit({ type: 'session.step.first-token', data: { sessionID: 'ses_async_1' } });
+      await emit({ type: 'session.step.first-token', data: { sessionID: 'ses_async_1' } });
+      await emit({
+        type: 'session.step.ended',
+        data: {
+          sessionID: 'ses_async_1',
+          finish: 'tool-calls',
+          cost: 0.002,
+          tokens: { input: 2000, output: 50, reasoning: 10, cache: { read: 0, write: 100 } },
+          files: ['src/index.ts'],
+        },
+      });
+      await emit({
+        type: 'session.step.ended',
+        data: {
+          sessionID: 'ses_async_1',
+          finish: 'stop',
+          cost: 0.001,
+          tokens: { input: 500, output: 20, reasoning: 5, cache: { read: 1900, write: 0 } },
+          files: ['src/index.ts', 'src/telemetry/tracker.ts'],
+        },
+      });
       await emit({ type: 'session.tool.failed', data: { sessionID: 'ses_async_1' } });
       await emit({ type: 'session.tool.failed', data: { sessionID: 'ses_async_1' } });
       await emit({ type: 'session.tool.failed', data: { sessionID: 'ses_async_1' } });
@@ -1088,6 +1215,46 @@ describe('plugin telemetry integration', () => {
       });
       await emit({ type: 'session.deleted', data: { sessionID: 'ses_async_deleted' } });
 
+      // 8. Malformed optional fields on active child events preserve valid TTFT, cost, finish, files, and error: null settlement.
+      await fixture.run(
+        'subagent',
+        { agent: 'explore', prompt: 'active child with malformed optional event fields' },
+        'ses_root',
+        'call_malformed_fields',
+      );
+      await fixture.after({
+        id: 'call_malformed_fields',
+        tool: 'subagent',
+        sessionID: 'ses_root',
+        status: 'completed',
+        result: { metadata: { sessionID: 'ses_malformed', status: 'running' } },
+      });
+      await emit({
+        type: 'session.step.started',
+        created: 1000,
+        data: { sessionID: 'ses_malformed', assistantMessageID: 123, started: 'bad' },
+      });
+      await emit({
+        type: 'session.step.first-token',
+        created: 1125,
+        data: { sessionID: 'ses_malformed', assistantMessageID: 123 },
+      });
+      await emit({
+        type: 'session.step.ended',
+        data: {
+          sessionID: 'ses_malformed',
+          assistantMessageID: 123,
+          tokens: { input: 'bad' },
+          cost: 0.005,
+          finish: 'length',
+          files: ['src/index.ts'],
+        },
+      });
+      await emit({
+        type: 'session.execution.failed',
+        data: { sessionID: 'ses_malformed', error: null },
+      });
+
       await fixture.run(
         'subagent',
         { agent: 'explore', prompt: 'deferred run active at scope shutdown' },
@@ -1111,7 +1278,16 @@ describe('plugin telemetry integration', () => {
         child_steps: 2,
         tool_errors: 3,
         outcome: 'thrash',
+        input_tokens: 2500,
+        output_tokens: 70,
+        reasoning_tokens: 15,
+        cache_read_tokens: 1900,
+        cache_write_tokens: 100,
+        cost_usd: 0.003,
+        finish_reason: 'stop',
+        files_touched: '["src/index.ts","src/telemetry/tracker.ts"]',
       });
+      expect(rows.call_async_thrash?.ttft_ms).toBeGreaterThanOrEqual(0);
       expect(rows.call_async_fail).toMatchObject({
         child_session: 'ses_async_2',
         status: 'error',
@@ -1144,6 +1320,17 @@ describe('plugin telemetry integration', () => {
         child_session: 'ses_async_deleted',
         status: 'interrupted',
         outcome: 'cancelled',
+      });
+      expect(rows.call_malformed_fields).toMatchObject({
+        child_session: 'ses_malformed',
+        status: 'error',
+        child_steps: 1,
+        ttft_ms: 125,
+        cost_usd: 0.005,
+        input_tokens: null,
+        finish_reason: 'length',
+        files_touched: '["src/index.ts"]',
+        outcome: 'error',
       });
       expect(rows.call_async_shutdown).toMatchObject({
         child_session: 'ses_async_shutdown',
@@ -1398,5 +1585,273 @@ describe('plugin telemetry integration', () => {
     );
     expect(p4.childCounters.has('ses_legit')).toBeTrue();
     expect(p4.childCounters.has('ses_stray_sibling')).toBeFalse();
+  });
+
+  test('preserves confirmed transient provider errors on tool errors, isolates TTFT to step 1 using host timestamps, and tracks tokens/cost independently', async () => {
+    // 1. Synchronous tool error after confirmed transient 429 preserves provider_error and retryAfterMs.
+    const [, t1] = startStepRun(emptyTrackerStore, 'call_sync_429', 'native', 1000);
+    const t2 = bindChildSessionInStore(t1, { id: 'call_sync_429', childSession: 'ses_sync_429' });
+    const [, t3] = recordChildEventInStore(
+      t2,
+      { type: 'session.execution.failed', childSession: 'ses_sync_429', transient: true, retryAfterMs: 60_000 },
+      1400,
+    );
+    const [sync429Write] = settleRunInStore(
+      t3,
+      { id: 'call_sync_429', status: 'error', childSession: 'ses_sync_429' },
+      1500,
+    );
+    expect(sync429Write?._tag).toBe('Settle');
+    if (sync429Write?._tag === 'Settle') {
+      expect(sync429Write.settled).toMatchObject({
+        status: 'error',
+        durationMs: 400,
+        outcome: 'provider_error',
+      });
+      expect(sync429Write.notice).toEqual({
+        chosenModel: 'anthropic/claude-sonnet#low',
+        outcome: 'provider_error',
+        confirmedSuccess: false,
+        settledAt: 1400,
+        retryAfterMs: 60_000,
+      });
+    }
+
+    // Non-transient child failure + tool error preserves ordinary error precedence.
+    const [, n1] = startStepRun(emptyTrackerStore, 'call_sync_err', 'native', 2000);
+    const n2 = bindChildSessionInStore(n1, { id: 'call_sync_err', childSession: 'ses_sync_err' });
+    const [, n3] = recordChildEventInStore(
+      n2,
+      { type: 'session.execution.failed', childSession: 'ses_sync_err', transient: false },
+      2200,
+    );
+    const [syncErrWrite] = settleRunInStore(
+      n3,
+      { id: 'call_sync_err', status: 'error', childSession: 'ses_sync_err' },
+      2500,
+    );
+    expect(syncErrWrite?._tag).toBe('Settle');
+    if (syncErrWrite?._tag === 'Settle') {
+      expect(syncErrWrite.settled).toMatchObject({ status: 'error', durationMs: 500, outcome: 'error' });
+    }
+
+    // 2. TTFT uses host timestamps and never crosses step boundaries.
+    const [, m1] = startStepRun(emptyTrackerStore, 'call_ttft_host', 'native', 100);
+    const m2 = bindChildSessionInStore(m1, { id: 'call_ttft_host', childSession: 'ses_ttft_host' });
+    const [, m3] = recordChildEventInStore(
+      m2,
+      { type: 'session.step.started', childSession: 'ses_ttft_host', stepId: 'msg_1', startedAt: 100 },
+      5000,
+    );
+    const [, m4] = recordChildEventInStore(
+      m3,
+      { type: 'session.step.first-token', childSession: 'ses_ttft_host', stepId: 'msg_1', at: 240 },
+      5500,
+    );
+    const [ttftHostWrite] = settleRunInStore(
+      m4,
+      { id: 'call_ttft_host', status: 'completed', childSession: 'ses_ttft_host' },
+      5600,
+    );
+    expect(ttftHostWrite?._tag).toBe('Settle');
+    if (ttftHostWrite?._tag === 'Settle') {
+      expect(ttftHostWrite.settled.ttftMs).toBe(140);
+    }
+
+    // Step 1 ends without first-token; step 2's first-token must not produce a cross-step TTFT.
+    const [, c1] = startStepRun(emptyTrackerStore, 'call_cross_step', 'native', 100);
+    const c2 = bindChildSessionInStore(c1, { id: 'call_cross_step', childSession: 'ses_cross_step' });
+    const [, c3] = recordChildEventInStore(
+      c2,
+      { type: 'session.step.started', childSession: 'ses_cross_step', stepId: 'msg_1', startedAt: 100 },
+      100,
+    );
+    const [, c4] = recordChildEventInStore(
+      c3,
+      { type: 'session.step.ended', childSession: 'ses_cross_step', stepId: 'msg_1', costUsd: 0 },
+      110,
+    );
+    const [, c5] = recordChildEventInStore(
+      c4,
+      { type: 'session.step.started', childSession: 'ses_cross_step', stepId: 'msg_2', startedAt: 800 },
+      800,
+    );
+    const [, c6] = recordChildEventInStore(
+      c5,
+      { type: 'session.step.first-token', childSession: 'ses_cross_step', stepId: 'msg_2', at: 900 },
+      900,
+    );
+    const [crossStepWrite] = settleRunInStore(
+      c6,
+      { id: 'call_cross_step', status: 'completed', childSession: 'ses_cross_step' },
+      950,
+    );
+    expect(crossStepWrite?._tag).toBe('Settle');
+    if (crossStepWrite?._tag === 'Settle') {
+      // Cost-only 0 must not fabricate zero token counts, and TTFT remains null.
+      expect(crossStepWrite.settled).toMatchObject({
+        ttftMs: null,
+        costUsd: 0,
+        inputTokens: null,
+        outputTokens: null,
+        reasoningTokens: null,
+        cacheReadTokens: null,
+        cacheWriteTokens: null,
+      });
+    }
+
+    // Step 2 starting with a different stepId before step 1 ends closes step 1; step 1 ending without started blocks step 2 start.
+    const [, b1] = startStepRun(emptyTrackerStore, 'call_step_switch', 'native', 100);
+    const b2 = bindChildSessionInStore(b1, { id: 'call_step_switch', childSession: 'ses_step_switch' });
+    const [, b3] = recordChildEventInStore(
+      b2,
+      { type: 'session.step.started', childSession: 'ses_step_switch', stepId: 'msg_1', startedAt: 100 },
+      100,
+    );
+    const [, b4] = recordChildEventInStore(
+      b3,
+      { type: 'session.step.started', childSession: 'ses_step_switch', stepId: 'msg_2', startedAt: 500 },
+      500,
+    );
+    const [, b5] = recordChildEventInStore(
+      b4,
+      { type: 'session.step.first-token', childSession: 'ses_step_switch', stepId: 'msg_2', at: 600 },
+      600,
+    );
+    const [, b6] = recordChildEventInStore(
+      b5,
+      {
+        type: 'session.step.ended',
+        childSession: 'ses_step_switch',
+        tokens: { input: 100, output: 20, reasoning: 0, cacheRead: 10, cacheWrite: 5 },
+      },
+      700,
+    );
+    const [, b7] = recordChildEventInStore(
+      b6,
+      {
+        type: 'session.step.ended',
+        childSession: 'ses_step_switch',
+        tokens: { input: -5, output: 1, reasoning: 0, cacheRead: 0, cacheWrite: 0 },
+        costUsd: -1,
+        finish: 'length',
+        files: ['src/a.ts'],
+      },
+      800,
+    );
+    const [stepSwitchWrite] = settleRunInStore(
+      b7,
+      { id: 'call_step_switch', status: 'completed', childSession: 'ses_step_switch' },
+      850,
+    );
+    expect(stepSwitchWrite?._tag).toBe('Settle');
+    if (stepSwitchWrite?._tag === 'Settle') {
+      // Tokens without valid cost keep costUsd null; negative tokens/cost are ignored while valid finish/files persist.
+      expect(stepSwitchWrite.settled).toMatchObject({
+        ttftMs: null,
+        inputTokens: 100,
+        outputTokens: 20,
+        reasoningTokens: 0,
+        cacheReadTokens: 10,
+        cacheWriteTokens: 5,
+        costUsd: null,
+        finishReason: 'length',
+        filesTouched: '["src/a.ts"]',
+        outcome: 'thrash',
+      });
+    }
+
+    // Step 1 ends without step.started; later step.started does not attach to step 1.
+    const [, ns1] = startStepRun(emptyTrackerStore, 'call_no_start', 't3', 100);
+    const ns2 = bindChildSessionInStore(ns1, { id: 'call_no_start', childSession: 'ses_no_start' });
+    const [, ns3] = recordChildEventInStore(ns2, { type: 'session.step.ended', childSession: 'ses_no_start' }, 150);
+    const [, ns4] = recordChildEventInStore(
+      ns3,
+      { type: 'session.step.started', childSession: 'ses_no_start', stepId: 'msg_2', startedAt: 200 },
+      200,
+    );
+    expect(ns4).toBe(ns3);
+    const [t3Write] = settleRunInStore(ns4, { id: 'call_no_start', status: 'completed', childSession: undefined }, 250);
+    expect(t3Write?._tag).toBe('Settle');
+    if (t3Write?._tag === 'Settle') {
+      expect(t3Write.notice?.confirmedSuccess).toBeFalse();
+    }
+
+    // Native run settling completed WITHOUT a Succeeded child terminal is not confirmedSuccess.
+    const [, unconf1] = startStepRun(emptyTrackerStore, 'call_unconfirmed_native', 'native', 300);
+    const unconf2 = bindChildSessionInStore(unconf1, {
+      id: 'call_unconfirmed_native',
+      childSession: 'ses_unconfirmed_native',
+    });
+    const [unconfWrite] = settleRunInStore(
+      unconf2,
+      { id: 'call_unconfirmed_native', status: 'completed', childSession: 'ses_unconfirmed_native' },
+      350,
+    );
+    expect(unconfWrite?._tag).toBe('Settle');
+    if (unconfWrite?._tag === 'Settle') {
+      expect(unconfWrite.notice?.confirmedSuccess).toBeFalse();
+    }
+
+    // 3. In-memory tracker delivers settlement notices without SQLite.
+    const notices: Array<SettledRunNotice> = [];
+    let now = 1000;
+    const mem = await Effect.runPromise(
+      createInMemoryTracker(
+        () => now,
+        (notice) => notices.push(notice),
+      ),
+    );
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        yield* mem.recordStart({
+          id: 'mem_1',
+          parentSession: 'ses_root',
+          transport: 'native',
+          agent: 'explore',
+          parentModel: 'anthropic/claude-opus#high',
+          chosenModel: 'anthropic/claude-sonnet#low',
+          chosenTier: 'lookup',
+          decisionSource: 'parent',
+          prompt: 'in memory test',
+        });
+        yield* mem.trackChildSession({ childSession: 'ses_mem_1', parentSession: 'ses_root' });
+        yield* mem.bindChildSession({ id: 'mem_1', childSession: 'ses_mem_1' });
+        yield* mem.recordEnd({ id: 'mem_1', status: 'completed', childSession: 'ses_mem_1', childRunning: true });
+        now = 1500;
+        yield* mem.recordChildEvent({
+          type: 'session.execution.failed',
+          childSession: 'ses_mem_1',
+          transient: true,
+          retryAfterMs: 15_000,
+        });
+        yield* mem.recordStart({
+          id: 'mem_2',
+          parentSession: 'ses_root',
+          transport: 'native',
+          agent: 'explore',
+          parentModel: 'anthropic/claude-opus#high',
+          chosenModel: 'anthropic/claude-sonnet#low',
+          chosenTier: 'lookup',
+          decisionSource: 'parent',
+          prompt: 'deleted async run',
+        });
+        yield* mem.recordEnd({ id: 'mem_2', status: 'completed', childSession: 'ses_mem_2', childRunning: true });
+        yield* mem.forgetChildSession('ses_mem_2');
+        expect(
+          yield* mem.checkEscalation({ chosenModel: 'anthropic/claude-sonnet', agent: 'explore', prompt: 'test' }),
+        ).toBeUndefined();
+      }),
+    );
+    expect(notices).toEqual([
+      {
+        chosenModel: 'anthropic/claude-sonnet#low',
+        outcome: 'provider_error',
+        confirmedSuccess: false,
+        settledAt: 1500,
+        retryAfterMs: 15_000,
+      },
+      { chosenModel: 'anthropic/claude-sonnet#low', outcome: 'cancelled', confirmedSuccess: false, settledAt: 1500 },
+    ]);
   });
 });
