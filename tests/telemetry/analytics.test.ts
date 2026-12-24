@@ -33,6 +33,7 @@ const sampleRow = (overrides: Partial<AnalyticsRunRow> = {}): AnalyticsRunRow =>
   chosenTier: 'lookup',
   agent: 'explore',
   outcome: 'ok',
+  settledAt: null,
   outcomeUpdatedAt: null,
   inputTokens: 1000,
   outputTokens: 100,
@@ -344,6 +345,39 @@ describe('telemetry analytics, offline eval replay, and CLI', () => {
     ];
     const abandonedCapReport = replayUtilityEval(abandonedCapRuns, { minSamples: 5, maxHistory: 5 });
     expect(abandonedCapReport.steppedUp).toBe(2); // ab_future_int (at 50) + ab_next (at 100) both see all 5 failures!
+
+    // 8. Same-millisecond settlement + retry (settledAt === outcomeUpdatedAt === 20): triggering run at t=20 sees 'ok', t=21 escalates.
+    const sameMsRetryRuns: ReadonlyArray<AnalyticsRunRow> = [
+      ...Array.from({ length: 5 }, (_, i) =>
+        sampleRow({
+          id: `same_ms_${i}`,
+          createdAt: i,
+          durationMs: 20 - i,
+          settledAt: 20,
+          outcome: 'retried',
+          outcomeUpdatedAt: 20,
+        }),
+      ),
+      sampleRow({ id: 'same_ms_trigger', createdAt: 20, settledAt: 25, outcome: 'ok' }),
+      sampleRow({ id: 'same_ms_after', createdAt: 21, settledAt: 26, outcome: 'error' }),
+    ];
+    const sameMsReport = replayUtilityEval(sameMsRetryRuns, { minSamples: 5 });
+    expect(sameMsReport.kept).toBe(6);
+    expect(sameMsReport.steppedUp).toBe(1);
+    expect(sameMsReport.avoidedFailures).toBe(1);
+
+    // 9. Direct rework finalized late (terminal at t=10, settledAt=25, outcomeUpdatedAt=null): unavailable at t=20, visible at t=25.
+    const delayedDirectRuns: ReadonlyArray<AnalyticsRunRow> = [
+      ...Array.from({ length: 4 }, (_, i) =>
+        sampleRow({ id: `dd_f_${i}`, createdAt: i, settledAt: 5, outcome: 'error' }),
+      ),
+      sampleRow({ id: 'dd_direct_rework', createdAt: 5, durationMs: 5, settledAt: 25, outcome: 'rework' }),
+      sampleRow({ id: 'dd_before_final', createdAt: 20, settledAt: 22, outcome: 'ok' }),
+      sampleRow({ id: 'dd_after_final', createdAt: 25, settledAt: 30, outcome: 'error' }),
+    ];
+    const delayedDirectReport = replayUtilityEval(delayedDirectRuns, { minSamples: 5 });
+    expect(delayedDirectReport.kept).toBe(6); // dd_before_final sees only 4 failures (< minSamples=5) -> kept!
+    expect(delayedDirectReport.steppedUp).toBe(1); // dd_after_final sees 4 errors + 1 rework + 1 ok (5/6 fail) -> escalated!
   });
 
   test('reads current and legacy SQLite DBs read-only and executes stats/eval CLI subcommands', async () => {

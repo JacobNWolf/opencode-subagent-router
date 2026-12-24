@@ -110,7 +110,7 @@ export const RoutingRunSettleSchema = Schema.Struct({
   ttftMs: Schema.NullOr(Schema.Int),
   finishReason: Schema.NullOr(FinishReasonSchema),
   filesTouched: Schema.NullOr(Schema.String),
-  outcomeUpdatedAt: Schema.optionalKey(Schema.NullOr(Schema.Int)),
+  settledAt: Schema.optionalKey(Schema.NullOr(Schema.Int)),
 });
 export type RoutingRunSettle = typeof RoutingRunSettleSchema.Type;
 
@@ -204,7 +204,7 @@ export const telemetryRepo = Effect.gen(function* () {
           reasoning_tokens = ${req.reasoningTokens}, cache_read_tokens = ${req.cacheReadTokens},
           cache_write_tokens = ${req.cacheWriteTokens}, cost_usd = ${req.costUsd},
           ttft_ms = ${req.ttftMs}, finish_reason = ${req.finishReason}, files_touched = ${req.filesTouched},
-          outcome_updated_at = COALESCE(${req.outcomeUpdatedAt ?? null}, outcome_updated_at)
+          settled_at = ${req.settledAt ?? null}
       WHERE id = ${req.id}
     `,
   });

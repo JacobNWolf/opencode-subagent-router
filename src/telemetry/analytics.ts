@@ -34,6 +34,7 @@ export type AnalyticsRunRow = {
   readonly chosenTier: ChosenTier;
   readonly agent: string | null;
   readonly outcome: Outcome;
+  readonly settledAt: number | null;
   readonly outcomeUpdatedAt: number | null;
   readonly inputTokens: number | null;
   readonly outputTokens: number | null;
@@ -81,6 +82,7 @@ export function readAnalyticsRuns(
       'chosen_tier AS chosenTier',
       'agent AS agent',
       'outcome AS outcome',
+      col('settled_at', 'settledAt'),
       col('outcome_updated_at', 'outcomeUpdatedAt'),
       col('input_tokens', 'inputTokens'),
       col('output_tokens', 'outputTokens'),
@@ -368,7 +370,7 @@ export function replayUtilityEval(runs: ReadonlyArray<AnalyticsRunRow>, options:
 
   const commitRun = (settled: AnalyticsRunRow, settledAt: number) => {
     const preTransitionOutcome: Outcome | undefined =
-      settled.outcomeUpdatedAt !== null && settled.outcomeUpdatedAt > settledAt
+      settled.outcomeUpdatedAt !== null && settled.outcomeUpdatedAt >= settledAt
         ? settled.outcome === 'retried' || settled.outcome === 'rework'
           ? 'ok'
           : settled.outcome === 'interrupted'
@@ -427,7 +429,7 @@ export function replayUtilityEval(runs: ReadonlyArray<AnalyticsRunRow>, options:
       pendingTransitions = stillPendingTransitions;
     }
 
-    const settledAt = run.createdAt + Math.max(0, run.durationMs ?? 0);
+    const settledAt = run.settledAt ?? run.createdAt + Math.max(0, run.durationMs ?? 0);
     if (run.chosenTier === 'parent') {
       pending.push({ settledAt, run });
       continue;

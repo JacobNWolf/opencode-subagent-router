@@ -56,6 +56,7 @@ type RunRow = {
   tool_errors: number;
   parent_retried: number;
   outcome: string | null;
+  settled_at: number | null;
   outcome_updated_at: number | null;
   input_tokens: number | null;
   output_tokens: number | null;
@@ -206,6 +207,7 @@ describe('telemetry db', () => {
         tool_errors: 1,
         parent_retried: 1,
         outcome: 'retried',
+        settled_at: null,
         outcome_updated_at: 2500,
         input_tokens: 2100,
         output_tokens: 90,
@@ -531,7 +533,7 @@ describe('telemetry tracker reducer', () => {
         toolErrors: 1,
         parentRetried: 0,
         outcome: 'ok',
-        outcomeUpdatedAt: null,
+        settledAt: 2500,
         ...emptyStepMetrics,
       });
     }
@@ -2457,7 +2459,7 @@ describe('plugin telemetry integration', () => {
       6,
     );
     expect(oooLookupSettle?._tag === 'Settle' && oooLookupSettle.settled.outcome).toBe('rework');
-    expect(oooLookupSettle?._tag === 'Settle' && oooLookupSettle.settled.outcomeUpdatedAt).toBe(6);
+    expect(oooLookupSettle?._tag === 'Settle' && oooLookupSettle.settled.settledAt).toBe(6);
 
     // 7. Long-running higher-tier task retains qualifying edits while lower-tier runs remain active:
     //    lookup succeeds at 10, bounded edits at 23 and finalizes at 120_024, then lookup finalizes at 120_025 -> 'rework'!
@@ -2559,6 +2561,6 @@ describe('plugin telemetry integration', () => {
       120_025,
     );
     expect(longLookupSettle?._tag === 'Settle' && longLookupSettle.settled.outcome).toBe('rework');
-    expect(longLookupSettle?._tag === 'Settle' && longLookupSettle.settled.outcomeUpdatedAt).toBe(120_025);
+    expect(longLookupSettle?._tag === 'Settle' && longLookupSettle.settled.settledAt).toBe(120_025);
   });
 });

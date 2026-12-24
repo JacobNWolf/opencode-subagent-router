@@ -973,7 +973,7 @@ function finalizeRun(
       toolErrors,
       parentRetried: 0,
       outcome,
-      outcomeUpdatedAt: reworkedRetroactively ? Math.trunc(Math.max(resolved.endedAt, now)) : null,
+      settledAt: Math.trunc(Math.max(resolved.endedAt, now)),
       inputTokens: counters.hasTokenUsage ? Math.round(counters.inputTokens) : null,
       outputTokens: counters.hasTokenUsage ? Math.round(counters.outputTokens) : null,
       reasoningTokens: counters.hasTokenUsage ? Math.round(counters.reasoningTokens) : null,
