@@ -23,6 +23,8 @@ const sampleRow = (overrides: Partial<AnalyticsRunRow> = {}): AnalyticsRunRow =>
   createdAt: 10_000,
   durationMs: 0,
   parentModel: 'anthropic/claude-opus#high',
+  parentCanonicalModel: null,
+  parentCanonicalResolved: 0,
   chosenModel: 'anthropic/claude-haiku#none',
   canonicalModel: 'anthropic/claude-haiku-5-5#none',
   qualifiedModel: 'anthropic/claude-haiku#none',
@@ -31,6 +33,7 @@ const sampleRow = (overrides: Partial<AnalyticsRunRow> = {}): AnalyticsRunRow =>
   chosenTier: 'lookup',
   agent: 'explore',
   outcome: 'ok',
+  outcomeUpdatedAt: null,
   inputTokens: 1000,
   outputTokens: 100,
   reasoningTokens: 0,
@@ -230,6 +233,8 @@ describe('telemetry analytics, offline eval replay, and CLI', () => {
         createdAt: 10,
         chosenTier: 'parent',
         chosenModel: 'anthropic/claude-opus#high',
+        canonicalModel: 'anthropic/claude-opus-5-5#high',
+        qualifiedModel: 'anthropic/claude-opus#high',
         costUsd: 1,
         costRatio: 1,
       }),
@@ -241,6 +246,93 @@ describe('telemetry analytics, offline eval replay, and CLI', () => {
     expect(costReport.actualCostUnits).toBe(12);
     expect(costReport.steppedUp).toBe(1);
     expect(costReport.projectedCostUnits).toBe(11);
+
+    // 4. Retroactive outcome transitions (rework/retried/abandoned->interrupted) only take effect at outcomeUpdatedAt, not earlier.
+    const retroRuns: ReadonlyArray<AnalyticsRunRow> = [
+      ...Array.from({ length: 5 }, (_, i) =>
+        sampleRow({
+          id: `retro_${i}`,
+          createdAt: i,
+          durationMs: 100,
+          outcome: i === 0 ? 'interrupted' : i % 2 === 0 ? 'rework' : 'retried',
+          outcomeUpdatedAt: 500,
+        }),
+      ),
+      sampleRow({ id: 'retro_mid_kept', createdAt: 200, durationMs: 10, outcome: 'ok' }),
+      sampleRow({ id: 'retro_after_escalated', createdAt: 500, durationMs: 10, outcome: 'error' }),
+    ];
+    const retroReport = replayUtilityEval(retroRuns, { minSamples: 5 });
+    expect(retroReport.kept).toBe(6);
+    expect(retroReport.steppedUp).toBe(1);
+    expect(retroReport.avoidedFailures).toBe(1);
+
+    // 5. Parent-tier runs count toward candidate history when the same model+agent is later used as a downgrade.
+    const parentAsCandidateRuns: ReadonlyArray<AnalyticsRunRow> = [
+      ...Array.from({ length: 5 }, (_, i) =>
+        sampleRow({
+          id: `psmall_${i}`,
+          createdAt: 100 + i,
+          chosenTier: 'parent',
+          parentModel: 'p/small',
+          chosenModel: 'p/small',
+          canonicalModel: 'p/small',
+          qualifiedModel: 'p/small',
+          canonicalResolved: 0,
+          agent: 'explore',
+          outcome: 'error',
+        }),
+      ),
+      sampleRow({
+        id: 'downgrade_psmall',
+        createdAt: 200,
+        chosenTier: 'lookup',
+        parentModel: 'p/large',
+        chosenModel: 'p/small',
+        canonicalModel: 'p/small',
+        qualifiedModel: 'p/small',
+        canonicalResolved: 0,
+        agent: 'explore',
+        outcome: 'error',
+      }),
+    ];
+    const pacReport = replayUtilityEval(parentAsCandidateRuns, { minSamples: 5 });
+    expect(pacReport.steppedUp).toBe(1);
+
+    // 6. Parent canonical aliases match across providers (direct OpenAI parent runs matched by OpenRouter parent alias).
+    const aliasParentRuns: ReadonlyArray<AnalyticsRunRow> = [
+      ...Array.from({ length: 5 }, (_, i) =>
+        sampleRow({
+          id: `openai_p_${i}`,
+          createdAt: 10 + i,
+          chosenTier: 'parent',
+          parentModel: 'openai/gpt-6-sol#high',
+          parentCanonicalModel: 'openai/gpt-6-sol#high',
+          parentCanonicalResolved: 1,
+          chosenModel: 'openai/gpt-6-sol#high',
+          canonicalModel: 'openai/gpt-6-sol#high',
+          qualifiedModel: 'openai/gpt-6-sol#high',
+          canonicalResolved: 1,
+          costUsd: 1,
+          costRatio: 1,
+        }),
+      ),
+      ...Array.from({ length: 6 }, (_, i) =>
+        sampleRow({
+          id: `or_c_${i}`,
+          createdAt: 100 + i,
+          parentModel: 'openrouter/openai/gpt-6-sol#high',
+          parentCanonicalModel: 'openai/gpt-6-sol#high',
+          parentCanonicalResolved: 1,
+          costUsd: 2,
+          costRatio: 0.1,
+          outcome: 'ok',
+        }),
+      ),
+    ];
+    const aliasReport = replayUtilityEval(aliasParentRuns, { minSamples: 5 });
+    expect(aliasReport.actualCostUnits).toBe(12);
+    expect(aliasReport.steppedUp).toBe(1);
+    expect(aliasReport.projectedCostUnits).toBe(11);
   });
 
   test('reads current and legacy SQLite DBs read-only and executes stats/eval CLI subcommands', async () => {

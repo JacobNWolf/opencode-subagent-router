@@ -75,7 +75,7 @@ Additional failure signals tracked automatically:
 Use the CLI subcommands (requires Bun to read the local SQLite database read-only):
 
 ```bash
-# View grouped success rates, Wilson 90% CIs, failure breakdown, median TTFT, cache hits, and cost
+# View grouped success rates, Wilson 80% CIs, failure breakdown, median TTFT, cache hits, and cost
 npx @jacobwolf/opencode-subagent-router@latest stats [--days 30] [--json]
 
 # Replay historical runs offline to test costWeight (lambda) and min-samples settings

@@ -38,6 +38,8 @@ type RunRow = {
   transport: string;
   agent: string | null;
   parent_model: string;
+  parent_canonical_model: string | null;
+  parent_canonical_resolved: number;
   chosen_model: string;
   canonical_model: string | null;
   qualified_model: string | null;
@@ -54,6 +56,7 @@ type RunRow = {
   tool_errors: number;
   parent_retried: number;
   outcome: string | null;
+  outcome_updated_at: number | null;
   input_tokens: number | null;
   output_tokens: number | null;
   reasoning_tokens: number | null;
@@ -170,7 +173,7 @@ describe('telemetry db', () => {
           filesTouched: '["src/index.ts"]',
         });
 
-        yield* repo.markRetried({ id: 'run_1' });
+        yield* repo.markRetried({ id: 'run_1', updatedAt: 2500 });
 
         return yield* sql<RunRow>`SELECT * FROM routing_runs WHERE id = 'run_1'`;
       }).pipe(Effect.provide(makeTelemetryLayer(':memory:'))),
@@ -185,6 +188,8 @@ describe('telemetry db', () => {
         transport: 'native',
         agent: 'explore',
         parent_model: 'claude-agent/opus#high',
+        parent_canonical_model: null,
+        parent_canonical_resolved: 0,
         chosen_model: 'claude-agent/opus#low',
         canonical_model: 'anthropic/claude-opus-5-5#low',
         qualified_model: 'claude-agent/opus#low',
@@ -201,6 +206,7 @@ describe('telemetry db', () => {
         tool_errors: 1,
         parent_retried: 1,
         outcome: 'retried',
+        outcome_updated_at: 2500,
         input_tokens: 2100,
         output_tokens: 90,
         reasoning_tokens: 15,
@@ -1964,7 +1970,7 @@ describe('plugin telemetry integration', () => {
       { parentSession: 'ses_root', files: ['src/auth.ts'] },
       5000,
     );
-    expect(parentReworkWrites).toEqual([TelemetryWrite.MarkRework({ id: 'call_rw_parent' })]);
+    expect(parentReworkWrites).toEqual([TelemetryWrite.MarkRework({ id: 'call_rw_parent', updatedAt: 5000 })]);
     // Second overlapping parent step does not re-emit MarkRework.
     expect(
       recordParentStepFilesInStore(afterParentRework, { parentSession: 'ses_root', files: ['src/auth.ts'] }, 6000)[0],
@@ -2341,5 +2347,114 @@ describe('plugin telemetry integration', () => {
       300,
     );
     expect(protoSettle?._tag === 'Settle' && protoSettle.settled.outcome).toBe('thrash');
+
+    // 5. Event `created` timestamp controls rework (NOT local processing time):
+    //    lookup settles at t=10; parent edit created at t=9 (processed at t=11) -> NO rework;
+    //    parent edit created at t=120_009 (processed at t=120_011) -> MARKS rework!
+    let tsStore = emptyTrackerStore;
+    [, tsStore] = startRunInStore(
+      tsStore,
+      {
+        id: 'ts_lookup',
+        parentSession: 'ses_ts',
+        transport: 'native',
+        agent: 'explore',
+        parentModel: 'p',
+        chosenModel: 'l',
+        chosenTier: 'lookup',
+        decisionSource: 'parent',
+        prompt: 'lookup edit with host timestamps',
+      },
+      0,
+    );
+    tsStore = trackChildSessionInStore(tsStore, { childSession: 'ses_ts_l', parentSession: 'ses_ts' });
+    tsStore = bindChildSessionInStore(tsStore, { id: 'ts_lookup', childSession: 'ses_ts_l' });
+    [, tsStore] = recordChildEventInStore(
+      tsStore,
+      { type: 'session.step.ended', childSession: 'ses_ts_l', files: ['src/ts.ts'], at: 8 },
+      9,
+    );
+    [, tsStore] = recordChildEventInStore(
+      tsStore,
+      { type: 'session.execution.succeeded', childSession: 'ses_ts_l', at: 10 },
+      10,
+    );
+    [, tsStore] = settleRunInStore(tsStore, { id: 'ts_lookup', status: 'completed', childSession: 'ses_ts_l' }, 10);
+
+    const [earlyCreatedWrites] = recordParentStepFilesInStore(
+      tsStore,
+      { parentSession: 'ses_ts', files: ['src/ts.ts'], at: 9 },
+      11,
+    );
+    expect(earlyCreatedWrites).toEqual([]);
+
+    const [lateProcessedWrites] = recordParentStepFilesInStore(
+      tsStore,
+      { parentSession: 'ses_ts', files: ['src/ts.ts'], at: 120_009 },
+      120_011,
+    );
+    expect(lateProcessedWrites).toEqual([TelemetryWrite.MarkRework({ id: 'ts_lookup', updatedAt: 120_009 })]);
+
+    // 6. Out-of-order finalization: lookup succeeds at t=3, bounded edits same file at t=4 and settles at t=5,
+    //    then lookup's execute.after arrives at t=6 -> lookup settles directly as 'rework'!
+    let oooStore = emptyTrackerStore;
+    [, oooStore] = startRunInStore(
+      oooStore,
+      {
+        id: 'ooo_lookup',
+        parentSession: 'ses_ooo',
+        transport: 'native',
+        agent: 'explore',
+        parentModel: 'p',
+        chosenModel: 'l',
+        chosenTier: 'lookup',
+        decisionSource: 'parent',
+        prompt: 'first lookup edit',
+      },
+      0,
+    );
+    oooStore = trackChildSessionInStore(oooStore, { childSession: 'ses_ooo_l', parentSession: 'ses_ooo' });
+    oooStore = bindChildSessionInStore(oooStore, { id: 'ooo_lookup', childSession: 'ses_ooo_l' });
+    [, oooStore] = recordChildEventInStore(
+      oooStore,
+      { type: 'session.step.ended', childSession: 'ses_ooo_l', files: ['src/ooo.ts'], at: 2 },
+      2,
+    );
+    [, oooStore] = recordChildEventInStore(
+      oooStore,
+      { type: 'session.execution.succeeded', childSession: 'ses_ooo_l', at: 3 },
+      3,
+    );
+
+    [, oooStore] = startRunInStore(
+      oooStore,
+      {
+        id: 'ooo_bounded',
+        parentSession: 'ses_ooo',
+        transport: 'native',
+        agent: 'general',
+        parentModel: 'p',
+        chosenModel: 'b',
+        chosenTier: 'bounded',
+        decisionSource: 'parent',
+        prompt: 'bounded follow up edit',
+      },
+      3,
+    );
+    oooStore = trackChildSessionInStore(oooStore, { childSession: 'ses_ooo_b', parentSession: 'ses_ooo' });
+    oooStore = bindChildSessionInStore(oooStore, { id: 'ooo_bounded', childSession: 'ses_ooo_b' });
+    [, oooStore] = recordChildEventInStore(
+      oooStore,
+      { type: 'session.step.ended', childSession: 'ses_ooo_b', files: ['src/ooo.ts'], at: 4 },
+      4,
+    );
+    [, oooStore] = settleRunInStore(oooStore, { id: 'ooo_bounded', status: 'completed', childSession: 'ses_ooo_b' }, 5);
+
+    const [[oooLookupSettle]] = settleRunInStore(
+      oooStore,
+      { id: 'ooo_lookup', status: 'completed', childSession: 'ses_ooo_l' },
+      6,
+    );
+    expect(oooLookupSettle?._tag === 'Settle' && oooLookupSettle.settled.outcome).toBe('rework');
   });
 });

@@ -24,6 +24,8 @@ export type AnalyticsRunRow = {
   readonly createdAt: number;
   readonly durationMs: number | null;
   readonly parentModel: string;
+  readonly parentCanonicalModel: string | null;
+  readonly parentCanonicalResolved: number;
   readonly chosenModel: string;
   readonly canonicalModel: string | null;
   readonly qualifiedModel: string | null;
@@ -32,6 +34,7 @@ export type AnalyticsRunRow = {
   readonly chosenTier: ChosenTier;
   readonly agent: string | null;
   readonly outcome: Outcome;
+  readonly outcomeUpdatedAt: number | null;
   readonly inputTokens: number | null;
   readonly outputTokens: number | null;
   readonly reasoningTokens: number | null;
@@ -68,6 +71,8 @@ export function readAnalyticsRuns(
       'created_at AS createdAt',
       col('duration_ms', 'durationMs'),
       'parent_model AS parentModel',
+      col('parent_canonical_model', 'parentCanonicalModel'),
+      col('parent_canonical_resolved', 'parentCanonicalResolved', '0'),
       'chosen_model AS chosenModel',
       col('canonical_model', 'canonicalModel'),
       col('qualified_model', 'qualifiedModel'),
@@ -76,6 +81,7 @@ export function readAnalyticsRuns(
       'chosen_tier AS chosenTier',
       'agent AS agent',
       'outcome AS outcome',
+      col('outcome_updated_at', 'outcomeUpdatedAt'),
       col('input_tokens', 'inputTokens'),
       col('output_tokens', 'outputTokens'),
       col('reasoning_tokens', 'reasoningTokens'),
@@ -287,8 +293,18 @@ function candidateIdentityOf(run: AnalyticsRunRow): ReplayModelIdentity {
   };
 }
 
-function parentIdentityOf(parentModel: string, canonicalByQualified: ReadonlyMap<string, string>): ReplayModelIdentity {
-  const qualifiedLower = parentModel.toLowerCase();
+function parentIdentityOf(
+  run: AnalyticsRunRow,
+  canonicalByQualified: ReadonlyMap<string, string>,
+): ReplayModelIdentity {
+  const qualifiedLower = run.parentModel.toLowerCase();
+  if (run.parentCanonicalModel !== null) {
+    return {
+      canonicalModel: run.parentCanonicalModel,
+      qualifiedModel: qualifiedLower,
+      canonicalResolved: run.parentCanonicalResolved,
+    };
+  }
   const canonical = canonicalByQualified.get(qualifiedLower);
   if (canonical !== undefined) {
     return { canonicalModel: canonical, qualifiedModel: qualifiedLower, canonicalResolved: 1 };
@@ -334,23 +350,49 @@ export function replayUtilityEval(runs: ReadonlyArray<AnalyticsRunRow>, options:
     ['asc', 'asc'],
   );
 
-  const settledCandidates: Array<AnalyticsRunRow> = [];
+  const settledRuns: Array<AnalyticsRunRow> = [];
   const settledParents: Array<AnalyticsRunRow> = [];
   const parentCanonicalByQualified = new Map<string, string>();
   let pending: Array<{ readonly settledAt: number; readonly run: AnalyticsRunRow }> = [];
+  let pendingTransitions: Array<{ readonly at: number; readonly runId: string; readonly outcome: Outcome }> = [];
 
-  const commitRun = (settled: AnalyticsRunRow) => {
+  const applyOutcomeTransition = (list: Array<AnalyticsRunRow>, runId: string, outcome: Outcome) => {
+    const index = list.findIndex((entry) => entry.id === runId);
+    if (index >= 0) {
+      const existing = list[index];
+      if (existing) {
+        list[index] = { ...existing, outcome };
+      }
+    }
+  };
+
+  const commitRun = (settled: AnalyticsRunRow, settledAt: number) => {
+    const preTransitionOutcome: Outcome | undefined =
+      settled.outcomeUpdatedAt !== null && settled.outcomeUpdatedAt > settledAt
+        ? settled.outcome === 'retried' || settled.outcome === 'rework'
+          ? 'ok'
+          : settled.outcome === 'interrupted'
+            ? 'abandoned'
+            : undefined
+        : undefined;
+    const initialRun: AnalyticsRunRow =
+      preTransitionOutcome !== undefined ? { ...settled, outcome: preTransitionOutcome } : settled;
+    if (preTransitionOutcome !== undefined && settled.outcomeUpdatedAt !== null) {
+      pendingTransitions.push({ at: settled.outcomeUpdatedAt, runId: settled.id, outcome: settled.outcome });
+    }
+
+    // Live SQL `findModelOutcomes` includes all evaluated runs (including parent-tier runs) for the same model+agent.
+    insertChronological(settledRuns, initialRun);
+
     if (settled.chosenTier === 'parent') {
-      insertChronological(settledParents, settled);
+      insertChronological(settledParents, initialRun);
       if (settled.canonicalResolved === 1 && settled.canonicalModel !== null) {
         parentCanonicalByQualified.set(settled.chosenModel.toLowerCase(), settled.canonicalModel);
         if (settled.qualifiedModel !== null) {
           parentCanonicalByQualified.set(settled.qualifiedModel.toLowerCase(), settled.canonicalModel);
         }
       }
-      return;
     }
-    insertChronological(settledCandidates, settled);
   };
 
   let evaluatedDowngradedRuns = 0;
@@ -364,13 +406,25 @@ export function replayUtilityEval(runs: ReadonlyArray<AnalyticsRunRow>, options:
   let projectedCostUnits = 0;
 
   for (const run of ordered) {
-    // Only outcomes settled at or before this run started were observable when the routing decision was made.
+    // Only outcomes settled (and retroactive updates applied) at or before this run started were observable live.
     const [ready, stillPending] = partition(pending, (item) => item.settledAt <= run.createdAt);
     if (ready.length > 0) {
       for (const item of ready) {
-        commitRun(item.run);
+        commitRun(item.run, item.settledAt);
       }
       pending = stillPending;
+    }
+
+    const [readyTransitions, stillPendingTransitions] = partition(
+      pendingTransitions,
+      (transition) => transition.at <= run.createdAt,
+    );
+    if (readyTransitions.length > 0) {
+      for (const transition of readyTransitions) {
+        applyOutcomeTransition(settledRuns, transition.runId, transition.outcome);
+        applyOutcomeTransition(settledParents, transition.runId, transition.outcome);
+      }
+      pendingTransitions = stillPendingTransitions;
     }
 
     const settledAt = run.createdAt + Math.max(0, run.durationMs ?? 0);
@@ -380,9 +434,9 @@ export function replayUtilityEval(runs: ReadonlyArray<AnalyticsRunRow>, options:
     }
 
     const candidateIdentity = candidateIdentityOf(run);
-    const parentIdentity = parentIdentityOf(run.parentModel, parentCanonicalByQualified);
+    const parentIdentity = parentIdentityOf(run, parentCanonicalByQualified);
     const pastSamples = recentMatchingRuns(
-      settledCandidates,
+      settledRuns,
       maxHistory,
       (past) => past.agent === run.agent && matchesReplayIdentity(past, candidateIdentity),
     );

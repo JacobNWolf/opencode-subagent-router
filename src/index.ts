@@ -186,6 +186,7 @@ const decodeHostEvent = Schema.decodeUnknownOption(
     }),
     Schema.Struct({
       type: Schema.Literal('session.step.ended'),
+      created: Schema.optionalKey(Schema.Unknown),
       data: Schema.Struct({
         sessionID: Schema.String,
         assistantMessageID: Schema.optionalKey(Schema.Unknown),
@@ -201,10 +202,12 @@ const decodeHostEvent = Schema.decodeUnknownOption(
     }),
     Schema.Struct({
       type: Schema.Literal('session.execution.succeeded'),
+      created: Schema.optionalKey(Schema.Unknown),
       data: Schema.Struct({ sessionID: Schema.String }),
     }),
     Schema.Struct({
       type: Schema.Literal('session.execution.failed'),
+      created: Schema.optionalKey(Schema.Unknown),
       data: Schema.Struct({
         sessionID: Schema.String,
         error: Schema.optionalKey(Schema.Unknown),
@@ -212,6 +215,7 @@ const decodeHostEvent = Schema.decodeUnknownOption(
     }),
     Schema.Struct({
       type: Schema.Literal('session.execution.interrupted'),
+      created: Schema.optionalKey(Schema.Unknown),
       data: Schema.Struct({
         sessionID: Schema.String,
         reason: Schema.optionalKey(Schema.Unknown),
@@ -724,7 +728,8 @@ export function attachRouter(
                     at: Option.getOrUndefined(decodeFinite(created)),
                   }),
                 ),
-              'session.step.ended': ({ data }) => {
+              'session.step.ended': ({ created, data }) => {
+                const at = Option.getOrUndefined(decodeFinite(created));
                 const tokens = Option.getOrUndefined(decodeStepTokens(data.tokens));
                 const files = Option.getOrUndefined(decodeFiles(data.files));
                 const childStep = tracker.recordChildEvent(
@@ -732,6 +737,7 @@ export function attachRouter(
                     type: 'session.step.ended' as const,
                     childSession: data.sessionID,
                     stepId: Option.getOrUndefined(decodeString(data.assistantMessageID)),
+                    at,
                     tokens: tokens
                       ? {
                           input: tokens.input,
@@ -748,15 +754,23 @@ export function attachRouter(
                 );
                 return files && files.length > 0
                   ? childStep.pipe(
-                      Effect.andThen(tracker.recordParentStepFiles({ parentSession: data.sessionID, files })),
+                      Effect.andThen(
+                        tracker.recordParentStepFiles(compact({ parentSession: data.sessionID, files, at })),
+                      ),
                     )
                   : childStep;
               },
               'session.tool.failed': ({ data }) =>
                 tracker.recordChildEvent({ type: 'session.tool.failed', childSession: data.sessionID }),
-              'session.execution.succeeded': ({ data }) =>
-                tracker.recordChildEvent({ type: 'session.execution.succeeded', childSession: data.sessionID }),
-              'session.execution.failed': ({ data }) => {
+              'session.execution.succeeded': ({ created, data }) =>
+                tracker.recordChildEvent(
+                  compact({
+                    type: 'session.execution.succeeded' as const,
+                    childSession: data.sessionID,
+                    at: Option.getOrUndefined(decodeFinite(created)),
+                  }),
+                ),
+              'session.execution.failed': ({ created, data }) => {
                 const rawError = Option.getOrUndefined(decodeExecutionError(data.error));
                 const error = rawError
                   ? compact({
@@ -768,17 +782,21 @@ export function attachRouter(
                   compact({
                     type: 'session.execution.failed' as const,
                     childSession: data.sessionID,
+                    at: Option.getOrUndefined(decodeFinite(created)),
                     transient: isTransientProviderError(error),
                     retryAfterMs: error?.retryAfterMs,
                   }),
                 );
               },
-              'session.execution.interrupted': ({ data }) =>
-                tracker.recordChildEvent({
-                  type: 'session.execution.interrupted',
-                  childSession: data.sessionID,
-                  reason: toInterruptReason(Option.getOrUndefined(decodeString(data.reason))),
-                }),
+              'session.execution.interrupted': ({ created, data }) =>
+                tracker.recordChildEvent(
+                  compact({
+                    type: 'session.execution.interrupted' as const,
+                    childSession: data.sessionID,
+                    at: Option.getOrUndefined(decodeFinite(created)),
+                    reason: toInterruptReason(Option.getOrUndefined(decodeString(data.reason))),
+                  }),
+                ),
             }),
           );
         }),
@@ -889,6 +907,8 @@ export function attachRouter(
             transport: target.kind,
             agent: task.agent,
             parentModel,
+            parentCanonicalModel: parentIdentity.canonical,
+            parentCanonicalResolved: parentIdentity.resolved,
             chosenModel: formatModelRef(chosenRef),
             canonicalModel: identity.canonical,
             qualifiedModel: identity.qualified,

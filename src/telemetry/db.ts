@@ -77,6 +77,8 @@ export const RoutingRunInsertSchema = Schema.Struct({
   transport: Schema.Literals(['native', 't3']),
   agent: Schema.NullOr(Schema.String),
   parentModel: Schema.String,
+  parentCanonicalModel: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  parentCanonicalResolved: Schema.optionalKey(Schema.Int),
   chosenModel: Schema.String,
   canonicalModel: Schema.NullOr(Schema.String),
   qualifiedModel: Schema.NullOr(Schema.String),
@@ -176,12 +178,14 @@ export const telemetryRepo = Effect.gen(function* () {
     Request: RoutingRunInsertSchema,
     execute: (run) => sql`
       INSERT OR REPLACE INTO routing_runs (
-        id, created_at, parent_session, transport, agent, parent_model, chosen_model,
+        id, created_at, parent_session, transport, agent, parent_model,
+        parent_canonical_model, parent_canonical_resolved, chosen_model,
         canonical_model, qualified_model, canonical_resolved, cost_ratio,
         chosen_tier, decision_source, prompt_hash, prompt_preview, prompt_chars
       ) VALUES (
         ${run.id}, ${run.createdAt}, ${run.parentSession}, ${run.transport}, ${run.agent},
-        ${run.parentModel}, ${run.chosenModel}, ${run.canonicalModel}, ${run.qualifiedModel},
+        ${run.parentModel}, ${run.parentCanonicalModel ?? null}, ${run.parentCanonicalResolved ?? 0},
+        ${run.chosenModel}, ${run.canonicalModel}, ${run.qualifiedModel},
         ${run.canonicalResolved}, ${run.costRatio}, ${run.chosenTier}, ${run.decisionSource},
         ${run.promptHash}, ${run.promptPreview}, ${run.promptChars}
       )
@@ -204,10 +208,17 @@ export const telemetryRepo = Effect.gen(function* () {
   });
 
   const markRetried = SqlSchema.void({
-    Request: Schema.Struct({ id: Schema.String }),
-    execute: ({ id }) => sql`
+    Request: Schema.Struct({
+      id: Schema.String,
+      updatedAt: Schema.optionalKey(Schema.NullOr(Schema.Int)),
+    }),
+    execute: ({ id, updatedAt }) => sql`
       UPDATE routing_runs
       SET parent_retried = 1,
+          outcome_updated_at = CASE
+            WHEN outcome IN ('ok', 'abandoned') AND ${updatedAt ?? null} IS NOT NULL THEN ${updatedAt ?? null}
+            ELSE outcome_updated_at
+          END,
           outcome = CASE
             WHEN outcome = 'abandoned' THEN 'interrupted'
             WHEN outcome IN ('error', 'provider_error', 'interrupted', 'thrash', 'cancelled', 'rework') THEN outcome
@@ -218,10 +229,14 @@ export const telemetryRepo = Effect.gen(function* () {
   });
 
   const markRework = SqlSchema.void({
-    Request: Schema.Struct({ id: Schema.String }),
-    execute: ({ id }) => sql`
+    Request: Schema.Struct({
+      id: Schema.String,
+      updatedAt: Schema.optionalKey(Schema.NullOr(Schema.Int)),
+    }),
+    execute: ({ id, updatedAt }) => sql`
       UPDATE routing_runs
-      SET outcome = 'rework'
+      SET outcome = 'rework',
+          outcome_updated_at = COALESCE(${updatedAt ?? null}, outcome_updated_at)
       WHERE id = ${id} AND outcome = 'ok'
     `,
   });
