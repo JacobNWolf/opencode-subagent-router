@@ -31,7 +31,11 @@ export type { EnabledModel, LadderRung, ModelRef, ResolveContext, Route, RungTie
 const EFFORT = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'] as const;
 const EFFORT_RANK = new Map<string, number>(EFFORT.map((level, index) => [level, index]));
 const DEFAULT_EFFORT_RANK = EFFORT.indexOf('medium');
-const LOOKUP_EFFORT_PREFERENCE = ['none', 'minimal', 'low'] as const;
+const EFFORT_PREFERENCE_BY_TIER: Record<RungTier, ReadonlyArray<string>> = {
+  lookup: ['none', 'minimal', 'low'],
+  bounded: ['low'],
+  focused: ['low'],
+};
 const SERVICE_TIER_SUFFIX = regex('-(?:fast|flex|ultrafast)$');
 const LOOKUP_COST_RATIO_MAX = 0.15;
 
@@ -123,16 +127,9 @@ function withinParentPriceCeiling(parent: ModelRef, override: ModelRef, models: 
   );
 }
 
-function targetRef(enabled: EnabledModel, tier: RungTier = 'bounded'): ModelRef {
-  const variant =
-    tier === 'lookup'
-      ? LOOKUP_EFFORT_PREFERENCE.find((level) => enabled.variants.has(level))
-      : enabled.variants.has('low')
-        ? 'low'
-        : undefined;
-  return variant === undefined
-    ? { providerID: enabled.providerID, modelID: enabled.modelID }
-    : { providerID: enabled.providerID, modelID: enabled.modelID, variant };
+function targetRef(enabled: EnabledModel, tier: RungTier): ModelRef {
+  const variant = EFFORT_PREFERENCE_BY_TIER[tier].find((level) => enabled.variants.has(level));
+  return compact({ providerID: enabled.providerID, modelID: enabled.modelID, variant });
 }
 
 function uniqueSourceModel(enabled: EnabledModel, catalog: Catalog): ModelsDevModel | undefined {
