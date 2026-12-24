@@ -167,35 +167,44 @@ function isNonZeroPriced(schedule: PriceSchedule | undefined): schedule is Price
 }
 
 /**
- * On metered/mixed providers, preserve explicit OpenCode prices (adopting matching Models.dev tiers when untiered)
- * and explicit provider listings (including 0/0 free tiers). On subscription providers (no paid models on the
- * provider), fall back to non-zero provider or upstream lab list prices.
+ * Resolves a model's provider-level schedule before subscription fallback: preserves explicit OpenCode prices
+ * (adopting richer matching provider tiers when untiered) and falls back to the provider's own Models.dev listing.
+ */
+function meteredCost(
+  openCode: PriceSchedule | undefined,
+  providerListed: PriceSchedule | undefined,
+): PriceSchedule | undefined {
+  if (openCode !== undefined) {
+    if (
+      openCode.bands.length === 1 &&
+      providerListed &&
+      providerListed.bands.length > 1 &&
+      listedCostAgrees(openCode, providerListed)
+    ) {
+      return providerListed;
+    }
+    return openCode;
+  }
+  return providerListed;
+}
+
+/**
+ * On metered/mixed providers, use the provider's metered schedule (falling back to upstream only when unpriced).
+ * On subscription providers (every model's metered schedule is missing or 0/0), use non-zero list prices instead.
  */
 function actualCost(
   enabled: EnabledModel,
+  metered: PriceSchedule | undefined,
   providerListed: PriceSchedule | undefined,
   upstreamListed: PriceSchedule | undefined,
   subscriptionProvider: boolean,
 ): PriceSchedule | undefined {
-  const openCode = enabled.cost;
-
   if (!subscriptionProvider) {
-    if (openCode !== undefined) {
-      if (
-        openCode.bands.length === 1 &&
-        providerListed &&
-        providerListed.bands.length > 1 &&
-        listedCostAgrees(openCode, providerListed)
-      ) {
-        return providerListed;
-      }
-      return openCode;
-    }
-    return providerListed ?? upstreamListed;
+    return metered ?? upstreamListed;
   }
 
   const candidates = compactArray([providerListed, upstreamListed]);
-  return candidates.find(isNonZeroPriced) ?? candidates[0] ?? openCode;
+  return candidates.find(isNonZeroPriced) ?? candidates[0] ?? enabled.cost;
 }
 
 function withActualCost(enabled: EnabledModel, cost: PriceSchedule | undefined): EnabledModel {
@@ -278,44 +287,45 @@ function buildProfiles(enabledModels: ReadonlyArray<EnabledModel>, catalog: Cata
     const canonicalID = resolveCanonicalID(enabled, catalog);
     const providerSource = uniqueSourceModel(enabled, catalog);
     const upstreamSource = upstreamSourceModel(canonicalID, catalog);
+    const providerListed = providerSource ? priceScheduleOf(providerSource.cost) : undefined;
     return {
       enabled,
       canonicalID,
       providerSource,
       upstreamSource,
-      providerListed: providerSource ? priceScheduleOf(providerSource.cost) : undefined,
+      providerListed,
+      metered: meteredCost(enabled.cost, providerListed),
       upstreamListed: upstreamSource ? priceScheduleOf(upstreamSource.cost) : undefined,
     };
   });
 
   const subscriptionProviders = mapValues(
     groupBy(resolved, (entry) => entry.enabled.providerID),
-    (entries) =>
-      !entries.some(
-        ({ enabled, providerListed }) =>
-          isNonZeroPriced(enabled.cost) || (enabled.cost === undefined && isNonZeroPriced(providerListed)),
-      ),
+    (entries) => !entries.some(({ metered }) => isNonZeroPriced(metered)),
   );
 
-  return resolved.map(({ enabled, canonicalID, providerSource, upstreamSource, providerListed, upstreamListed }) => {
-    const source = providerSource ?? upstreamSource;
-    const family = familyOf(enabled, source, canonicalID, catalog);
-    const canonical = canonicalID ? canonicalIdentityOf(canonicalID, family) : undefined;
-    const cost = actualCost(
-      enabled,
-      providerListed,
-      upstreamListed,
-      subscriptionProviders[enabled.providerID] === true,
-    );
-    const marketEstimate = canonical ? market.get(canonical.id) : undefined;
+  return resolved.map(
+    ({ enabled, canonicalID, providerSource, upstreamSource, providerListed, metered, upstreamListed }) => {
+      const source = providerSource ?? upstreamSource;
+      const family = familyOf(enabled, source, canonicalID, catalog);
+      const canonical = canonicalID ? canonicalIdentityOf(canonicalID, family) : undefined;
+      const cost = actualCost(
+        enabled,
+        metered,
+        providerListed,
+        upstreamListed,
+        subscriptionProviders[enabled.providerID] === true,
+      );
+      const marketEstimate = canonical ? market.get(canonical.id) : undefined;
 
-    return compact({
-      enabled: withActualCost(enabled, cost),
-      source,
-      canonical,
-      marketCost: marketEstimate,
-    });
-  });
+      return compact({
+        enabled: withActualCost(enabled, cost),
+        source,
+        canonical,
+        marketCost: marketEstimate,
+      });
+    },
+  );
 }
 
 export type ResolutionDetails = {

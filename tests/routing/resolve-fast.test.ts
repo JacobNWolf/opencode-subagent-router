@@ -1541,6 +1541,53 @@ describe('resolveFast', () => {
       rungs: [{ providerID: 'custom-gateway', modelID: 'acme/nebula-9-grand', variant: 'low' }],
       details: { crossModel: 'no_eligible_candidate' },
     });
+
+    // Combined case: omitted-cost 0/0-listed parent alongside a 0/0 candidate whose provider listing rises to 5/20 at 50k.
+    const withCombinedListing = structuredClone(withFreeParentListing);
+    withCombinedListing.providers['custom-gateway']!.models['acme/nebula-9-small'] = providerModel(
+      'acme/nebula-9-small',
+      'nebula-small',
+      {
+        input: 0,
+        output: 0,
+        tiers: [{ tier: { type: 'context', size: 50_000 }, input: 5, output: 20 }],
+      },
+    );
+    const combinedMixedGateway = [
+      omit(enabledModel('custom-gateway', 'acme/nebula-9-grand', baseSchedule(0, 0), { family: 'nebula-grand' }), [
+        'cost',
+      ]),
+      enabledModel('custom-gateway', 'acme/nebula-9-small', baseSchedule(0, 0), { family: 'nebula-small' }),
+    ];
+    expect(
+      resolveFastDecision(
+        { providerID: 'custom-gateway', modelID: 'acme/nebula-9-grand', variant: 'high' },
+        combinedMixedGateway,
+        { modelsDev: withCombinedListing },
+      ),
+    ).toMatchObject({
+      reason: 'same_model_low',
+      rungs: [{ providerID: 'custom-gateway', modelID: 'acme/nebula-9-grand', variant: 'low' }],
+      details: { crossModel: 'no_eligible_candidate' },
+    });
+    expect(
+      resolveFastDecision(
+        { providerID: 'custom-gateway', modelID: 'acme/nebula-9-grand', variant: 'high' },
+        combinedMixedGateway,
+        {
+          modelsDev: withCombinedListing,
+          routes: [
+            {
+              parent: { model: 'custom-gateway/acme/nebula-9-grand' },
+              fast: [{ model: 'custom-gateway/acme/nebula-9-small', variant: 'low' }],
+            },
+          ],
+        },
+      ),
+    ).toMatchObject({
+      reason: 'same_model_low',
+      rungs: [{ providerID: 'custom-gateway', modelID: 'acme/nebula-9-grand', variant: 'low' }],
+    });
   });
 
   test('downgrades audio-capable flagships and 128k-output parents to compatible coding siblings', () => {
