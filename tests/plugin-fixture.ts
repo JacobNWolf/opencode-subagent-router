@@ -57,6 +57,7 @@ export type Setup = {
   options?: RawRouterOptions;
   evaluation?: EvalResult;
   generateFails?: boolean;
+  generateText?: GenerateText;
 };
 
 type BeforeHookCallback = (event: {
@@ -169,6 +170,9 @@ export async function setupPlugin(setup: Setup = {}) {
       generate: {
         text: (input) => {
           generated.push(input);
+          if (setup.generateText) {
+            return setup.generateText(input);
+          }
           if (setup.generateFails) {
             return Effect.fail(new Error('evaluator unavailable'));
           }

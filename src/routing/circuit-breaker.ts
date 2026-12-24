@@ -62,6 +62,7 @@ type CooldownEntry = {
 
 export function createCircuitBreaker(clock: () => number = Date.now): CircuitBreaker {
   const openUntil = new Map<string, CooldownEntry>();
+  const lastSuccessAt = new Map<string, number>();
 
   const cooldownUntil = (ref: Pick<ModelRef, 'providerID' | 'modelID'>): number | undefined => {
     const key = modelCooldownKey(ref);
@@ -89,8 +90,12 @@ export function createCircuitBreaker(clock: () => number = Date.now): CircuitBre
         }
       }
       const key = modelCooldownKeyFromSpec(modelKey);
-      const nextUntil = now + cooldownDurationMs(retryAfterMs);
       const nextTrippedAt = trippedAt ?? now;
+      const latestSuccess = lastSuccessAt.get(key);
+      if (latestSuccess !== undefined && latestSuccess > nextTrippedAt) {
+        return openUntil.get(key)?.until ?? now;
+      }
+      const nextUntil = now + cooldownDurationMs(retryAfterMs);
       const existing = openUntil.get(key);
       const until = existing !== undefined && existing.until > nextUntil ? existing.until : nextUntil;
       const latestTrippedAt = existing !== undefined ? Math.max(existing.trippedAt, nextTrippedAt) : nextTrippedAt;
@@ -99,11 +104,16 @@ export function createCircuitBreaker(clock: () => number = Date.now): CircuitBre
     },
     recordSuccess: (modelKey, completedAt) => {
       const key = modelCooldownKeyFromSpec(modelKey);
+      const successAt = completedAt ?? clock();
+      const prevSuccess = lastSuccessAt.get(key);
+      if (prevSuccess === undefined || successAt > prevSuccess) {
+        lastSuccessAt.set(key, successAt);
+      }
       const existing = openUntil.get(key);
       if (!existing) {
         return;
       }
-      if (completedAt !== undefined && completedAt < existing.trippedAt) {
+      if (completedAt !== undefined && completedAt <= existing.trippedAt) {
         return;
       }
       openUntil.delete(key);

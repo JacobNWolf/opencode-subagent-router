@@ -837,7 +837,7 @@ describe('subagent routing', () => {
       expect('target' in removedVariantT3).toBeFalse();
       expect(fixture.logs.at(-1)).toBe('advertised_rung_ineligible');
 
-      // If a previously advertised rung drops out of the refreshed ladder completely, it falls back to parent too.
+      // If a previously advertised rung is completely removed from the catalog, it still falls back explicitly to parent.
       currentSonnet = { ...sonnet, capabilities: { tools: false, input: ['text'], output: ['text'] } };
       await emit({ type: 'models-dev.refreshed' });
       const droppedRung = await fixture.run(
@@ -850,6 +850,90 @@ describe('subagent routing', () => {
       expect(fixture.logs.at(-1)).toBe('advertised_rung_ineligible');
     } finally {
       await fixture.close();
+    }
+  });
+
+  test('trips breaker on transient evaluator transport errors and confines explicit evaluator failover to the same provider', async () => {
+    const haikuEntry = anthropicModel('claude-haiku-5-5', 'Claude Haiku 5.5', 'claude-haiku', 0.1, 0.5);
+    const sonnetEntry = anthropicModel('claude-sonnet-5-5', 'Claude Sonnet 5.5', 'claude-sonnet', 2, 10);
+    const opusEntry = anthropicModel('claude-opus-5-5', 'Claude Opus 5.5', 'claude-opus', 4, 20);
+    const haiku: CatalogModel = { ...opus, id: 'haiku', modelID: 'haiku', name: 'Haiku 5.5' };
+    let evalCalls = 0;
+
+    // 1. Transient 429 from lowest-rung evaluator trips haiku's breaker so the next omitted-model call uses healthy sonnet.
+    const fixture = await setupPlugin({
+      models: [opus, sonnet, haiku],
+      loadMetadata: () => Effect.succeed(anthropicCatalog([opusEntry, sonnetEntry, haikuEntry])),
+      generateText: () => {
+        evalCalls += 1;
+        if (evalCalls === 1) {
+          return Effect.fail({ statusCode: 429, retryAfterMs: 60_000 });
+        }
+        return Effect.succeed({ text: JSON.stringify(cheapEval) });
+      },
+    });
+    try {
+      const first = await fixture.run('subagent', task(), 'ses_root', 'call_eval_429');
+      expect(first).toEqual(task());
+      expect(fixture.logs.at(-1)).toBe('routing_failed');
+      expect(fixture.generated[0]?.model).toEqual(Model.Ref.parse('claude-agent/haiku#low'));
+
+      const second = await fixture.run('subagent', task(), 'ses_root', 'call_eval_after_429');
+      expect(fixture.generated[1]?.model).toEqual(Model.Ref.parse('claude-agent/sonnet#low'));
+      expect(second.model).toBe('claude-agent/sonnet#low');
+      expect(fixture.logs.at(-1)).toBe('circuit_breaker_step_up');
+    } finally {
+      await fixture.close();
+    }
+
+    // 2. Explicit evaluator on a separate provider that hits 429 does NOT leak classifier prompts to another provider's rung.
+    let crossProviderCalls = 0;
+    const crossProvider = await setupPlugin({
+      models: [opus, sonnet],
+      options: { evaluator: 'external-eval/classifier#low' },
+      loadMetadata: () => Effect.succeed(anthropicCatalog([opusEntry, sonnetEntry])),
+      generateText: () => {
+        crossProviderCalls += 1;
+        return Effect.fail({ status: 429, retryAfterMs: 60_000 });
+      },
+    });
+    try {
+      await crossProvider.run('subagent', task(), 'ses_root', 'call_ext_eval_1');
+      expect(crossProviderCalls).toBe(1);
+      expect(crossProvider.logs.at(-1)).toBe('routing_failed');
+
+      const second = await crossProvider.run('subagent', task(), 'ses_root', 'call_ext_eval_2');
+      expect(second).toEqual(task());
+      expect(crossProviderCalls).toBe(1);
+      expect(crossProvider.logs.at(-1)).toBe('all_rungs_in_cooldown');
+    } finally {
+      await crossProvider.close();
+    }
+
+    // 3. Non-object transport failures and parse errors do not trip the evaluator's breaker.
+    let nonTransientCalls = 0;
+    const nonTransient = await setupPlugin({
+      models: [opus, sonnet],
+      loadMetadata: () => Effect.succeed(anthropicCatalog([opusEntry, sonnetEntry])),
+      generateText: () => {
+        nonTransientCalls += 1;
+        if (nonTransientCalls === 1) {
+          return Effect.fail('plain-string-error');
+        }
+        if (nonTransientCalls === 2) {
+          return Effect.succeed({ text: 'not valid json' });
+        }
+        return Effect.succeed({ text: JSON.stringify(cheapEval) });
+      },
+    });
+    try {
+      await nonTransient.run('subagent', task(), 'ses_root', 'call_non_obj_err');
+      await nonTransient.run('subagent', task(), 'ses_root', 'call_parse_err');
+      const ok = await nonTransient.run('subagent', task(), 'ses_root', 'call_ok_after_non_transient');
+      expect(ok.model).toBe('claude-agent/sonnet#low');
+      expect(nonTransient.generated[2]?.model).toEqual(Model.Ref.parse('claude-agent/sonnet#low'));
+    } finally {
+      await nonTransient.close();
     }
   });
 });

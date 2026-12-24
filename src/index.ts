@@ -9,7 +9,7 @@ import { compact } from './compact';
 import { openCodeError, withOperationTimeout } from './errors';
 import type { OpenCodeError } from './errors';
 import { evaluateWithModel, selectEvaluator, verdictFromEval } from './evaluate';
-import type { EvalResult, GenerateText } from './evaluate';
+import type { EvalError, EvalResult, GenerateText } from './evaluate';
 import {
   buildRoutingInstruction,
   classifyParentModel,
@@ -120,11 +120,30 @@ const decodeFiles = Schema.decodeUnknownOption(Schema.Array(Schema.String));
 const decodeExecutionError = Schema.decodeUnknownOption(
   Schema.Struct({
     status: Schema.optionalKey(Schema.Unknown),
+    statusCode: Schema.optionalKey(Schema.Unknown),
     retryAfterMs: Schema.optionalKey(Schema.Unknown),
   }),
 );
 const decodeStatus = Schema.decodeUnknownOption(Schema.Int);
 const decodeRetryAfter = Schema.decodeUnknownOption(PositiveInt);
+
+function extractTransientEvalFailure(error: EvalError) {
+  return Match.value(error).pipe(
+    Match.tag('EvalTransportError', ({ cause }) => {
+      const parsed = Option.getOrUndefined(decodeExecutionError(cause));
+      if (!parsed) {
+        return undefined;
+      }
+      const info = compact({
+        status:
+          Option.getOrUndefined(decodeStatus(parsed.status)) ?? Option.getOrUndefined(decodeStatus(parsed.statusCode)),
+        retryAfterMs: Option.getOrUndefined(decodeRetryAfter(parsed.retryAfterMs)),
+      });
+      return isTransientProviderError(info) ? info : undefined;
+    }),
+    Match.orElse(() => undefined),
+  );
+}
 
 const decodeHostEvent = Schema.decodeUnknownOption(
   Schema.Union([
@@ -347,19 +366,33 @@ function makeRouter(
 
       const healthy = ladder.filter((rung) => !breaker.isOpen(rung.ref));
       const configured = healthy.length > 0 ? selectEvaluator(options.evaluator, healthy) : undefined;
-      const evaluator = configured && breaker.isOpen(configured) ? healthy[0]?.ref : configured;
+      // Keep explicit evaluator failover within the configured provider so classifier prompts never cross provider boundaries.
+      const evaluator =
+        configured && breaker.isOpen(configured)
+          ? healthy.find((rung) => rung.ref.providerID === configured.providerID)?.ref
+          : configured;
       if (!evaluator) {
-        yield* log('info', healthy.length === 0 ? 'all_rungs_in_cooldown' : 'evaluator_disabled', { parent });
+        yield* log('info', options.evaluator === 'none' ? 'evaluator_disabled' : 'all_rungs_in_cooldown', { parent });
         return undefined;
       }
 
-      const evaluation = yield* dependencies.evaluate(generateText, {
-        evaluator,
-        parent,
-        ladder,
-        task,
-        timeoutMs: options.timeoutMs,
-      });
+      const evaluation = yield* dependencies
+        .evaluate(generateText, {
+          evaluator,
+          parent,
+          ladder,
+          task,
+          timeoutMs: options.timeoutMs,
+        })
+        .pipe(
+          Effect.tapError((error) => {
+            const failure = extractTransientEvalFailure(error);
+            if (failure) {
+              breaker.trip(formatModelRef(evaluator), failure.retryAfterMs);
+            }
+            return Effect.void;
+          }),
+        );
 
       const verdict = verdictFromEval(evaluation, ladder, options.confidenceMin);
       const fast = verdict.action === 'downgrade' ? verdict.rung.ref : cheapest.ref;

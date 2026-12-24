@@ -99,17 +99,13 @@ export function classifyParentModel(
     return { kind: ParentChoiceKind.downgraded, rung: matched };
   }
 
-  const exists =
-    catalog === undefined ||
-    catalog.some((model) => model.providerID === parsed.providerID && model.modelID === parsed.modelID);
-  if (!exists) {
-    return { kind: ParentChoiceKind.invalid, raw: rawModel };
-  }
-
   const advertised = advertisedLadder?.find((rung) => sameModelRef(rung.ref, parsed));
   if (advertised) {
     return { kind: ParentChoiceKind.downgraded, rung: advertised };
   }
 
-  return { kind: ParentChoiceKind.pinned, ref: parsed };
+  const exists =
+    catalog === undefined ||
+    catalog.some((model) => model.providerID === parsed.providerID && model.modelID === parsed.modelID);
+  return exists ? { kind: ParentChoiceKind.pinned, ref: parsed } : { kind: ParentChoiceKind.invalid, raw: rawModel };
 }

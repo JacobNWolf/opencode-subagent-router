@@ -96,10 +96,14 @@ describe('circuit breaker', () => {
     expect(breaker.isOpen(luna.ref)).toBeFalse();
     expect(breaker.cooldownUntil(luna.ref)).toBeUndefined();
     expect(breaker.trip('openai/gpt-6.2-sol#low', 10_000, 160_000)).toBe(170_000);
-    // An older success timestamp must not clear a newer cooldown, while a newer success clears it.
+    // Older OR same-millisecond success timestamps must not clear a cooldown; only a strictly newer success clears it.
     breaker.recordSuccess('openai/gpt-6.2-sol#low', 159_999);
+    breaker.recordSuccess('openai/gpt-6.2-sol#low', 160_000);
     expect(breaker.isOpen(sol.ref)).toBeTrue();
-    breaker.recordSuccess('openai/gpt-6-luna#none', 160_000);
+    // A delayed failure settling after a newer confirmed success (even when no cooldown existed) must not reopen the circuit.
+    breaker.recordSuccess('openai/gpt-6-luna#none', 165_000);
+    expect(breaker.trip('openai/gpt-6-luna#none', 10_000, 164_999)).toBe(160_000);
+    expect(breaker.isOpen(luna.ref)).toBeFalse();
     now = 170_000;
     expect(breaker.trip('openai/gpt-6-luna#none', 10_000, 170_000)).toBe(180_000);
     expect(breaker.isOpen(sol.ref)).toBeFalse();
