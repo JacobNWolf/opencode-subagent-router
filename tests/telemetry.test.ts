@@ -544,8 +544,8 @@ describe('telemetry tracker reducer', () => {
       ChildExecutionTerminal.Interrupted({ reason: 'inactivity', endedAt: 1500 }),
     );
 
-    const [forgetWrite, forgotten] = forgetChildSessionInStore(interrupted, 'ses_child', 1600);
-    expect(forgetWrite).toBeUndefined();
+    const [forgetWrites, forgotten] = forgetChildSessionInStore(interrupted, 'ses_child', 1600);
+    expect(forgetWrites).toEqual([]);
     // Already-terminal speculative entry stays frozen while call_1 is still pending, then drops when no pending run exists.
     expect(forgotten).toBe(interrupted);
     const [, afterOrphanCleanup] = forgetChildSessionInStore({ ...interrupted, active: new Map() }, 'ses_child', 1700);
@@ -1072,6 +1072,36 @@ describe('plugin telemetry integration', () => {
         result: { metadata: { status: 'running' } },
       });
 
+      // 7. Deferred async run settles as cancelled when its session is deleted, and on scope shutdown.
+      await fixture.run(
+        'subagent',
+        { agent: 'explore', prompt: 'deferred run whose child session is deleted' },
+        'ses_root',
+        'call_async_deleted',
+      );
+      await fixture.after({
+        id: 'call_async_deleted',
+        tool: 'subagent',
+        sessionID: 'ses_root',
+        status: 'completed',
+        result: { metadata: { sessionID: 'ses_async_deleted', status: 'running' } },
+      });
+      await emit({ type: 'session.deleted', data: { sessionID: 'ses_async_deleted' } });
+
+      await fixture.run(
+        'subagent',
+        { agent: 'explore', prompt: 'deferred run active at scope shutdown' },
+        'ses_root',
+        'call_async_shutdown',
+      );
+      await fixture.after({
+        id: 'call_async_shutdown',
+        tool: 'subagent',
+        sessionID: 'ses_root',
+        status: 'completed',
+        result: { metadata: { sessionID: 'ses_async_shutdown', status: 'running' } },
+      });
+
       await fixture.close();
 
       const rows = Object.fromEntries(readRuns(dbPath).map((row) => [row.id, row]));
@@ -1107,6 +1137,16 @@ describe('plugin telemetry integration', () => {
       });
       expect(rows.call_uncorrelatable).toMatchObject({
         child_session: null,
+        status: 'interrupted',
+        outcome: 'cancelled',
+      });
+      expect(rows.call_async_deleted).toMatchObject({
+        child_session: 'ses_async_deleted',
+        status: 'interrupted',
+        outcome: 'cancelled',
+      });
+      expect(rows.call_async_shutdown).toMatchObject({
+        child_session: 'ses_async_shutdown',
         status: 'interrupted',
         outcome: 'cancelled',
       });
@@ -1200,13 +1240,19 @@ describe('plugin telemetry integration', () => {
     const [retryAfterWindow] = start(f7, 'call_late_retry', 'verify frozen terminal state', 131_201);
     expect(retryAfterWindow.map((write) => write._tag)).toEqual(['Insert']);
 
-    // 3. Deletion before execute.after (bound running) and after deferral (bound async) both settle as cancelled with zero leak.
+    // 3. Deletion before execute.after (bound running) freezes terminal (preserving tool-error precedence); deletion after deferral or on parent settles async runs as cancelled.
     const [, d1] = start(emptyTrackerStore, 'call_del_running', 'delete before after', 5000);
     const d2 = bindChildSessionInStore(d1, { id: 'call_del_running', childSession: 'ses_del_run' });
-    const [delRunWrite, d3] = forgetChildSessionInStore(d2, 'ses_del_run', 5500);
-    expect(delRunWrite?._tag).toBe('Settle');
-    if (delRunWrite?._tag === 'Settle') {
-      expect(delRunWrite.settled).toMatchObject({
+    const [delRunWrites, d3] = forgetChildSessionInStore(d2, 'ses_del_run', 5500);
+    expect(delRunWrites).toEqual([]);
+    const [delRunAfterWrite, d3Settled] = settleRunInStore(
+      d3,
+      { id: 'call_del_running', status: 'completed', childSession: 'ses_del_run', childRunning: true },
+      5600,
+    );
+    expect(delRunAfterWrite?._tag).toBe('Settle');
+    if (delRunAfterWrite?._tag === 'Settle') {
+      expect(delRunAfterWrite.settled).toMatchObject({
         id: 'call_del_running',
         childSession: 'ses_del_run',
         status: 'interrupted',
@@ -1214,14 +1260,21 @@ describe('plugin telemetry integration', () => {
         outcome: 'cancelled',
       });
     }
-    expect(d3.active.has('call_del_running')).toBeFalse();
-    expect(
-      settleRunInStore(
-        d3,
-        { id: 'call_del_running', status: 'completed', childSession: 'ses_del_run', childRunning: true },
-        5600,
-      )[0],
-    ).toBeUndefined();
+    expect(d3Settled.active.has('call_del_running')).toBeFalse();
+
+    const [, de1] = start(emptyTrackerStore, 'call_del_err', 'delete before error after', 5000);
+    const de2 = bindChildSessionInStore(de1, { id: 'call_del_err', childSession: 'ses_del_err' });
+    const [, de3] = forgetChildSessionInStore(de2, 'ses_del_err', 5400);
+    const [delErrWrite] = settleRunInStore(de3, { id: 'call_del_err', status: 'error', childSession: undefined }, 5500);
+    expect(delErrWrite?._tag).toBe('Settle');
+    if (delErrWrite?._tag === 'Settle') {
+      expect(delErrWrite.settled).toMatchObject({
+        id: 'call_del_err',
+        childSession: 'ses_del_err',
+        status: 'error',
+        outcome: 'error',
+      });
+    }
 
     const [, d4] = start(emptyTrackerStore, 'call_del_async', 'delete after deferral', 6000);
     const [, d5] = settleRunInStore(
@@ -1229,7 +1282,7 @@ describe('plugin telemetry integration', () => {
       { id: 'call_del_async', status: 'completed', childSession: 'ses_del_async', childRunning: true },
       6010,
     );
-    const [delAsyncWrite, d6] = forgetChildSessionInStore(d5, 'ses_del_async', 7000);
+    const [[delAsyncWrite], d6] = forgetChildSessionInStore(d5, 'ses_del_async', 7000);
     expect(delAsyncWrite?._tag).toBe('Settle');
     if (delAsyncWrite?._tag === 'Settle') {
       expect(delAsyncWrite.settled).toMatchObject({
@@ -1243,11 +1296,52 @@ describe('plugin telemetry integration', () => {
     expect(d6.active.has('call_del_async')).toBeFalse();
     expect(d6.childCounters.has('ses_del_async')).toBeFalse();
 
+    // Parent deletion settles deferred async children on that parent without affecting other parents.
+    const [, pd1] = start(emptyTrackerStore, 'call_parent_del', 'parent deleted while async running', 7100);
+    const [, pd2] = settleRunInStore(
+      pd1,
+      { id: 'call_parent_del', status: 'completed', childSession: 'ses_parent_del_child', childRunning: true },
+      7120,
+    );
+    const [, pd3] = startRunInStore(
+      pd2,
+      {
+        id: 'call_other_parent',
+        parentSession: 'ses_other_root',
+        transport: 'native',
+        agent: 'explore',
+        parentModel: 'openai/gpt-6.3-astra#high',
+        chosenModel: 'openai/gpt-6-luna#low',
+        chosenTier: 'lookup',
+        decisionSource: 'parent',
+        prompt: 'unrelated parent async task',
+      },
+      7130,
+    );
+    const [, pd4] = settleRunInStore(
+      pd3,
+      { id: 'call_other_parent', status: 'completed', childSession: 'ses_other_child', childRunning: true },
+      7140,
+    );
+    const [[parentDelWrite], pd5] = forgetChildSessionInStore(pd4, parentSession, 7600);
+    expect(parentDelWrite?._tag).toBe('Settle');
+    if (parentDelWrite?._tag === 'Settle') {
+      expect(parentDelWrite.settled).toMatchObject({
+        id: 'call_parent_del',
+        childSession: 'ses_parent_del_child',
+        status: 'interrupted',
+        durationMs: 500,
+        outcome: 'cancelled',
+      });
+    }
+    expect(pd5.active.has('call_parent_del')).toBeFalse();
+    expect(pd5.active.has('call_other_parent')).toBeTrue();
+
     // 4. Unbound session.created -> session.deleted -> execute.after(running) settles immediately (preserving early failure).
     const [, u1] = start(emptyTrackerStore, 'call_del_unbound', 'delete before after unbound', 8000);
     const u2 = trackChildSessionInStore(u1, { childSession: 'ses_del_unbound', parentSession });
-    const [uDelWrite, u3] = forgetChildSessionInStore(u2, 'ses_del_unbound', 8300);
-    expect(uDelWrite).toBeUndefined();
+    const [uDelWrites, u3] = forgetChildSessionInStore(u2, 'ses_del_unbound', 8300);
+    expect(uDelWrites).toEqual([]);
     const [uAfterWrite, u4] = settleRunInStore(
       u3,
       { id: 'call_del_unbound', status: 'completed', childSession: 'ses_del_unbound', childRunning: true },

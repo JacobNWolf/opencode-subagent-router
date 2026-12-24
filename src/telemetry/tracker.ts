@@ -526,41 +526,83 @@ export function recordChildEventInStore(
   return [undefined, { active: store.active, childCounters: nextCounters, recent: store.recent }];
 }
 
+function withShutdownTerminal(counters: ChildSessionCounters, now: number): ChildSessionCounters {
+  return counters.terminal
+    ? counters
+    : { ...counters, terminal: ChildExecutionTerminal.Interrupted({ reason: 'shutdown', endedAt: now }) };
+}
+
+export function settleDeferredRunsInStore(
+  store: TrackerStore,
+  now: number,
+  parentSession?: string,
+): readonly [writes: ReadonlyArray<TelemetryWrite>, next: TrackerStore] {
+  const writes: Array<TelemetryWrite> = [];
+  let nextStore = store;
+
+  for (const run of store.active.values()) {
+    if (run.phase !== 'async') {
+      continue;
+    }
+    if (parentSession !== undefined && run.parentSession !== parentSession) {
+      continue;
+    }
+
+    const counters = withShutdownTerminal(nextStore.childCounters.get(run.childSession) ?? emptyChildCounters, now);
+    const [write, updated] = finalizeRun(nextStore, run, run.childSession, counters, 'completed', now);
+    writes.push(write);
+    nextStore = updated;
+  }
+
+  return [writes, nextStore];
+}
+
 export function forgetChildSessionInStore(
   store: TrackerStore,
-  childSession: string,
+  sessionID: string,
   now = 0,
-): readonly [write: TelemetryWrite | undefined, next: TrackerStore] {
-  const bound = findBoundRunByChild(store, childSession);
-  if (bound) {
-    const counters = store.childCounters.get(childSession) ?? emptyChildCounters;
-    const cancelled: ChildSessionCounters = counters.terminal
-      ? counters
-      : { ...counters, terminal: ChildExecutionTerminal.Interrupted({ reason: 'shutdown', endedAt: now }) };
-    return finalizeRun(store, bound, childSession, cancelled, 'completed', now);
-  }
+): readonly [writes: ReadonlyArray<TelemetryWrite>, next: TrackerStore] {
+  const writes: Array<TelemetryWrite> = [];
+  let nextStore = store;
 
-  const existing = store.childCounters.get(childSession);
-  if (!existing) {
-    return [undefined, store];
-  }
-
-  // Retain frozen terminal state while the owning parent still has a pending run so execute.after settles cleanly.
-  if (existing.speculativeParent && hasPendingRunForParent(store.active, existing.speculativeParent)) {
-    if (existing.terminal) {
-      return [undefined, store];
+  const bound = findBoundRunByChild(nextStore, sessionID);
+  if (bound?.phase === 'async') {
+    const counters = withShutdownTerminal(nextStore.childCounters.get(sessionID) ?? emptyChildCounters, now);
+    const [write, updated] = finalizeRun(nextStore, bound, sessionID, counters, 'completed', now);
+    writes.push(write);
+    nextStore = updated;
+  } else if (bound?.phase === 'running') {
+    // Keep the running entry until execute.after arrives so tool-error precedence matches the unbound path.
+    const counters = nextStore.childCounters.get(sessionID) ?? emptyChildCounters;
+    const frozen = withShutdownTerminal(counters, now);
+    if (frozen !== counters) {
+      const nextCounters = new Map(nextStore.childCounters);
+      nextCounters.set(sessionID, frozen);
+      nextStore = { active: nextStore.active, childCounters: nextCounters, recent: nextStore.recent };
     }
-    const nextCounters = new Map(store.childCounters);
-    nextCounters.set(childSession, {
-      ...existing,
-      terminal: ChildExecutionTerminal.Interrupted({ reason: 'shutdown', endedAt: now }),
-    });
-    return [undefined, { active: store.active, childCounters: nextCounters, recent: store.recent }];
+  } else {
+    const existing = nextStore.childCounters.get(sessionID);
+    if (existing) {
+      // Retain frozen terminal state while the owning parent still has a pending run so execute.after settles cleanly.
+      if (existing.speculativeParent && hasPendingRunForParent(nextStore.active, existing.speculativeParent)) {
+        const frozen = withShutdownTerminal(existing, now);
+        if (frozen !== existing) {
+          const nextCounters = new Map(nextStore.childCounters);
+          nextCounters.set(sessionID, frozen);
+          nextStore = { active: nextStore.active, childCounters: nextCounters, recent: nextStore.recent };
+        }
+      } else {
+        const nextCounters = new Map(nextStore.childCounters);
+        nextCounters.delete(sessionID);
+        nextStore = { active: nextStore.active, childCounters: nextCounters, recent: nextStore.recent };
+      }
+    }
   }
 
-  const nextCounters = new Map(store.childCounters);
-  nextCounters.delete(childSession);
-  return [undefined, { active: store.active, childCounters: nextCounters, recent: store.recent }];
+  // Also settle any deferred async children if a parent session is deleted without child deletion events.
+  const [parentWrites, afterParent] = settleDeferredRunsInStore(nextStore, now, sessionID);
+  writes.push(...parentWrites);
+  return [writes, afterParent];
 }
 
 export function settleRunInStore(
@@ -581,11 +623,7 @@ export function settleRunInStore(
   if (input.status === 'completed' && input.childRunning === true) {
     if (childSession === null) {
       // Uncorrelatable background launch: settle as cancelled rather than recording a false ok.
-      const cancelled: ChildSessionCounters = {
-        ...counters,
-        terminal: ChildExecutionTerminal.Interrupted({ reason: 'shutdown', endedAt: now }),
-      };
-      return finalizeRun(store, current, null, cancelled, 'completed', now);
+      return finalizeRun(store, current, null, withShutdownTerminal(counters, now), 'completed', now);
     }
 
     if (!counters.terminal) {
@@ -675,17 +713,21 @@ export function makeTelemetryTracker(
       Effect.forkDetach,
     );
 
-    yield* Effect.addFinalizer(() =>
-      Deferred.succeed(closing, undefined).pipe(
-        Effect.andThen(Queue.end(writeQueue)),
-        Effect.andThen(Fiber.await(consumer)),
-        Effect.andThen(Queue.end(vectorQueue)),
-        Effect.andThen(Fiber.await(vectorConsumer)),
-        Effect.ignoreCause,
-      ),
-    );
-
     const enqueue = (job: RunWriteJob) => Queue.offer(writeQueue, job).pipe(Effect.asVoid);
+
+    yield* Effect.addFinalizer(() =>
+      Effect.gen(function* () {
+        const deferredWrites = yield* Ref.modify(storeRef, (store) => settleDeferredRunsInStore(store, clock()));
+        for (const write of deferredWrites) {
+          yield* enqueue({ write });
+        }
+        yield* Deferred.succeed(closing, undefined);
+        yield* Queue.end(writeQueue);
+        yield* Fiber.await(consumer);
+        yield* Queue.end(vectorQueue);
+        yield* Fiber.await(vectorConsumer);
+      }).pipe(Effect.ignoreCause),
+    );
 
     const modifyAndEnqueue = (
       update: (store: TrackerStore) => readonly [write: TelemetryWrite | undefined, next: TrackerStore],
@@ -722,7 +764,14 @@ export function makeTelemetryTracker(
       bindChildSession: (input) => Ref.update(storeRef, (store) => bindChildSessionInStore(store, input)),
       recordChildEvent: (event) => modifyAndEnqueue((store) => recordChildEventInStore(store, event, clock())),
       forgetChildSession: (childSession) =>
-        modifyAndEnqueue((store) => forgetChildSessionInStore(store, childSession, clock())),
+        Effect.gen(function* () {
+          const writes = yield* Ref.modify(storeRef, (store) =>
+            forgetChildSessionInStore(store, childSession, clock()),
+          );
+          for (const write of writes) {
+            yield* enqueue({ write });
+          }
+        }),
       recordEnd: (input) => modifyAndEnqueue((store) => settleRunInStore(store, input, clock())),
       checkEscalation: (input) =>
         Effect.gen(function* () {

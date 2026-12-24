@@ -189,7 +189,7 @@ function meteredCost(
 }
 
 /**
- * On metered/mixed providers, use the provider's metered schedule (falling back to upstream only when unpriced).
+ * On metered/mixed providers, use only the provider's metered schedule (OpenCode price or provider listing).
  * On subscription providers (every model's metered schedule is missing or 0/0), use non-zero list prices instead.
  */
 function actualCost(
@@ -200,7 +200,7 @@ function actualCost(
   subscriptionProvider: boolean,
 ): PriceSchedule | undefined {
   if (!subscriptionProvider) {
-    return metered ?? upstreamListed;
+    return metered;
   }
 
   const candidates = compactArray([providerListed, upstreamListed]);

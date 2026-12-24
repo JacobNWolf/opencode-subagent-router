@@ -1588,6 +1588,25 @@ describe('resolveFast', () => {
       reason: 'same_model_low',
       rungs: [{ providerID: 'custom-gateway', modelID: 'acme/nebula-9-grand', variant: 'low' }],
     });
+
+    // On a metered gateway, an unlisted/unpriced parent must not fall back to upstream list prices and admit a paid sibling.
+    const unpricedMeteredParent = [
+      omit(enabledModel('custom-gateway', 'acme/nebula-9-grand', baseSchedule(0, 0), { family: 'nebula-grand' }), [
+        'cost',
+      ]),
+      enabledModel('custom-gateway', 'acme/nebula-9-small', baseSchedule(5, 20), { family: 'nebula-small' }),
+    ];
+    expect(
+      resolveFastDecision(
+        { providerID: 'custom-gateway', modelID: 'acme/nebula-9-grand', variant: 'high' },
+        unpricedMeteredParent,
+        { modelsDev },
+      ),
+    ).toMatchObject({
+      reason: 'same_model_low',
+      rungs: [{ providerID: 'custom-gateway', modelID: 'acme/nebula-9-grand', variant: 'low' }],
+      details: { crossModel: 'parent_unresolved', missing: ['cost'] },
+    });
   });
 
   test('downgrades audio-capable flagships and 128k-output parents to compatible coding siblings', () => {
