@@ -10,7 +10,7 @@ import type { EvalResult } from '../src/evaluate';
 import plugin from '../src/index';
 import type { RouterHostContext } from '../src/index';
 import { INSTRUCTION_KEY } from '../src/instructions';
-import { catalogFromModelsJson } from '../src/models-dev';
+import { catalogFromModelsJson, modelMetadataLoadError } from '../src/models-dev';
 import type { CatalogModel } from '../src/runtime';
 import { cheapEval, opus, parentCaller, setupPlugin, sonnet } from './plugin-fixture';
 import type { CallerSession } from './plugin-fixture';
@@ -508,52 +508,75 @@ describe('subagent routing', () => {
     }
   });
 
-  test('does not pin degraded instructions on catalog outage, clears obsolete instructions on parent switch, and re-checks price ceilings on recovery', async () => {
+  test('does not pin or execute over-budget routes during catalog/metadata outages and clears obsolete instructions on parent switch', async () => {
     const { events, emit } = createEventEmitter();
-    let attempts = 0;
+    let modelAttempts = 0;
+    let metadataAttempts = 0;
     let currentCaller: CallerSession = parentCaller;
     const opusEntry = anthropicModel('claude-opus-5-5', 'Claude Opus 5.5', 'claude-opus', 1, 2);
     const expensiveSonnetEntry = anthropicModel('claude-sonnet-5-5', 'Claude Sonnet 5.5', 'claude-sonnet', 9, 15);
 
     const fixture = await setupPlugin({
       options: {
-        routes: [{ parent: { model: 'claude-agent/opus#high' }, fast: { model: 'claude-agent/sonnet#low' } }],
+        routes: [
+          {
+            parent: { model: 'claude-agent/opus', variant: 'high' },
+            fast: { model: 'claude-agent/sonnet', variant: 'low' },
+          },
+        ],
       },
       events,
       getCaller: () => currentCaller,
       loadModels: () => {
-        attempts += 1;
-        return attempts === 1 || attempts === 3
-          ? Effect.fail(new Error('temporary outage'))
+        modelAttempts += 1;
+        return modelAttempts === 1 || modelAttempts === 2 || modelAttempts === 4
+          ? Effect.fail(new Error('temporary catalog outage'))
           : Effect.succeed({ data: [opus, sonnet] });
       },
-      loadMetadata: () => Effect.succeed(anthropicCatalog([opusEntry, expensiveSonnetEntry])),
+      loadMetadata: () => {
+        metadataAttempts += 1;
+        return metadataAttempts <= 3
+          ? Effect.fail(modelMetadataLoadError(new Error('temporary metadata outage')))
+          : Effect.succeed(anthropicCatalog([opusEntry, expensiveSonnetEntry]));
+      },
     });
 
     try {
-      // 1. Catalog outage must NOT pin an unverified over-budget explicit route.
+      // 1. Catalog outage (modelAttempts 1 & 2) must NOT pin or execute an unverified over-budget explicit route.
       await fixture.prompt('ses_recover');
-      expect(attempts).toBe(1);
+      expect(modelAttempts).toBe(1);
       expect(fixture.instructionPuts).toHaveLength(0);
       expect(fixture.instructionRemoves).toHaveLength(0);
 
-      // 2. Once catalog recovers, pricing rejects over-budget sonnet and pins opus#low.
+      const duringCatalogOutage = await fixture.run('subagent', task(), 'ses_recover', 'call_during_outage');
+      expect(modelAttempts).toBe(2);
+      expect(duringCatalogOutage).toEqual(task());
+      expect(fixture.generated).toHaveLength(0);
+      expect(fixture.logs.at(-1)).toBe('no_fast_target');
+
+      // 2. Metadata-only outage (modelAttempts=3 succeeds, metadataAttempts=3 fails) must NOT pin an unpriced explicit route.
       await fixture.prompt('ses_recover');
-      expect(attempts).toBe(2);
+      expect(modelAttempts).toBe(3);
+      expect(metadataAttempts).toBe(3);
+      expect(fixture.instructionPuts).toHaveLength(0);
+
+      // 3. Once metadata recovers (metadataAttempts=4), pricing rejects over-budget sonnet and pins opus#low.
+      await fixture.prompt('ses_recover');
+      expect(metadataAttempts).toBe(4);
       expect(fixture.instructionPuts).toHaveLength(1);
       expect(fixture.instructionPuts[0]?.value).toContain('claude-agent/opus#low');
       expect(fixture.instructionPuts[0]?.value).not.toContain('claude-agent/sonnet');
 
-      // 3. Switching parent model during a catalog outage removes obsolete instructions and leaves session eligible for retry.
+      // 4. Switching parent model during a catalog outage (modelAttempts=4 fails) removes obsolete instructions and leaves session eligible for retry.
       await emit({ type: 'model.updated' });
       currentCaller = { model: { providerID: 'claude-agent', id: 'sonnet', variant: 'low' } };
       await fixture.prompt('ses_recover');
-      expect(attempts).toBe(3);
+      expect(modelAttempts).toBe(4);
       expect(fixture.instructionRemoves).toHaveLength(1);
 
-      // 4. After recovery, sonnet#low resolves cleanly against the cheaper opus model and puts fresh instructions.
+      // 5. After recovery (modelAttempts=5 succeeds), sonnet#low resolves cleanly against the cheaper opus model and puts fresh instructions.
       await fixture.prompt('ses_recover');
-      expect(attempts).toBe(4);
+      expect(modelAttempts).toBe(5);
       expect(fixture.instructionPuts).toHaveLength(2);
       expect(fixture.instructionPuts[1]?.value).toContain('`claude-agent/sonnet#low` (parent)');
       expect(fixture.instructionPuts[1]?.value).toContain('claude-agent/opus#low');
@@ -562,7 +585,7 @@ describe('subagent routing', () => {
     }
   });
 
-  test('trips circuit breaker on transient provider errors, steps up native/evaluator/T3 calls, and recovers before expiry on confirmed native success', async () => {
+  test('trips circuit breaker on transient provider errors, steps up native/evaluator/T3 calls, prevents stale successes from clearing newer cooldowns, and recovers on newer confirmed success', async () => {
     const { events, emit } = createEventEmitter();
 
     let now = 50_000;
@@ -579,7 +602,8 @@ describe('subagent routing', () => {
     });
 
     try {
-      // 1. Concurrent runs start on haiku#low; the first hits HTTP 429 with 60s Retry-After -> trips circuit breaker.
+      // 1. Concurrent runs start on haiku#low. call_older_ok succeeds at t=50_010 BEFORE call_429 fails at t=50_020.
+      await fixture.run('subagent', task({ model: 'claude-agent/haiku#low' }), 'ses_root', 'call_older_ok');
       await fixture.run('subagent', task({ model: 'claude-agent/haiku#low' }), 'ses_root', 'call_429');
       await fixture.run('subagent', task({ model: 'claude-agent/haiku#low' }), 'ses_root', 'call_unconfirmed_native');
       await fixture.run('subagent', task({ model: 'claude-agent/haiku#low' }), 'ses_root', 'call_inflight_ok');
@@ -593,6 +617,16 @@ describe('subagent routing', () => {
         'ses_root',
         'call_t3_inflight',
       );
+
+      // Older call binds and finishes at t=50_010, but its execute.after settles AFTER the newer 429 at t=50_020.
+      await emit({
+        type: 'session.tool.progress',
+        data: { id: 'call_older_ok', metadata: { sessionID: 'ses_older_ok', status: 123, sessionId: null } },
+      });
+      now = 50_010;
+      await emit({ type: 'session.execution.succeeded', data: { sessionID: 'ses_older_ok' } });
+
+      now = 50_020;
       await fixture.after({
         id: 'call_429',
         tool: 'subagent',
@@ -605,7 +639,15 @@ describe('subagent routing', () => {
         data: { sessionID: 'ses_429', error: { status: 429, retryAfterMs: 60_000 } },
       });
 
-      // Completing a T3 launch OR a native call without a Succeeded child terminal must NOT clear the active cooldown.
+      // Now settle the older success (endedAt=50_010 < trippedAt=50_020), T3 launch, and unconfirmed native call: none may clear cooldown.
+      now = 50_030;
+      await fixture.after({
+        id: 'call_older_ok',
+        tool: 'subagent',
+        sessionID: 'ses_root',
+        status: 'completed',
+        result: { metadata: { sessionID: 'ses_older_ok' } },
+      });
       await fixture.after({
         id: 'call_t3_inflight',
         tool: 'mcp__t3_code__delegate_task',
@@ -651,7 +693,7 @@ describe('subagent routing', () => {
       expect(t3Input.target.model).toBe('claude-agent/sonnet');
       expect(fixture.logs.at(-1)).toBe('circuit_breaker_step_up');
 
-      // 5. Confirmed native success (session.execution.succeeded) clears cooldown BEFORE the 60s expiry.
+      // 5. Newer confirmed native success (endedAt=51_030 >= trippedAt=50_020) clears cooldown BEFORE the 60s expiry.
       now += 1000;
       await fixture.after({
         id: 'call_inflight_ok',
@@ -671,33 +713,14 @@ describe('subagent routing', () => {
       expect(recoveredBeforeExpiry.model).toBe('claude-agent/haiku#low');
       expect(fixture.logs.at(-1)).toBe('parent_downgraded');
 
-      // 6. Malformed optional event fields (started, assistantMessageID, tokens, error: null) never discard valid events.
+      // Unknown events are ignored cleanly without crashing or invalidating caches.
       await emit({ type: 'unknown.event', data: { bad: true } });
-      await emit({
-        type: 'session.step.started',
-        created: 1000,
-        data: { sessionID: 'ses_429', assistantMessageID: 123, started: 'bad' },
-      });
-      await emit({
-        type: 'session.step.ended',
-        data: {
-          sessionID: 'ses_429',
-          assistantMessageID: 123,
-          tokens: { input: 'bad' },
-          finish: 'length',
-          files: ['src/index.ts'],
-        },
-      });
-      await emit({
-        type: 'session.execution.failed',
-        data: { sessionID: 'ses_429', error: null },
-      });
     } finally {
       await fixture.close();
     }
   });
 
-  test('enforces circuit breaker with telemetry disabled, bypasses open explicit evaluator, and honors breaker/ceiling on refreshed lookup variants', async () => {
+  test('enforces circuit breaker with telemetry disabled, bypasses open explicit evaluator, and rejects removed or ineligible pinned variants', async () => {
     const { events, emit } = createEventEmitter();
     let now = 10_000;
     // Output ratio 1/20 = 0.05 puts sonnet in the lookup tier so adding `none` genuinely transitions #low -> #none.
@@ -721,11 +744,11 @@ describe('subagent routing', () => {
       await fixture.prompt('ses_root');
       expect(fixture.instructionPuts[0]?.value).toContain('claude-agent/sonnet#low');
 
-      // Synchronous tool error after confirmed 429 still trips the breaker even with telemetry: false.
+      // Synchronous tool error after confirmed 429 still trips the breaker even with telemetry: false and noisy progress metadata.
       await fixture.run('subagent', task({ model: 'claude-agent/sonnet#low' }), 'ses_root', 'call_sync_429');
       await emit({
         type: 'session.tool.progress',
-        data: { id: 'call_sync_429', metadata: { sessionID: 'ses_sync_429' } },
+        data: { id: 'call_sync_429', metadata: { sessionID: 'ses_sync_429', status: 123, sessionId: null } },
       });
       await emit({
         type: 'session.execution.failed',
@@ -779,7 +802,29 @@ describe('subagent routing', () => {
       expect(fixture.generated).toHaveLength(generatedBefore);
       expect(fixture.logs.at(-1)).toBe('all_rungs_in_cooldown');
 
-      // If a previously advertised rung drops out of the refreshed ladder while remaining in the catalog, it steps safely to parent.
+      // After cooldown expires, removing `low` from sonnet's supported variants rejects still-pinned sonnet#low for both native and T3.
+      now += 60_000;
+      currentSonnet = { ...sonnet, variants: [{ id: 'none' }] };
+      await emit({ type: 'model.updated' });
+      const removedVariantNative = await fixture.run(
+        'subagent',
+        task({ model: 'claude-agent/sonnet#low' }),
+        'ses_root',
+        'call_removed_variant_native',
+      );
+      expect(removedVariantNative.model).toBe('claude-agent/opus#high');
+      expect(fixture.logs.at(-1)).toBe('advertised_rung_ineligible');
+
+      const removedVariantT3 = {
+        task: 'find files',
+        role: 'research',
+        target: { model: 'claude-agent/sonnet', options: [{ id: 'variant', value: 'low' }] },
+      };
+      await fixture.run('mcp__t3_code__delegate_task', removedVariantT3, 'ses_root', 'call_removed_variant_t3');
+      expect('target' in removedVariantT3).toBeFalse();
+      expect(fixture.logs.at(-1)).toBe('advertised_rung_ineligible');
+
+      // If a previously advertised rung drops out of the refreshed ladder completely, it falls back to parent too.
       currentSonnet = { ...sonnet, capabilities: { tools: false, input: ['text'], output: ['text'] } };
       await emit({ type: 'models-dev.refreshed' });
       const droppedRung = await fixture.run(
@@ -789,26 +834,6 @@ describe('subagent routing', () => {
         'call_dropped_rung',
       );
       expect(droppedRung.model).toBe('claude-agent/opus#high');
-      expect(fixture.logs.at(-1)).toBe('circuit_breaker_step_up');
-
-      // Even after cooldown expires, an advertised rung that became ineligible falls back to parent (both native and T3).
-      now += 60_000;
-      const ineligibleNative = await fixture.run(
-        'subagent',
-        task({ model: 'claude-agent/sonnet#low' }),
-        'ses_root',
-        'call_ineligible_native',
-      );
-      expect(ineligibleNative.model).toBe('claude-agent/opus#high');
-      expect(fixture.logs.at(-1)).toBe('advertised_rung_ineligible');
-
-      const ineligibleT3 = {
-        task: 'find files',
-        role: 'research',
-        target: { model: 'claude-agent/sonnet', options: [{ id: 'variant', value: 'low' }] },
-      };
-      await fixture.run('mcp__t3_code__delegate_task', ineligibleT3, 'ses_root', 'call_ineligible_t3');
-      expect('target' in ineligibleT3).toBeFalse();
       expect(fixture.logs.at(-1)).toBe('advertised_rung_ineligible');
     } finally {
       await fixture.close();

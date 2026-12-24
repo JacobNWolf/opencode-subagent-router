@@ -210,11 +210,11 @@ const StepUpReason = Data.taggedEnum<StepUpReason>();
 
 const decodeChildSessionMetadata = Schema.decodeUnknownOption(
   Schema.Struct({
-    sessionID: Schema.optionalKey(Schema.String),
-    sessionId: Schema.optionalKey(Schema.String),
-    childSessionID: Schema.optionalKey(Schema.String),
-    childSessionId: Schema.optionalKey(Schema.String),
-    status: Schema.optionalKey(Schema.String),
+    sessionID: Schema.optionalKey(Schema.Unknown),
+    sessionId: Schema.optionalKey(Schema.Unknown),
+    childSessionID: Schema.optionalKey(Schema.Unknown),
+    childSessionId: Schema.optionalKey(Schema.Unknown),
+    status: Schema.optionalKey(Schema.Unknown),
   }),
 );
 
@@ -225,10 +225,12 @@ function extractChildMetadata(metadata: unknown) {
   }
 
   return {
-    childSession: compactArray([parsed.sessionID, parsed.sessionId, parsed.childSessionID, parsed.childSessionId]).at(
-      0,
-    ),
-    childRunning: parsed.status === 'running',
+    childSession: compactArray(
+      [parsed.sessionID, parsed.sessionId, parsed.childSessionID, parsed.childSessionId].map((value) =>
+        Option.getOrUndefined(decodeString(value)),
+      ),
+    ).at(0),
+    childRunning: Option.getOrUndefined(decodeString(parsed.status)) === 'running',
   };
 }
 
@@ -301,7 +303,10 @@ function makeRouter(
     parent: ModelRef,
     catalog: ReadonlyArray<EnabledModel> | undefined,
     modelsDev: Catalog | undefined,
-  ) => resolveFastDecision(parent, catalog ?? [], compact({ routes: options.routes, modelsDev }));
+  ): FastResolution =>
+    catalog === undefined
+      ? { rungs: [], ladder: [], reason: 'no_fast_target' }
+      : resolveFastDecision(parent, catalog, compact({ routes: options.routes, modelsDev }));
 
   const resolve = (parent: ModelRef) =>
     Effect.gen(function* () {
@@ -528,9 +533,9 @@ export function attachRouter(
 
     const onSettled = (notice: SettledRunNotice) => {
       if (notice.outcome === 'provider_error') {
-        breaker.trip(notice.chosenModel, notice.retryAfterMs);
+        breaker.trip(notice.chosenModel, notice.retryAfterMs, notice.settledAt);
       } else if (notice.confirmedSuccess) {
-        breaker.recordSuccess(notice.chosenModel);
+        breaker.recordSuccess(notice.chosenModel, notice.settledAt);
       }
     };
 
@@ -587,8 +592,8 @@ export function attachRouter(
           return;
         }
 
-        const { catalog, resolution } = yield* resolve(parent);
-        if (catalog === undefined) {
+        const { catalog, modelsDev, resolution } = yield* resolve(parent);
+        if (catalog === undefined || (modelsDev === undefined && resolution.reason === 'explicit_route')) {
           if (existing !== undefined) {
             if (existing.instruction !== null) {
               yield* hostRequest(
@@ -919,7 +924,17 @@ export function attachRouter(
               yield* applyStepUp(chosenIndex, chosenModel, true, stepUp);
               return;
             }
-            if (sameModelIndex < 0) {
+            const variantStillSupported =
+              exactIndex >= 0 ||
+              choice.rung.ref.variant === undefined ||
+              catalog === undefined ||
+              catalog.some(
+                (model) =>
+                  model.providerID === choice.rung.ref.providerID &&
+                  model.modelID === choice.rung.ref.modelID &&
+                  model.variants?.has(choice.rung.ref.variant ?? ''),
+              );
+            if (sameModelIndex < 0 || !variantStillSupported) {
               if (target.kind === 'native') {
                 target.input.model = parentModel;
               } else {

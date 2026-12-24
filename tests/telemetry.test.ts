@@ -1215,6 +1215,46 @@ describe('plugin telemetry integration', () => {
       });
       await emit({ type: 'session.deleted', data: { sessionID: 'ses_async_deleted' } });
 
+      // 8. Malformed optional fields on active child events preserve valid TTFT, cost, finish, files, and error: null settlement.
+      await fixture.run(
+        'subagent',
+        { agent: 'explore', prompt: 'active child with malformed optional event fields' },
+        'ses_root',
+        'call_malformed_fields',
+      );
+      await fixture.after({
+        id: 'call_malformed_fields',
+        tool: 'subagent',
+        sessionID: 'ses_root',
+        status: 'completed',
+        result: { metadata: { sessionID: 'ses_malformed', status: 'running' } },
+      });
+      await emit({
+        type: 'session.step.started',
+        created: 1000,
+        data: { sessionID: 'ses_malformed', assistantMessageID: 123, started: 'bad' },
+      });
+      await emit({
+        type: 'session.step.first-token',
+        created: 1125,
+        data: { sessionID: 'ses_malformed', assistantMessageID: 123 },
+      });
+      await emit({
+        type: 'session.step.ended',
+        data: {
+          sessionID: 'ses_malformed',
+          assistantMessageID: 123,
+          tokens: { input: 'bad' },
+          cost: 0.005,
+          finish: 'length',
+          files: ['src/index.ts'],
+        },
+      });
+      await emit({
+        type: 'session.execution.failed',
+        data: { sessionID: 'ses_malformed', error: null },
+      });
+
       await fixture.run(
         'subagent',
         { agent: 'explore', prompt: 'deferred run active at scope shutdown' },
@@ -1280,6 +1320,17 @@ describe('plugin telemetry integration', () => {
         child_session: 'ses_async_deleted',
         status: 'interrupted',
         outcome: 'cancelled',
+      });
+      expect(rows.call_malformed_fields).toMatchObject({
+        child_session: 'ses_malformed',
+        status: 'error',
+        child_steps: 1,
+        ttft_ms: 125,
+        cost_usd: 0.005,
+        input_tokens: null,
+        finish_reason: 'length',
+        files_touched: '["src/index.ts"]',
+        outcome: 'error',
       });
       expect(rows.call_async_shutdown).toMatchObject({
         child_session: 'ses_async_shutdown',
@@ -1561,6 +1612,7 @@ describe('plugin telemetry integration', () => {
         chosenModel: 'anthropic/claude-sonnet#low',
         outcome: 'provider_error',
         confirmedSuccess: false,
+        settledAt: 1400,
         retryAfterMs: 60_000,
       });
     }
@@ -1796,9 +1848,10 @@ describe('plugin telemetry integration', () => {
         chosenModel: 'anthropic/claude-sonnet#low',
         outcome: 'provider_error',
         confirmedSuccess: false,
+        settledAt: 1500,
         retryAfterMs: 15_000,
       },
-      { chosenModel: 'anthropic/claude-sonnet#low', outcome: 'cancelled', confirmedSuccess: false },
+      { chosenModel: 'anthropic/claude-sonnet#low', outcome: 'cancelled', confirmedSuccess: false, settledAt: 1500 },
     ]);
   });
 });

@@ -46,8 +46,8 @@ export function modelCooldownKeyFromSpec(modelSpec: string): string {
 export type CircuitBreaker = {
   readonly isOpen: (ref: Pick<ModelRef, 'providerID' | 'modelID'>) => boolean;
   readonly cooldownUntil: (ref: Pick<ModelRef, 'providerID' | 'modelID'>) => number | undefined;
-  readonly trip: (modelKey: string, retryAfterMs?: number) => number;
-  readonly recordSuccess: (modelKey: string) => void;
+  readonly trip: (modelKey: string, retryAfterMs?: number, trippedAt?: number) => number;
+  readonly recordSuccess: (modelKey: string, completedAt?: number) => void;
   readonly selectHealthyStepUp: (
     parent: ModelRef,
     ladder: ReadonlyArray<LadderRung>,
@@ -55,20 +55,25 @@ export type CircuitBreaker = {
   ) => EscalatedTarget;
 };
 
+type CooldownEntry = {
+  readonly until: number;
+  readonly trippedAt: number;
+};
+
 export function createCircuitBreaker(clock: () => number = Date.now): CircuitBreaker {
-  const openUntil = new Map<string, number>();
+  const openUntil = new Map<string, CooldownEntry>();
 
   const cooldownUntil = (ref: Pick<ModelRef, 'providerID' | 'modelID'>): number | undefined => {
     const key = modelCooldownKey(ref);
-    const until = openUntil.get(key);
-    if (until === undefined) {
+    const entry = openUntil.get(key);
+    if (entry === undefined) {
       return undefined;
     }
-    if (clock() >= until) {
+    if (clock() >= entry.until) {
       openUntil.delete(key);
       return undefined;
     }
-    return until;
+    return entry.until;
   };
 
   const isOpen = (ref: Pick<ModelRef, 'providerID' | 'modelID'>): boolean => cooldownUntil(ref) !== undefined;
@@ -76,22 +81,32 @@ export function createCircuitBreaker(clock: () => number = Date.now): CircuitBre
   return {
     isOpen,
     cooldownUntil,
-    trip: (modelKey, retryAfterMs) => {
+    trip: (modelKey, retryAfterMs, trippedAt) => {
       const now = clock();
-      for (const [existingKey, existingUntil] of openUntil) {
-        if (now >= existingUntil) {
+      for (const [existingKey, existingEntry] of openUntil) {
+        if (now >= existingEntry.until) {
           openUntil.delete(existingKey);
         }
       }
       const key = modelCooldownKeyFromSpec(modelKey);
       const nextUntil = now + cooldownDurationMs(retryAfterMs);
+      const nextTrippedAt = trippedAt ?? now;
       const existing = openUntil.get(key);
-      const until = existing !== undefined && existing > nextUntil ? existing : nextUntil;
-      openUntil.set(key, until);
+      const until = existing !== undefined && existing.until > nextUntil ? existing.until : nextUntil;
+      const latestTrippedAt = existing !== undefined ? Math.max(existing.trippedAt, nextTrippedAt) : nextTrippedAt;
+      openUntil.set(key, { until, trippedAt: latestTrippedAt });
       return until;
     },
-    recordSuccess: (modelKey) => {
-      openUntil.delete(modelCooldownKeyFromSpec(modelKey));
+    recordSuccess: (modelKey, completedAt) => {
+      const key = modelCooldownKeyFromSpec(modelKey);
+      const existing = openUntil.get(key);
+      if (!existing) {
+        return;
+      }
+      if (completedAt !== undefined && completedAt < existing.trippedAt) {
+        return;
+      }
+      openUntil.delete(key);
     },
     selectHealthyStepUp: (parent, ladder, chosenIndex) =>
       stepUpTarget(parent, ladder, chosenIndex, (rung) => !isOpen(rung.ref)),

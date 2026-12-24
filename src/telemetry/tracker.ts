@@ -289,6 +289,7 @@ export type SettledRunNotice = {
   readonly chosenModel: string;
   readonly outcome: Outcome;
   readonly confirmedSuccess: boolean;
+  readonly settledAt: number;
   readonly retryAfterMs?: number | undefined;
 };
 
@@ -703,6 +704,7 @@ function finalizeRun(
       chosenModel: current.chosenModel,
       outcome,
       confirmedSuccess: isConfirmedSuccess(counters.terminal) && outcome === 'ok',
+      settledAt: resolved.endedAt,
       retryAfterMs: resolved.retryAfterMs,
     }),
   });

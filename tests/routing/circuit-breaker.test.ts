@@ -95,9 +95,15 @@ describe('circuit breaker', () => {
     now = 160_000;
     expect(breaker.isOpen(luna.ref)).toBeFalse();
     expect(breaker.cooldownUntil(luna.ref)).toBeUndefined();
-    expect(breaker.trip('openai/gpt-6.2-sol#low', 10_000)).toBe(170_000);
+    expect(breaker.trip('openai/gpt-6.2-sol#low', 10_000, 160_000)).toBe(170_000);
+    // An older success timestamp must not clear a newer cooldown, while a newer success clears it.
+    breaker.recordSuccess('openai/gpt-6.2-sol#low', 159_999);
+    expect(breaker.isOpen(sol.ref)).toBeTrue();
+    breaker.recordSuccess('openai/gpt-6-luna#none', 160_000);
     now = 170_000;
-    expect(breaker.trip('openai/gpt-6-luna#none', 10_000)).toBe(180_000);
+    expect(breaker.trip('openai/gpt-6-luna#none', 10_000, 170_000)).toBe(180_000);
     expect(breaker.isOpen(sol.ref)).toBeFalse();
+    breaker.recordSuccess('openai/gpt-6-luna#none', 170_001);
+    expect(breaker.isOpen(luna.ref)).toBeFalse();
   });
 });
