@@ -28,7 +28,7 @@ import { isT3DelegateTool, readT3Delegation } from './t3';
 import { defaultTelemetryDbPath } from './telemetry/db';
 import type { ChosenTier, DecisionSource } from './telemetry/db';
 import { noopTelemetryTracker, openTelemetryTracker, toInterruptReason } from './telemetry/tracker';
-import type { EscalationMatch } from './telemetry/tracker';
+import type { ChildSessionEvent, EscalationMatch } from './telemetry/tracker';
 import { createEmbedderHandle, stepUpTarget } from './telemetry/vectors';
 
 const ID = 'opencode-subagent-router';
@@ -120,7 +120,13 @@ const decodeAgentModel = Schema.decodeUnknownOption(
 
 const decodeChildSessionEvent = Schema.decodeUnknownOption(
   Schema.Struct({
-    type: Schema.Literals(['session.step.ended', 'session.tool.failed', 'session.execution.interrupted']),
+    type: Schema.Literals([
+      'session.step.ended',
+      'session.tool.failed',
+      'session.execution.succeeded',
+      'session.execution.failed',
+      'session.execution.interrupted',
+    ]),
     data: Schema.Struct({
       sessionID: Schema.String,
       reason: Schema.optionalKey(Schema.String),
@@ -134,16 +140,22 @@ const decodeChildSessionMetadata = Schema.decodeUnknownOption(
     sessionId: Schema.optionalKey(Schema.String),
     childSessionID: Schema.optionalKey(Schema.String),
     childSessionId: Schema.optionalKey(Schema.String),
+    status: Schema.optionalKey(Schema.String),
   }),
 );
 
-function extractChildSession(metadata: unknown): string | undefined {
+function extractChildMetadata(metadata: unknown) {
   const parsed = Option.getOrUndefined(decodeChildSessionMetadata(metadata));
   if (!parsed) {
-    return undefined;
+    return { childSession: undefined, childRunning: false };
   }
 
-  return compactArray([parsed.sessionID, parsed.sessionId, parsed.childSessionID, parsed.childSessionId]).at(0);
+  return {
+    childSession: compactArray([parsed.sessionID, parsed.sessionId, parsed.childSessionID, parsed.childSessionId]).at(
+      0,
+    ),
+    childRunning: parsed.status === 'running',
+  };
 }
 
 function shouldRetryWithLiveMetadata(resolution: FastResolution): boolean {
@@ -371,6 +383,8 @@ export type RouterHostContext = {
         | 'session.tool.progress'
         | 'session.step.ended'
         | 'session.tool.failed'
+        | 'session.execution.succeeded'
+        | 'session.execution.failed'
         | 'session.execution.interrupted'
       >;
     }) => Stream.Stream<unknown, unknown>;
@@ -503,6 +517,8 @@ export function attachRouter(
           'session.tool.progress',
           'session.step.ended',
           'session.tool.failed',
+          'session.execution.succeeded',
+          'session.execution.failed',
           'session.execution.interrupted',
         ],
       })
@@ -527,7 +543,7 @@ export function attachRouter(
 
           const progress = Option.getOrUndefined(decodeToolProgress(event));
           if (progress) {
-            const childSession = extractChildSession(progress.data.metadata);
+            const { childSession } = extractChildMetadata(progress.data.metadata);
             if (childSession) {
               return tracker.bindChildSession({ id: progress.data.id, childSession });
             }
@@ -536,11 +552,18 @@ export function attachRouter(
 
           const childEvent = Option.getOrUndefined(decodeChildSessionEvent(event));
           if (childEvent) {
-            return tracker.recordChildEvent({
-              type: childEvent.type,
-              childSession: childEvent.data.sessionID,
-              reason: toInterruptReason(childEvent.data.reason),
-            });
+            const { sessionID, reason } = childEvent.data;
+            return tracker.recordChildEvent(
+              Match.value(childEvent.type).pipe(
+                Match.withReturnType<ChildSessionEvent>(),
+                Match.when('session.execution.interrupted', () => ({
+                  type: 'session.execution.interrupted',
+                  childSession: sessionID,
+                  reason: toInterruptReason(reason),
+                })),
+                Match.orElse((type) => ({ type, childSession: sessionID })),
+              ),
+            );
           }
 
           return invalidate;
@@ -790,11 +813,15 @@ export function attachRouter(
         return Effect.void;
       }
 
-      const childSession = event.status === 'completed' ? extractChildSession(event.result.metadata) : undefined;
+      const meta =
+        event.status === 'completed'
+          ? extractChildMetadata(event.result.metadata)
+          : { childSession: undefined, childRunning: false };
       return tracker.recordEnd({
         id: event.id,
         status: event.status,
-        childSession,
+        childSession: meta.childSession,
+        childRunning: event.tool === 'subagent' && meta.childRunning,
       });
     });
   });
