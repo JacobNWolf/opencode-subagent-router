@@ -63,4 +63,17 @@ export const telemetryMigrations = Migrator.fromRecord({
     yield* sql`ALTER TABLE routing_runs ADD COLUMN finish_reason TEXT`;
     yield* sql`ALTER TABLE routing_runs ADD COLUMN files_touched TEXT`;
   }),
+  '0005_add_routing_identity_and_cost_ratio': Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    yield* sql`ALTER TABLE routing_runs ADD COLUMN canonical_model TEXT`;
+    yield* sql`ALTER TABLE routing_runs ADD COLUMN qualified_model TEXT`;
+    yield* sql`ALTER TABLE routing_runs ADD COLUMN canonical_resolved INTEGER NOT NULL DEFAULT 0`;
+    yield* sql`ALTER TABLE routing_runs ADD COLUMN parent_canonical_model TEXT`;
+    yield* sql`ALTER TABLE routing_runs ADD COLUMN parent_canonical_resolved INTEGER NOT NULL DEFAULT 0`;
+    yield* sql`ALTER TABLE routing_runs ADD COLUMN cost_ratio REAL`;
+    yield* sql`ALTER TABLE routing_runs ADD COLUMN settled_at INTEGER`;
+    yield* sql`ALTER TABLE routing_runs ADD COLUMN outcome_updated_at INTEGER`;
+    yield* sql`CREATE INDEX IF NOT EXISTS idx_runs_canonical_agent_outcome ON routing_runs(canonical_model, agent, outcome)`;
+    yield* sql`CREATE INDEX IF NOT EXISTS idx_runs_qualified_agent_outcome ON routing_runs(qualified_model, agent, outcome)`;
+  }),
 });

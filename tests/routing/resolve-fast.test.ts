@@ -681,15 +681,38 @@ describe('resolveFast', () => {
       enabled,
       { modelsDev },
     );
-    // Sonnet 5 and 5.5 tie on price; without the superseded filter both drop and the ladder skips Sonnet.
+    // Sonnet 5 and 5.5 tie on price (superseded drops older versions); >2 cross-model rungs collapse to [cheapest, strongest] + focused.
     expect(decision.rungs.map((rung) => rung.modelID)).toEqual([
       'claude-haiku-5-5',
-      'claude-sonnet-5-5',
       'claude-opus-5-5',
       'claude-fable-5-2',
     ]);
     // Fable 5.1 costs more than the parent, so it is excluded on price rather than superseded.
     expect(decision.details).toEqual({ superseded: 2 });
+
+    // Mid-cost automatic candidates (all above 0.15 ratio) still assign lookup to the cheapest rung when >=2 cross-model rungs exist.
+    const midCostEnabled = [
+      enabledModel('acme', 'nova-5-grand', baseSchedule(10, 100), { family: 'nova-grand' }),
+      enabledModel('acme', 'nova-5-fast', baseSchedule(2, 20), { family: 'nova-fast' }),
+      enabledModel('acme', 'nova-5-mid', baseSchedule(3.5, 35), { family: 'nova-mid' }),
+      enabledModel('acme', 'nova-5-strong', baseSchedule(6, 60), { family: 'nova-strong' }),
+    ];
+    const midCostCatalog = syntheticCatalog([
+      { canonicalID: 'acme/nova-5-grand', family: 'nova-grand', cost: { input: 10, output: 100 } },
+      { canonicalID: 'acme/nova-5-fast', family: 'nova-fast', cost: { input: 2, output: 20 } },
+      { canonicalID: 'acme/nova-5-mid', family: 'nova-mid', cost: { input: 3.5, output: 35 } },
+      { canonicalID: 'acme/nova-5-strong', family: 'nova-strong', cost: { input: 6, output: 60 } },
+    ]);
+    const midCostDecision = resolveFastDecision(
+      { providerID: 'acme', modelID: 'nova-5-grand', variant: 'high' },
+      midCostEnabled,
+      { modelsDev: midCostCatalog },
+    );
+    expect(midCostDecision.ladder.map((rung) => [rung.ref.modelID, rung.tier])).toEqual([
+      ['nova-5-fast', 'lookup'],
+      ['nova-5-strong', 'bounded'],
+      ['nova-5-grand', 'focused'],
+    ]);
   });
 
   test('does not restore superseded or capability-rejected models through legacy fallback', () => {
@@ -853,7 +876,7 @@ describe('resolveFast', () => {
       ladder: [
         {
           ref: { providerID: 'openai', modelID: 'gpt-luna', variant: 'low' },
-          tier: 'bounded',
+          tier: 'lookup',
           label: 'openai/gpt-luna#low',
         },
         {
@@ -925,6 +948,58 @@ describe('resolveFast', () => {
       reason: 'explicit_route',
       rungs: [{ providerID: 'openai', modelID: 'gpt-6-luna', variant: 'none' }],
     });
+  });
+
+  test('collapses automatic ladders with >2 cross-model candidates to at most 3 rungs (lookup, bounded, focused)', () => {
+    const enabled = [
+      enabledModel('openai', 'gpt-6-astra', baseSchedule(10, 40), {
+        family: 'gpt-astra',
+        variants: new Set(['low', 'high']),
+      }),
+      enabledModel('openai', 'gpt-6-sol', baseSchedule(4, 16), {
+        family: 'gpt-sol',
+        variants: new Set(['none', 'low', 'high']),
+      }),
+      enabledModel('openai', 'gpt-6-terra', baseSchedule(1, 4), {
+        family: 'gpt-terra',
+        variants: new Set(['none', 'low', 'high']),
+      }),
+      enabledModel('openai', 'gpt-6-luna', baseSchedule(0.1, 0.4), {
+        family: 'gpt-luna',
+        variants: new Set(['none', 'low', 'high']),
+      }),
+    ];
+    const modelsDev = syntheticCatalog([
+      { canonicalID: 'openai/gpt-6-astra', family: 'gpt-astra', cost: { input: 10, output: 40 } },
+      { canonicalID: 'openai/gpt-6-sol', family: 'gpt-sol', cost: { input: 4, output: 16 } },
+      { canonicalID: 'openai/gpt-6-terra', family: 'gpt-terra', cost: { input: 1, output: 4 } },
+      { canonicalID: 'openai/gpt-6-luna', family: 'gpt-luna', cost: { input: 0.1, output: 0.4 } },
+    ]);
+
+    const decision = resolveFastDecision({ providerID: 'openai', modelID: 'gpt-6-astra', variant: 'high' }, enabled, {
+      modelsDev,
+    });
+    expect(decision.reason).toBe('same_generation_cheaper');
+    expect(decision.ladder).toEqual([
+      {
+        ref: { providerID: 'openai', modelID: 'gpt-6-luna', variant: 'none' },
+        tier: 'lookup',
+        costRatio: 0.01,
+        label: 'openai/gpt-6-luna#none',
+      },
+      {
+        ref: { providerID: 'openai', modelID: 'gpt-6-sol', variant: 'low' },
+        tier: 'bounded',
+        costRatio: 0.4,
+        label: 'openai/gpt-6-sol#low',
+      },
+      {
+        ref: { providerID: 'openai', modelID: 'gpt-6-astra', variant: 'low' },
+        tier: 'focused',
+        costRatio: 1,
+        label: 'openai/gpt-6-astra#low',
+      },
+    ]);
   });
 
   test('falls through when every explicit rung is invalid', () => {

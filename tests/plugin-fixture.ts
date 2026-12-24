@@ -11,9 +11,11 @@ import { modelMetadataLoadError } from '../src/models-dev';
 import type { CatalogModel, RawRouterOptions } from '../src/runtime';
 
 export const cheapEval: EvalResult = {
-  choice: 0,
-  confidence: 1,
   kind: 'search',
+  scope: 'single_file',
+  reasoning: 'mechanical',
+  edits: false,
+  confidence: 1,
 };
 
 export const opus: CatalogModel = {

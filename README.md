@@ -10,11 +10,11 @@ Static routing rules also have a limit: some tasks look simple from the prompt a
 
 This plugin solves both problems without a third-party router or extra API keys:
 
-1. In each root session, the plugin builds a capability-labeled downgrade ladder from your enabled OpenCode models. It writes that ladder to the session with OpenCode V2's keyed `session.instructions` API and pins it while the parent model stays unchanged so background metadata refreshes do not invalidate the parent session's prompt prefix cache.
-2. If the parent model omits `model`, a stateless fallback evaluator runs on the cheapest healthy rung through OpenCode's native `experimental.generate.text` API.
-3. The plugin records each routing decision, step usage (`input_tokens`, `output_tokens`, `reasoning_tokens`, `cache_read_tokens`, `cache_write_tokens`, `cost_usd`, `ttft_ms`, `finish_reason`, `files_touched`), and post-execution outcome (`ok`, `thrash`, `error`, `provider_error`, `interrupted`, `retried`, `cancelled`, `abandoned`) in a local SQLite database.
+1. In each root session, the plugin builds a compact 1–3 rung capability-labeled downgrade ladder (`lookup`, `bounded`, optional `focused`) from your enabled OpenCode models. It writes that ladder to the session with OpenCode V2's keyed `session.instructions` API and pins it while the parent model stays unchanged so background metadata refreshes do not invalidate the parent session's prompt prefix cache.
+2. If the parent model omits `model`, a stateless structured-attribute fallback evaluator classifies task `kind`, `scope`, `reasoning`, `edits`, and `confidence` on the cheapest healthy rung through OpenCode's native `experimental.generate.text` API, and deterministic rules map those attributes upward onto the ladder.
+3. The plugin records each routing decision, step usage (`input_tokens`, `output_tokens`, `reasoning_tokens`, `cache_read_tokens`, `cache_write_tokens`, `cost_usd`, `ttft_ms`, `finish_reason`, `files_touched`), and post-execution outcome (`ok`, `thrash`, `rework`, `error`, `provider_error`, `interrupted`, `retried`, `cancelled`, `abandoned`) in a local SQLite database.
 4. When a cheap rung fails with a transient provider error (HTTP `408`, `429`, `5xx`, `529`, or `Retry-After`), the plugin records `provider_error` (excluding it from capability escalation history) and opens a short in-memory circuit breaker that steps subsequent calls up to the next healthy rung until cooldown expires.
-5. When vector escalation is enabled, the plugin embeds each prompt locally in pure TypeScript. If a cheap model has failed on similar past tasks for the same agent, the plugin steps the request up one rung or back to the parent model.
+5. Before running a cheap rung, the plugin checks empirical history using a Wilson confidence bound and retry-adjusted utility score (`U(m) = P_upper(success) - costWeight * (costRatio + (1 - P_upper(success)))`), using similarity-weighted vector neighbors when `vectors` is enabled and falling back to per-`(canonical_model, agent)` SQLite aggregates. Underperforming rungs step up to the next healthy, utility-passing rung or back to the parent model.
 
 The plugin never upgrades above the parent model, never overrides an explicit valid model or variant outside the ladder, and never routes nested subagents. If a timeout or provider error occurs, the plugin fails open to the parent model; if a Model2Vec download fails, the vector check is disabled and ordinary routing continues without vector escalation.
 
@@ -58,11 +58,29 @@ Before a child session starts, the plugin sets `model` on the `subagent` tool (o
 
 Telemetry is enabled by default and writes to `$XDG_DATA_HOME/opencode/subagent-router.db` (default `~/.local/share/opencode/subagent-router.db`). When you enable `vectors`, the plugin stores prompt embeddings alongside those runs as SQLite BLOBs. It runs in pure TypeScript and requires no ONNX runtime, WASM binary, or native addon.
 
-The escalation guard only steps up. It never uses vectors to downgrade a task, so a familiar topic does not force a hard task onto a small model. Escalation triggers only when all of these conditions are true:
+The escalation guard only steps up. It never uses history to downgrade a task, so a familiar topic does not force a hard task onto a small model. History checks run in two tiers:
 
-- At least 2 settled runs exist for the same `agent`, canonical model, and `#variant`.
-- Those runs have cosine similarity `>= 0.85` to the current prompt.
-- At least 50% of those matching runs ended with a confirmed failure outcome (`thrash`, `error`, or `interrupted`).
+1. **Vector neighbors** (when `vectors.enabled` is `true` and at least `3` settled runs exist with cosine similarity `>= 0.85` for the same `agent`, canonical model, and `#variant`).
+2. **SQLite aggregates** (when vectors are off or sparse and at least `5` settled runs exist for the same `agent`, canonical model, and `#variant`).
+
+In either tier, the router computes the 90% one-sided Wilson upper bound `P_upper(m)` on success probability (counting `thrash`, `rework`, `retried`, `error`, and `interrupted` as failures, while excluding `cancelled`, `abandoned`, and `provider_error`) and compares retry-adjusted utility `U(m) = P_upper(m) - costWeight * (c_m + (1 - P_upper(m)))` against the parent baseline. Observed `cost_usd` ratios override static price ratios when available so verbose cheaper models are priced accurately. If a rung loses to the parent, the router steps up to the next healthy rung whose utility passes (cold-start rungs remain eligible) or falls back to the parent.
+
+Additional failure signals tracked automatically:
+
+- **Loop thrash (`thrash`)**: `>= 3` tool errors, `>= 12` steps on `lookup`, `>= 20` steps on `bounded`, editing the same file across `>= 4` steps in one run, or finishing with `finish_reason = 'length'`.
+- **File rework (`rework`)**: if a downgraded `ok` subagent modifies files and within 2 minutes the parent session or a strictly higher-tier subagent edits any of those same files, the earlier run is marked `rework` (peer same-tier subagents do not trigger rework).
+
+### Inspecting telemetry and tuning `costWeight`
+
+Use the CLI subcommands (requires Bun to read the local SQLite database read-only):
+
+```bash
+# View grouped success rates, Wilson 80% CIs, failure breakdown, median TTFT, cache hits, and cost
+npx @jacobwolf/opencode-subagent-router@latest stats [--days 30] [--json]
+
+# Replay historical runs offline to test costWeight (lambda) and min-samples settings
+npx @jacobwolf/opencode-subagent-router@latest eval --lambda 0.25 --min-samples 5 [--days 30] [--json]
+```
 
 Interrupts count as failures only when they show the model struggled. OpenCode reports why a child session was interrupted, and the router classifies each reason:
 
@@ -123,8 +141,8 @@ When `backend` is `model2vec`, the plugin downloads `tokenizer.json` and `model.
 
 The router builds the downgrade ladder from OpenCode's enabled provider catalog in this order:
 
-1. The last matching route override, if it changes the model or lowers reasoning effort.
-2. Every compatible, strictly cheaper model in the same lab generation, ordered cheapest first. Models that cannot be ordered by price are skipped. `lookup` rungs prefer `none`, then `minimal`, then `low` effort when available; `bounded` and `focused` rungs use `low`.
+1. The last matching route override, if it changes the model or lowers reasoning effort and uses a supported variant.
+2. Compatible, strictly cheaper models in the same lab generation, collapsed to at most two cross-model rungs (cheapest `lookup` plus strongest cross-model `bounded`) so ladders stay sharp at 1–3 rungs total. `lookup` rungs prefer `none`, then `minimal`, then `low` effort when available; `bounded` and `focused` rungs use `low`.
 3. The same model at `low` effort (`parent#low`) when the parent uses `high`, `xhigh`, or `max`, appended as the top `focused` rung.
 4. The cheapest eligible exact-family sibling.
 
@@ -159,6 +177,7 @@ All options are optional. Use route overrides when catalog metadata is incomplet
         "evaluator": "lowest",
         "timeoutMs": 3000,
         "confidenceMin": 0.6,
+        "costWeight": 0.25,
         "telemetry": true,
         "vectors": {
           "enabled": true,
@@ -184,6 +203,7 @@ All options are optional. Use route overrides when catalog metadata is incomplet
 - `evaluator`: `"lowest"` (default; uses the cheapest rung on the ladder), `"none"` (disables the fallback evaluator), or an explicit model spec such as `"openai/gpt-6-luna#low"`.
 - `timeoutMs`: Timeout in milliseconds for the fallback evaluator and catalog load (default `3000`).
 - `confidenceMin`: Minimum confidence from `0` to `1` (default `0.6`) required for the fallback evaluator to downgrade.
+- `costWeight`: Cost-sensitivity weight `λ` from `0` to `2` (default `0.25`) used by Wilson + retry-adjusted utility routing. Lower values put less weight on cost savings relative to reliability (the exact reliability threshold depends on the rung's cost ratio and parent baseline); tune offline with `eval --lambda`.
 - `telemetry`: `true` (default). Records routing decisions and outcomes in local SQLite (`$XDG_DATA_HOME/opencode/subagent-router.db`, or `telemetryPath` if set).
 - `vectors`: `{ "enabled": false, "backend": "model2vec", "model": "minishlab/potion-base-2M" }` (default). Enables local prompt embeddings and history-based escalation when `telemetry` is `true`.
 - `routes`: Explicit `provider/model` overrides. Set `fast` to one target or a cheapest-first ladder. The last matching route wins. Omit `parent.variant` to match every variant of that parent model.

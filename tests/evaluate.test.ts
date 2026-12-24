@@ -3,24 +3,33 @@ import { describe, expect, test } from 'bun:test';
 import { Model } from '@opencode/plugin/effect';
 import { Effect } from 'effect';
 
-import { buildEvalPrompt, EVAL_KINDS, evaluateWithModel, selectEvaluator, verdictFromEval } from '../src/evaluate';
+import {
+  buildEvalPrompt,
+  EVAL_KINDS,
+  EVAL_REASONING,
+  EVAL_SCOPES,
+  evaluateWithModel,
+  predictTaskTier,
+  selectEvaluator,
+  selectRungForTier,
+  verdictFromEval,
+} from '../src/evaluate';
 import type { EvalResult, GenerateText } from '../src/evaluate';
 import type { LadderRung, ModelRef } from '../src/routing/types';
 
 const fencedResponse: GenerateText = () =>
   Effect.succeed({
-    text: '```json\n{"choice": "keep", "confidence": 0.92, "kind": "diagnosis"}\n```',
+    text: '```json\n{"kind":"diagnosis","scope":"cross_system","reasoning":"deep","edits":false,"confidence":0.92}\n```',
   });
 const failingGenerate: GenerateText = () => Effect.fail(new Error('provider down'));
 const stalledGenerate: GenerateText = () => Effect.never;
 
-const parent: ModelRef = { providerID: 'openai', modelID: 'gpt-6.1-sol', variant: 'high' };
 const ladder: ReadonlyArray<LadderRung> = [
   {
-    ref: { providerID: 'openai', modelID: 'gpt-6-luna', variant: 'low' },
+    ref: { providerID: 'openai', modelID: 'gpt-6-luna', variant: 'none' },
     tier: 'lookup',
     costRatio: 0.08,
-    label: 'openai/gpt-6-luna#low',
+    label: 'openai/gpt-6-luna#none',
   },
   {
     ref: { providerID: 'openai', modelID: 'gpt-6.1-terra', variant: 'low' },
@@ -37,9 +46,11 @@ const ladder: ReadonlyArray<LadderRung> = [
 ];
 
 const evalResult = (overrides: Partial<EvalResult> = {}): EvalResult => ({
-  choice: 0,
-  confidence: 0.9,
   kind: 'search',
+  scope: 'single_file',
+  reasoning: 'mechanical',
+  edits: false,
+  confidence: 0.9,
   ...overrides,
 });
 
@@ -55,52 +66,57 @@ describe('selectEvaluator', () => {
 });
 
 describe('buildEvalPrompt', () => {
-  test('formats parent, indexed ladder rungs, subagent, and truncates long prompts', () => {
-    const prompt = buildEvalPrompt(parent, ladder, { agent: 'explore', prompt: 'x'.repeat(2100) });
+  test('formats structured attributes, subagent, and truncates long prompts without coupling to model names', () => {
+    const prompt = buildEvalPrompt({ agent: 'explore', prompt: 'x'.repeat(2100) });
 
-    expect(prompt).toContain('Parent model: openai/gpt-6.1-sol#high');
-    expect(prompt).toContain('  0: openai/gpt-6-luna#low (lookup)');
-    expect(prompt).toContain('  1: openai/gpt-6.1-terra#low (bounded)');
-    expect(prompt).toContain('  2: openai/gpt-6.1-sol#low (focused)');
-    expect(prompt).toContain(
-      '"kind": <"search"|"research"|"mechanical"|"review"|"implementation"|"architecture"|"diagnosis">',
-    );
+    expect(prompt).toContain('Do not choose a model.');
+    for (const kind of EVAL_KINDS) {
+      expect(prompt).toContain(`"${kind}"`);
+    }
+    for (const scope of EVAL_SCOPES) {
+      expect(prompt).toContain(`"${scope}"`);
+    }
+    for (const level of EVAL_REASONING) {
+      expect(prompt).toContain(`"${level}"`);
+    }
     expect(prompt).toContain('Subagent: explore');
     expect(prompt).toContain(`Prompt:\n${'x'.repeat(2000)}`);
     expect(prompt).not.toContain('x'.repeat(2001));
   });
 
-  test('defaults missing subagent name to unknown and omits absent variant', () => {
-    const prompt = buildEvalPrompt({ providerID: 'openai', modelID: 'gpt-6.1-sol' }, ladder, {
-      prompt: 'find files',
-    });
-
-    expect(prompt).toContain('Parent model: openai/gpt-6.1-sol\n');
+  test('defaults missing subagent name to unknown', () => {
+    const prompt = buildEvalPrompt({ prompt: 'find files' });
     expect(prompt).toContain('Subagent: unknown');
   });
 });
 
 describe('evaluateWithModel', () => {
-  test('calls generateText with the evaluator Model.Ref and decodes JSON responses', async () => {
+  test('calls generateText with the evaluator Model.Ref and decodes structured attribute JSON', async () => {
     const calls: Array<Parameters<GenerateText>[0]> = [];
     const generateText: GenerateText = (input) => {
       calls.push(input);
-      return Effect.succeed({ text: '{"choice":1,"confidence":0.85,"kind":"implementation"}' });
+      return Effect.succeed({
+        text: '{"kind":"implementation","scope":"single_file","reasoning":"moderate","edits":true,"confidence":0.85}',
+      });
     };
 
     const result = await Effect.runPromise(
       evaluateWithModel(generateText, {
         evaluator: ladder[0]!.ref,
-        parent,
-        ladder,
         task: { agent: 'general', prompt: 'add unit test' },
         timeoutMs: 1000,
       }),
     );
 
-    expect(result).toEqual({ choice: 1, confidence: 0.85, kind: 'implementation' });
+    expect(result).toEqual({
+      kind: 'implementation',
+      scope: 'single_file',
+      reasoning: 'moderate',
+      edits: true,
+      confidence: 0.85,
+    });
     expect(calls).toHaveLength(1);
-    expect(calls[0]?.model).toEqual(Model.Ref.parse('openai/gpt-6-luna#low'));
+    expect(calls[0]?.model).toEqual(Model.Ref.parse('openai/gpt-6-luna#none'));
     expect(calls[0]?.prompt).toContain('add unit test');
   });
 
@@ -108,14 +124,18 @@ describe('evaluateWithModel', () => {
     const result = await Effect.runPromise(
       evaluateWithModel(fencedResponse, {
         evaluator: { providerID: 'openai', modelID: 'gpt-6-luna' },
-        parent,
-        ladder,
         task: { prompt: 'debug race condition' },
         timeoutMs: 1000,
       }),
     );
 
-    expect(result).toEqual({ choice: 'keep', confidence: 0.92, kind: 'diagnosis' });
+    expect(result).toEqual({
+      kind: 'diagnosis',
+      scope: 'cross_system',
+      reasoning: 'deep',
+      edits: false,
+      confidence: 0.92,
+    });
   });
 
   test('returns EvalTransportError when generateText fails', async () => {
@@ -123,8 +143,6 @@ describe('evaluateWithModel', () => {
       Effect.flip(
         evaluateWithModel(failingGenerate, {
           evaluator: ladder[0]!.ref,
-          parent,
-          ladder,
           task: { prompt: 'find files' },
           timeoutMs: 1000,
         }),
@@ -139,12 +157,12 @@ describe('evaluateWithModel', () => {
       'not json at all',
       '{broken',
       '{}',
-      JSON.stringify({ choice: -1, confidence: 0.9, kind: 'search' }),
-      JSON.stringify({ choice: 0.5, confidence: 0.9, kind: 'search' }),
-      JSON.stringify({ choice: 'fast', confidence: 0.9, kind: 'search' }),
-      JSON.stringify({ choice: 0, confidence: 1.5, kind: 'search' }),
-      JSON.stringify({ choice: 0, confidence: -0.1, kind: 'search' }),
-      JSON.stringify({ choice: 0, confidence: 0.9, kind: 'unknown' }),
+      JSON.stringify({ kind: 'search', scope: 'global', reasoning: 'mechanical', edits: false, confidence: 0.9 }),
+      JSON.stringify({ kind: 'search', scope: 'single_file', reasoning: 'extreme', edits: false, confidence: 0.9 }),
+      JSON.stringify({ kind: 'search', scope: 'single_file', reasoning: 'mechanical', edits: 'no', confidence: 0.9 }),
+      JSON.stringify({ kind: 'search', scope: 'single_file', reasoning: 'mechanical', edits: false, confidence: 1.5 }),
+      JSON.stringify({ kind: 'search', scope: 'single_file', reasoning: 'mechanical', edits: false, confidence: -0.1 }),
+      JSON.stringify({ kind: 'unknown', scope: 'single_file', reasoning: 'mechanical', edits: false, confidence: 0.9 }),
     ];
 
     for (const text of invalidPayloads) {
@@ -152,8 +170,6 @@ describe('evaluateWithModel', () => {
         Effect.flip(
           evaluateWithModel(() => Effect.succeed({ text }), {
             evaluator: ladder[0]!.ref,
-            parent,
-            ladder,
             task: { prompt: 'find files' },
             timeoutMs: 1000,
           }),
@@ -169,8 +185,6 @@ describe('evaluateWithModel', () => {
       Effect.flip(
         evaluateWithModel(stalledGenerate, {
           evaluator: ladder[0]!.ref,
-          parent,
-          ladder,
           task: { prompt: 'find files' },
           timeoutMs: 10,
         }),
@@ -182,8 +196,8 @@ describe('evaluateWithModel', () => {
   });
 });
 
-describe('verdictFromEval', () => {
-  test('keeps low-confidence tasks', () => {
+describe('predictTaskTier, selectRungForTier, and verdictFromEval', () => {
+  test('keeps low-confidence tasks and hard tasks on parent', () => {
     expect(verdictFromEval(evalResult({ confidence: 0.59 }), ladder)).toEqual({
       action: 'keep',
       reason: 'low_confidence',
@@ -192,41 +206,103 @@ describe('verdictFromEval', () => {
       action: 'keep',
       reason: 'low_confidence',
     });
-  });
-
-  test('keeps tasks when choice is keep or kind is architecture/diagnosis', () => {
-    expect(verdictFromEval(evalResult({ choice: 'keep' }), ladder)).toEqual({
+    expect(verdictFromEval(evalResult({ kind: 'architecture' }), ladder)).toEqual({
       action: 'keep',
       reason: 'hard_task',
     });
-    expect(verdictFromEval(evalResult({ choice: 0, kind: 'architecture' }), ladder)).toEqual({
+    expect(verdictFromEval(evalResult({ kind: 'diagnosis' }), ladder)).toEqual({
       action: 'keep',
       reason: 'hard_task',
     });
-    expect(verdictFromEval(evalResult({ choice: 1, kind: 'diagnosis' }), ladder)).toEqual({
+    expect(verdictFromEval(evalResult({ reasoning: 'deep' }), ladder)).toEqual({
+      action: 'keep',
+      reason: 'hard_task',
+    });
+    expect(verdictFromEval(evalResult({ scope: 'cross_system' }), ladder)).toEqual({
       action: 'keep',
       reason: 'hard_task',
     });
   });
 
-  test('keeps tasks when choice index is out of bounds', () => {
-    expect(verdictFromEval(evalResult({ choice: 3 }), ladder)).toEqual({
-      action: 'keep',
-      reason: 'invalid_rung',
+  test('maps structured attributes deterministically to lookup, bounded, and focused tiers', () => {
+    expect(
+      predictTaskTier(evalResult({ kind: 'search', scope: 'single_file', reasoning: 'mechanical', edits: false })),
+    ).toEqual({
+      tier: 'lookup',
+      reason: 'cheap_task',
+    });
+    expect(
+      predictTaskTier(evalResult({ kind: 'mechanical', scope: 'single_file', reasoning: 'mechanical', edits: true })),
+    ).toEqual({
+      tier: 'lookup',
+      reason: 'cheap_task',
+    });
+    expect(
+      predictTaskTier(evalResult({ kind: 'research', scope: 'multi_file', reasoning: 'moderate', edits: false })),
+    ).toEqual({
+      tier: 'bounded',
+      reason: 'cheap_task',
+    });
+    expect(
+      predictTaskTier(evalResult({ kind: 'implementation', scope: 'single_file', reasoning: 'moderate', edits: true })),
+    ).toEqual({
+      tier: 'bounded',
+      reason: 'cheap_task',
+    });
+    expect(
+      predictTaskTier(evalResult({ kind: 'implementation', scope: 'multi_file', reasoning: 'moderate', edits: true })),
+    ).toEqual({
+      tier: 'focused',
+      reason: 'cheap_task',
+    });
+
+    expect(verdictFromEval(evalResult(), ladder)).toEqual({
+      action: 'downgrade',
+      reason: 'cheap_task',
+      rung: ladder[0]!,
+      index: 0,
+      predictedTier: 'lookup',
+    });
+    expect(
+      verdictFromEval(evalResult({ kind: 'review', scope: 'multi_file', reasoning: 'moderate', edits: false }), ladder),
+    ).toEqual({
+      action: 'downgrade',
+      reason: 'cheap_task',
+      rung: ladder[1]!,
+      index: 1,
+      predictedTier: 'bounded',
+    });
+    expect(
+      verdictFromEval(
+        evalResult({ kind: 'implementation', scope: 'multi_file', reasoning: 'moderate', edits: true }),
+        ladder,
+      ),
+    ).toEqual({
+      action: 'downgrade',
+      reason: 'cheap_task',
+      rung: ladder[2]!,
+      index: 2,
+      predictedTier: 'focused',
     });
   });
 
-  test('downgrades confident non-hard tasks to the chosen rung', () => {
-    for (const kind of EVAL_KINDS) {
-      if (kind === 'architecture' || kind === 'diagnosis') {
-        continue;
-      }
-      expect(verdictFromEval(evalResult({ choice: 1, confidence: 0.6, kind }), ladder)).toEqual({
-        action: 'downgrade',
-        reason: 'cheap_task',
-        rung: ladder[1]!,
-        index: 1,
-      });
-    }
+  test('falls back strictly upward when a predicted tier is absent from the ladder', () => {
+    const lookupAndFocused = [ladder[0]!, ladder[2]!];
+    const boundedOnly = [ladder[1]!];
+
+    // bounded predicted on [lookup, focused] -> steps UP to focused (never down to lookup).
+    expect(selectRungForTier('bounded', lookupAndFocused)).toEqual({ rung: ladder[2]!, index: 1 });
+    // lookup predicted on [bounded] -> steps UP to bounded.
+    expect(selectRungForTier('lookup', boundedOnly)).toEqual({ rung: ladder[1]!, index: 0 });
+    // focused predicted on [bounded] -> no_matching_tier (keeps parent, never drops down to bounded).
+    expect(
+      verdictFromEval(
+        evalResult({ kind: 'implementation', scope: 'multi_file', reasoning: 'moderate', edits: true }),
+        boundedOnly,
+      ),
+    ).toEqual({
+      action: 'keep',
+      reason: 'no_matching_tier',
+    });
   });
 });

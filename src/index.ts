@@ -31,7 +31,7 @@ import { defaultTelemetryDbPath, FinishReasonSchema } from './telemetry/db';
 import type { ChosenTier, DecisionSource } from './telemetry/db';
 import { createInMemoryTracker, openTelemetryTracker, toInterruptReason } from './telemetry/tracker';
 import type { EscalationMatch, SettledRunNotice } from './telemetry/tracker';
-import { createEmbedderHandle } from './telemetry/vectors';
+import { createEmbedderHandle, EscalatedTarget } from './telemetry/vectors';
 
 const ID = 'opencode-subagent-router';
 const SERVICE = 'subagent-router';
@@ -186,6 +186,7 @@ const decodeHostEvent = Schema.decodeUnknownOption(
     }),
     Schema.Struct({
       type: Schema.Literal('session.step.ended'),
+      created: Schema.optionalKey(Schema.Unknown),
       data: Schema.Struct({
         sessionID: Schema.String,
         assistantMessageID: Schema.optionalKey(Schema.Unknown),
@@ -201,10 +202,12 @@ const decodeHostEvent = Schema.decodeUnknownOption(
     }),
     Schema.Struct({
       type: Schema.Literal('session.execution.succeeded'),
+      created: Schema.optionalKey(Schema.Unknown),
       data: Schema.Struct({ sessionID: Schema.String }),
     }),
     Schema.Struct({
       type: Schema.Literal('session.execution.failed'),
+      created: Schema.optionalKey(Schema.Unknown),
       data: Schema.Struct({
         sessionID: Schema.String,
         error: Schema.optionalKey(Schema.Unknown),
@@ -212,6 +215,7 @@ const decodeHostEvent = Schema.decodeUnknownOption(
     }),
     Schema.Struct({
       type: Schema.Literal('session.execution.interrupted'),
+      created: Schema.optionalKey(Schema.Unknown),
       data: Schema.Struct({
         sessionID: Schema.String,
         reason: Schema.optionalKey(Schema.Unknown),
@@ -379,8 +383,6 @@ function makeRouter(
       const evaluation = yield* dependencies
         .evaluate(generateText, {
           evaluator,
-          parent,
-          ladder,
           task,
           timeoutMs: options.timeoutMs,
         })
@@ -579,6 +581,7 @@ export function attachRouter(
 
     const trackerOptions = {
       onSettled,
+      escalation: { costWeight: options.costWeight },
       ...Match.value(options.vectors.enabled).pipe(
         Match.when(true, () => ({
           createEmbedder: () =>
@@ -725,13 +728,16 @@ export function attachRouter(
                     at: Option.getOrUndefined(decodeFinite(created)),
                   }),
                 ),
-              'session.step.ended': ({ data }) => {
+              'session.step.ended': ({ created, data }) => {
+                const at = Option.getOrUndefined(decodeFinite(created));
                 const tokens = Option.getOrUndefined(decodeStepTokens(data.tokens));
-                return tracker.recordChildEvent(
+                const files = Option.getOrUndefined(decodeFiles(data.files));
+                const childStep = tracker.recordChildEvent(
                   compact({
                     type: 'session.step.ended' as const,
                     childSession: data.sessionID,
                     stepId: Option.getOrUndefined(decodeString(data.assistantMessageID)),
+                    at,
                     tokens: tokens
                       ? {
                           input: tokens.input,
@@ -743,15 +749,28 @@ export function attachRouter(
                       : undefined,
                     costUsd: Option.getOrUndefined(decodeCost(data.cost)),
                     finish: Option.getOrUndefined(decodeFinish(data.finish)),
-                    files: Option.getOrUndefined(decodeFiles(data.files)),
+                    files,
                   }),
                 );
+                return files && files.length > 0
+                  ? childStep.pipe(
+                      Effect.andThen(
+                        tracker.recordParentStepFiles(compact({ parentSession: data.sessionID, files, at })),
+                      ),
+                    )
+                  : childStep;
               },
               'session.tool.failed': ({ data }) =>
                 tracker.recordChildEvent({ type: 'session.tool.failed', childSession: data.sessionID }),
-              'session.execution.succeeded': ({ data }) =>
-                tracker.recordChildEvent({ type: 'session.execution.succeeded', childSession: data.sessionID }),
-              'session.execution.failed': ({ data }) => {
+              'session.execution.succeeded': ({ created, data }) =>
+                tracker.recordChildEvent(
+                  compact({
+                    type: 'session.execution.succeeded' as const,
+                    childSession: data.sessionID,
+                    at: Option.getOrUndefined(decodeFinite(created)),
+                  }),
+                ),
+              'session.execution.failed': ({ created, data }) => {
                 const rawError = Option.getOrUndefined(decodeExecutionError(data.error));
                 const error = rawError
                   ? compact({
@@ -763,17 +782,21 @@ export function attachRouter(
                   compact({
                     type: 'session.execution.failed' as const,
                     childSession: data.sessionID,
+                    at: Option.getOrUndefined(decodeFinite(created)),
                     transient: isTransientProviderError(error),
                     retryAfterMs: error?.retryAfterMs,
                   }),
                 );
               },
-              'session.execution.interrupted': ({ data }) =>
-                tracker.recordChildEvent({
-                  type: 'session.execution.interrupted',
-                  childSession: data.sessionID,
-                  reason: toInterruptReason(Option.getOrUndefined(decodeString(data.reason))),
-                }),
+              'session.execution.interrupted': ({ created, data }) =>
+                tracker.recordChildEvent(
+                  compact({
+                    type: 'session.execution.interrupted' as const,
+                    childSession: data.sessionID,
+                    at: Option.getOrUndefined(decodeFinite(created)),
+                    reason: toInterruptReason(Option.getOrUndefined(decodeString(data.reason))),
+                  }),
+                ),
             }),
           );
         }),
@@ -835,45 +858,75 @@ export function attachRouter(
         const choice = classifyParentModel(rawModel, parent, resolution.ladder, catalog, advertisedLadder);
         const task = target.kind === 't3' ? target.t3.task : { agent: target.input.agent, prompt: target.input.prompt };
         const identityOf = (ref: ModelRef) => resolveModelIdentity(ref, catalog, modelsDev);
-        const checkStepUp = Effect.fnUntraced(function* (ref: ModelRef) {
+        const parentIdentity = identityOf(parent);
+        const checkUtility = Effect.fnUntraced(function* (ref: ModelRef, costRatio?: number) {
+          const identity = identityOf(ref);
+          return yield* tracker.checkEscalation({
+            chosenModel: identity.canonical,
+            qualifiedModel: identity.qualified,
+            canonicalResolved: identity.resolved,
+            costRatio,
+            costWeight: options.costWeight,
+            parentCanonicalModel: parentIdentity.canonical,
+            parentQualifiedModel: parentIdentity.qualified,
+            parentCanonicalResolved: parentIdentity.resolved,
+            agent: task.agent,
+            prompt: task.prompt,
+          });
+        });
+        const checkStepUp = Effect.fnUntraced(function* (ref: ModelRef, costRatio?: number) {
           const cooldownUntil = breaker.cooldownUntil(ref);
           if (cooldownUntil !== undefined) {
             return StepUpReason.CircuitBreaker({ cooldownUntil });
           }
-          const identity = identityOf(ref);
-          const escalation = yield* tracker.checkEscalation({
-            chosenModel: identity.canonical,
-            qualifiedModel: identity.qualified,
-            canonicalResolved: identity.resolved,
-            agent: task.agent,
-            prompt: task.prompt,
-          });
+          const escalation = yield* checkUtility(ref, costRatio);
           return escalation ? StepUpReason.History({ escalation }) : undefined;
         });
-        const recordRun = (chosenRef: ModelRef, chosenTier: ChosenTier, decisionSource: DecisionSource) => {
+        const selectHealthyUtilityTarget = Effect.fnUntraced(function* (startIndex: number) {
+          const healthyRungs = resolution.ladder.flatMap((rung, index) =>
+            index > startIndex && !breaker.isOpen(rung.ref) ? [{ rung, index }] : [],
+          );
+          const selected = yield* Effect.findFirst(healthyRungs, ({ rung }) =>
+            checkUtility(rung.ref, rung.costRatio).pipe(Effect.map((escalation) => escalation === undefined)),
+          );
+          return Option.match(selected, {
+            onSome: ({ rung, index }) => EscalatedTarget.Rung({ rung, index }),
+            onNone: () => EscalatedTarget.Parent({ ref: parent }),
+          });
+        });
+        const recordRun = (
+          chosenRef: ModelRef,
+          chosenTier: ChosenTier,
+          decisionSource: DecisionSource,
+          costRatio?: number,
+        ) => {
           const identity = identityOf(chosenRef);
+          const sameAsParent = chosenRef.providerID === parent.providerID && chosenRef.modelID === parent.modelID;
           return tracker.recordStart({
             id: event.id,
             parentSession: event.sessionID,
             transport: target.kind,
             agent: task.agent,
             parentModel,
+            parentCanonicalModel: parentIdentity.canonical,
+            parentCanonicalResolved: parentIdentity.resolved,
             chosenModel: formatModelRef(chosenRef),
             canonicalModel: identity.canonical,
             qualifiedModel: identity.qualified,
             canonicalResolved: identity.resolved,
+            costRatio: costRatio ?? (sameAsParent ? 1 : undefined),
             chosenTier,
             decisionSource,
             prompt: task.prompt,
           });
         };
 
-        const applyStepUp = (
+        const applyStepUp = Effect.fnUntraced(function* (
           chosenIndex: number,
           chosenModel: string,
           fromParentChoice: boolean,
           stepUp: StepUpReason,
-        ) => {
+        ) {
           const decisionSource: DecisionSource = Match.value(stepUp).pipe(
             Match.tagsExhaustive({
               History: () => 'escalated' as const,
@@ -898,7 +951,8 @@ export function attachRouter(
               }),
             );
 
-          return Match.value(breaker.selectHealthyStepUp(parent, resolution.ladder, chosenIndex)).pipe(
+          const selected = yield* selectHealthyUtilityTarget(chosenIndex);
+          yield* Match.value(selected).pipe(
             Match.tagsExhaustive({
               Rung: ({ rung }) =>
                 Effect.gen(function* () {
@@ -906,7 +960,7 @@ export function attachRouter(
                   if (target.kind === 'native') {
                     target.input.model = steppedModel;
                     yield* logStepUp(steppedModel, rung.ref);
-                    yield* recordRun(rung.ref, rung.tier, decisionSource);
+                    yield* recordRun(rung.ref, rung.tier, decisionSource, rung.costRatio);
                     return;
                   }
 
@@ -916,12 +970,12 @@ export function attachRouter(
                       target.t3.stripModel();
                     }
                     yield* hostLog(skipped.level, skipped.skip);
-                    yield* recordRun(parent, 'parent', 'fallback_keep');
+                    yield* recordRun(parent, 'parent', 'fallback_keep', 1);
                     return;
                   }
 
                   yield* logStepUp(steppedModel, rung.ref);
-                  yield* recordRun(rung.ref, rung.tier, decisionSource);
+                  yield* recordRun(rung.ref, rung.tier, decisionSource, rung.costRatio);
                 }),
               Parent: ({ ref }) =>
                 Effect.gen(function* () {
@@ -934,11 +988,11 @@ export function attachRouter(
                     }
                   }
                   yield* logStepUp(steppedModel);
-                  yield* recordRun(ref, 'parent', decisionSource);
+                  yield* recordRun(ref, 'parent', decisionSource, 1);
                 }),
             }),
           );
-        };
+        });
 
         switch (choice.kind) {
           case ParentChoiceKind.keptParent:
@@ -957,7 +1011,11 @@ export function attachRouter(
                       rung.ref.modelID === choice.rung.ref.modelID,
                   );
             const chosenIndex = sameModelIndex >= 0 ? sameModelIndex : resolution.ladder.length;
-            const stepUp = yield* checkStepUp(choice.rung.ref);
+            const currentRatio =
+              sameModelIndex >= 0
+                ? (resolution.ladder[sameModelIndex]?.costRatio ?? choice.rung.costRatio)
+                : choice.rung.costRatio;
+            const stepUp = yield* checkStepUp(choice.rung.ref, currentRatio);
             if (stepUp) {
               yield* applyStepUp(chosenIndex, chosenModel, true, stepUp);
               return;
@@ -979,7 +1037,7 @@ export function attachRouter(
                 target.t3.stripModel();
               }
               yield* hostLog('info', 'advertised_rung_ineligible', { parent, incoming: rawModel });
-              yield* recordRun(parent, 'parent', 'fallback_keep');
+              yield* recordRun(parent, 'parent', 'fallback_keep', 1);
               return;
             }
             yield* hostLog('info', 'parent_downgraded', {
@@ -993,7 +1051,7 @@ export function attachRouter(
                 ...resolution.details,
               },
             });
-            yield* recordRun(choice.rung.ref, choice.rung.tier, 'parent');
+            yield* recordRun(choice.rung.ref, choice.rung.tier, 'parent', currentRatio);
             return;
           }
           case ParentChoiceKind.pinned:
@@ -1037,7 +1095,7 @@ export function attachRouter(
 
         const { fast } = routed;
         const fastModel = formatModelRef(fast);
-        const stepUp = yield* checkStepUp(fast);
+        const stepUp = yield* checkStepUp(fast, routed.verdict.rung.costRatio);
         if (stepUp) {
           yield* applyStepUp(routed.verdict.index, fastModel, false, stepUp);
           return;
@@ -1045,18 +1103,18 @@ export function attachRouter(
 
         if (target.kind === 'native') {
           target.input.model = fastModel;
-          yield* recordRun(fast, routed.verdict.rung.tier, 'evaluator');
+          yield* recordRun(fast, routed.verdict.rung.tier, 'evaluator', routed.verdict.rung.costRatio);
           return;
         }
 
         const skipped = target.t3.apply(fast, parent);
         if (skipped) {
           yield* hostLog(skipped.level, skipped.skip);
-          yield* recordRun(parent, 'parent', 'fallback_keep');
+          yield* recordRun(parent, 'parent', 'fallback_keep', 1);
           return;
         }
 
-        yield* recordRun(fast, routed.verdict.rung.tier, 'evaluator');
+        yield* recordRun(fast, routed.verdict.rung.tier, 'evaluator', routed.verdict.rung.costRatio);
       }).pipe(
         Effect.catchCause((cause) => hostLog('warn', 'routing_failed', { error: Cause.pretty(cause) })),
         Effect.annotateLogs({ transport: isT3 ? 't3' : 'native' }),

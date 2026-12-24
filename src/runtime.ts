@@ -26,11 +26,14 @@ export const DEFAULT_VECTORS_CONFIG: VectorsConfig = {
   model: 'minishlab/potion-base-2M',
 };
 
+export const DEFAULT_COST_WEIGHT = 0.25;
+
 export type RouterOptions = {
   readonly mode: RoutingMode;
   readonly evaluator: EvaluatorConfig;
   readonly timeoutMs: number;
   readonly confidenceMin: number;
+  readonly costWeight: number;
   readonly routes: ReadonlyArray<Route>;
   readonly telemetry: boolean;
   readonly telemetryPath?: string;
@@ -88,6 +91,7 @@ const RouteSchema = Schema.Struct({
 });
 const PositiveNumber = Schema.Finite.check(Schema.isGreaterThan(0));
 const Probability = Schema.Finite.check(Schema.isBetween({ minimum: 0, maximum: 1 }));
+const CostWeight = Schema.Finite.check(Schema.isBetween({ minimum: 0, maximum: 2 }));
 const NonEmptyTrimmedString = Schema.String.check(Schema.isTrimmed(), Schema.isNonEmpty());
 const ModelRefSchema = Schema.Struct({
   providerID: NonEmptyTrimmedString,
@@ -102,6 +106,7 @@ const decodeEvaluatorLiteral = Schema.decodeUnknownOption(EvaluatorLiteralSchema
 const decodeModelRef = Schema.decodeUnknownOption(ModelRefSchema);
 const decodeTimeout = Schema.decodeUnknownOption(PositiveNumber);
 const decodeConfidence = Schema.decodeUnknownOption(Probability);
+const decodeCostWeight = Schema.decodeUnknownOption(CostWeight);
 const decodeRoute = Schema.decodeUnknownOption(RouteSchema);
 const decodeTelemetry = Schema.decodeUnknownOption(Schema.Boolean);
 const decodeTelemetryPath = Schema.decodeUnknownOption(NonEmptyTrimmedString);
@@ -131,6 +136,7 @@ export type RawRouterOptions = {
   readonly evaluator?: unknown;
   readonly timeoutMs?: unknown;
   readonly confidenceMin?: unknown;
+  readonly costWeight?: unknown;
   readonly routes?: unknown;
   readonly telemetry?: unknown;
   readonly telemetryPath?: unknown;
@@ -148,6 +154,7 @@ export function parseOptions(options?: RawRouterOptions): RouterOptions {
     evaluator: Option.getOrElse(decodeEvaluator(options?.evaluator), () => 'lowest'),
     timeoutMs: Option.getOrElse(decodeTimeout(options?.timeoutMs), () => 3000),
     confidenceMin: Option.getOrElse(decodeConfidence(options?.confidenceMin), () => 0.6),
+    costWeight: Option.getOrElse(decodeCostWeight(options?.costWeight), () => DEFAULT_COST_WEIGHT),
     routes,
     telemetry: Option.getOrElse(decodeTelemetry(options?.telemetry), () => true),
     vectors: parseVectorsConfig(options?.vectors),

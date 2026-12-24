@@ -630,17 +630,29 @@ function buildCostRatios(parent: ModelRef, models: ReadonlyArray<EnabledModel>):
   return ratios;
 }
 
-function rungTierOf(isSameModel: boolean, ratio: number | undefined, index: number, total: number): RungTier {
+function rungTierOf(
+  isSameModel: boolean,
+  ratio: number | undefined,
+  index: number,
+  total: number,
+  crossModelCount: number,
+): RungTier {
   if (isSameModel) {
     return 'focused';
   }
-  if (ratio !== undefined && ratio <= LOOKUP_COST_RATIO_MAX) {
-    return 'lookup';
-  }
-  if (index === 0 && total === 1) {
+  if (index === 0 && (ratio === undefined || ratio <= LOOKUP_COST_RATIO_MAX || total === 1 || crossModelCount >= 2)) {
     return 'lookup';
   }
   return 'bounded';
+}
+
+function collapseCrossModelCandidates(candidates: ReadonlyArray<EnabledModel>): ReadonlyArray<EnabledModel> {
+  const first = candidates[0];
+  const last = candidates.at(-1);
+  if (candidates.length <= 2 || !first || !last) {
+    return candidates;
+  }
+  return [first, last];
 }
 
 export function labelLadder(
@@ -648,10 +660,13 @@ export function labelLadder(
   rungs: ReadonlyArray<ModelRef>,
   costRatios: ReadonlyMap<string, number>,
 ): ReadonlyArray<LadderRung> {
+  const crossModelCount = rungs.filter(
+    (ref) => !(ref.providerID === parent.providerID && ref.modelID === parent.modelID),
+  ).length;
   return rungs.map((ref, index) => {
     const isSameModel = ref.providerID === parent.providerID && ref.modelID === parent.modelID;
     const ratio = isSameModel ? 1 : costRatios.get(`${ref.providerID}/${ref.modelID}`);
-    const tier = rungTierOf(isSameModel, ratio, index, rungs.length);
+    const tier = rungTierOf(isSameModel, ratio, index, rungs.length, crossModelCount);
     return compact({ ref, tier, costRatio: ratio, label: formatModelRef(ref) });
   });
 }
@@ -699,11 +714,12 @@ export function resolveFastDecision(
   const details = crossModel.details === undefined ? {} : { details: crossModel.details };
 
   if (crossModel.candidates.length > 0) {
+    const selected = collapseCrossModelCandidates(crossModel.candidates);
     const lowEffort = resolveLowEffort(parent, enabledModels);
-    const total = crossModel.candidates.length + (lowEffort ? 1 : 0);
-    const candidateEntries = crossModel.candidates.map((candidate, index): LadderRung => {
+    const total = selected.length + (lowEffort ? 1 : 0);
+    const candidateEntries = selected.map((candidate, index): LadderRung => {
       const costRatio = costRatios.get(`${candidate.providerID}/${candidate.modelID}`);
-      const tier = rungTierOf(false, costRatio, index, total);
+      const tier = rungTierOf(false, costRatio, index, total, selected.length);
       const ref = targetRef(candidate, tier);
       return compact({ ref, tier, costRatio, label: formatModelRef(ref) });
     });

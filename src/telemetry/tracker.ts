@@ -1,3 +1,5 @@
+import { posix } from 'node:path';
+
 import { regex } from 'arkregex';
 import { Data, Deferred, Effect, Fiber, Iterable, Layer, Match, Option, Queue, Ref, Stream } from 'effect';
 import type { Cause, Scope } from 'effect';
@@ -15,6 +17,7 @@ import type {
   RunStatus,
   TelemetryRepo,
 } from './db';
+import { effectiveCostRatio, estimateParentBaseline, evaluateCandidateUtility, summarizeOutcomes } from './utility';
 import {
   analyzeEscalation,
   DEFAULT_ESCALATION_CONFIG,
@@ -27,7 +30,17 @@ import type { EmbedderHandle, EscalationConfig } from './vectors';
 const RETRY_WINDOW_MS = 120_000;
 const WRITE_QUEUE_CAPACITY = 256;
 const PROMPT_PREVIEW_LIMIT = 200;
+const LOOP_FILE_EDIT_THRESHOLD = 4;
+const BOUNDED_THRASH_STEPS = 20;
+const LOOKUP_THRASH_STEPS = 12;
 const WORD_SPLIT = regex.as<string>(String.raw`[^a-z0-9]+`);
+
+const TIER_LEVEL: Record<ChosenTier, number> = {
+  lookup: 0,
+  bounded: 1,
+  focused: 2,
+  parent: 3,
+};
 
 const INTERRUPT_REASONS = ['user', 'shutdown', 'superseded', 'inactivity'] as const;
 export type InterruptReason = (typeof INTERRUPT_REASONS)[number];
@@ -76,6 +89,7 @@ export type ChildSessionCounters = {
   readonly ttftMs: number | undefined;
   readonly finishReason: FinishReason | undefined;
   readonly filesTouched: ReadonlyArray<string>;
+  readonly fileEdits: ReadonlyMap<string, ReadonlyArray<number>>;
 };
 
 export const emptyChildCounters: ChildSessionCounters = {
@@ -96,7 +110,28 @@ export const emptyChildCounters: ChildSessionCounters = {
   ttftMs: undefined,
   finishReason: undefined,
   filesTouched: [],
+  fileEdits: new Map(),
 };
+
+function normalizeFilePath(file: string): string | undefined {
+  if (file.trim().length === 0) {
+    return undefined;
+  }
+  const normalized = posix.normalize(file.replaceAll('\\', '/'));
+  return normalized === '.' ? undefined : normalized;
+}
+
+function normalizeStepFiles(files: ReadonlyArray<string> | undefined): ReadonlyArray<string> {
+  if (!files || files.length === 0) {
+    return [];
+  }
+  return uniq(
+    files.flatMap((file) => {
+      const normalized = normalizeFilePath(file);
+      return normalized ? [normalized] : [];
+    }),
+  );
+}
 
 type RunBase = {
   readonly id: string;
@@ -117,20 +152,32 @@ export type RecentSettled = {
   readonly parentSession: string;
   readonly agent: string | undefined;
   readonly chosenTier: ChosenTier;
+  readonly outcome: Outcome;
+  readonly filesTouched: ReadonlyArray<string>;
   readonly promptTokens: ReadonlySet<string>;
   readonly settledAt: number;
+};
+
+export type RecentFileEdit = {
+  readonly parentSession: string;
+  /** Undefined for parent-session edits (strictly higher than any downgraded subagent). */
+  readonly tierLevel: number | undefined;
+  readonly file: string;
+  readonly editedAt: number;
 };
 
 export type TrackerStore = {
   readonly active: ReadonlyMap<string, RunState>;
   readonly childCounters: ReadonlyMap<string, ChildSessionCounters>;
   readonly recent: ReadonlyArray<RecentSettled>;
+  readonly recentEdits: ReadonlyArray<RecentFileEdit>;
 };
 
 export const emptyTrackerStore: TrackerStore = {
   active: new Map(),
   childCounters: new Map(),
   recent: [],
+  recentEdits: [],
 };
 
 export type ChildSessionEvent =
@@ -150,22 +197,25 @@ export type ChildSessionEvent =
       readonly type: 'session.step.ended';
       readonly childSession: string;
       readonly stepId?: string | undefined;
+      readonly at?: number | undefined;
       readonly tokens?: StepTokens | undefined;
       readonly costUsd?: number | undefined;
       readonly finish?: FinishReason | undefined;
       readonly files?: ReadonlyArray<string> | undefined;
     }
   | { readonly type: 'session.tool.failed'; readonly childSession: string }
-  | { readonly type: 'session.execution.succeeded'; readonly childSession: string }
+  | { readonly type: 'session.execution.succeeded'; readonly childSession: string; readonly at?: number | undefined }
   | {
       readonly type: 'session.execution.failed';
       readonly childSession: string;
+      readonly at?: number | undefined;
       readonly transient?: boolean | undefined;
       readonly retryAfterMs?: number | undefined;
     }
   | {
       readonly type: 'session.execution.interrupted';
       readonly childSession: string;
+      readonly at?: number | undefined;
       readonly reason: InterruptReason;
     };
 
@@ -223,9 +273,19 @@ export const applyChildEvent = (
         }
         return { ...counters, ttftMs: Math.max(0, Math.round((at ?? now) - counters.firstStepStartedAt)) };
       },
-      'session.step.ended': ({ tokens, costUsd, finish, files }) => {
+      'session.step.ended': ({ at, tokens, costUsd, finish, files }) => {
         const validTokens = isValidStepTokens(tokens) ? tokens : undefined;
         const validCost = isNonNegativeFinite(costUsd) ? costUsd : undefined;
+        const stepFiles = normalizeStepFiles(files);
+        const editedAt = at ?? now;
+        let nextFileEdits = counters.fileEdits;
+        if (stepFiles.length > 0) {
+          const updated = new Map(counters.fileEdits);
+          for (const file of stepFiles) {
+            updated.set(file, [...(updated.get(file) ?? []), editedAt]);
+          }
+          nextFileEdits = updated;
+        }
         return {
           ...counters,
           childSteps: counters.childSteps + 1,
@@ -239,21 +299,22 @@ export const applyChildEvent = (
           cacheWriteTokens: counters.cacheWriteTokens + (validTokens?.cacheWrite ?? 0),
           costUsd: counters.costUsd + (validCost ?? 0),
           finishReason: finish ?? counters.finishReason,
-          filesTouched: files && files.length > 0 ? uniq([...counters.filesTouched, ...files]) : counters.filesTouched,
+          filesTouched: stepFiles.length > 0 ? [...nextFileEdits.keys()] : counters.filesTouched,
+          fileEdits: nextFileEdits,
         };
       },
       'session.tool.failed': () => ({ ...counters, toolErrors: counters.toolErrors + 1 }),
-      'session.execution.succeeded': () => ({
+      'session.execution.succeeded': ({ at }) => ({
         ...counters,
-        terminal: ChildExecutionTerminal.Succeeded({ endedAt: now }),
+        terminal: ChildExecutionTerminal.Succeeded({ endedAt: at ?? now }),
       }),
-      'session.execution.failed': ({ transient, retryAfterMs }) => ({
+      'session.execution.failed': ({ at, transient, retryAfterMs }) => ({
         ...counters,
-        terminal: ChildExecutionTerminal.Failed(compact({ endedAt: now, transient, retryAfterMs })),
+        terminal: ChildExecutionTerminal.Failed(compact({ endedAt: at ?? now, transient, retryAfterMs })),
       }),
-      'session.execution.interrupted': ({ reason }) => ({
+      'session.execution.interrupted': ({ at, reason }) => ({
         ...counters,
-        terminal: ChildExecutionTerminal.Interrupted({ reason, endedAt: now }),
+        terminal: ChildExecutionTerminal.Interrupted({ reason, endedAt: at ?? now }),
       }),
     }),
   );
@@ -268,6 +329,7 @@ export const classifyOutcome = Match.type<{
   readonly chosenTier: ChosenTier;
   readonly childSteps: number;
   readonly toolErrors: number;
+  readonly maxFileEdits?: number | undefined;
   readonly parentRetried: boolean;
 }>().pipe(
   Match.withReturnType<Outcome>(),
@@ -277,7 +339,11 @@ export const classifyOutcome = Match.type<{
   Match.when({ status: 'interrupted', interruptReason: 'inactivity' }, () => 'interrupted'),
   Match.when(
     (run) =>
-      run.toolErrors >= 3 || (run.chosenTier === 'lookup' && run.childSteps >= 12) || run.finishReason === 'length',
+      run.toolErrors >= 3 ||
+      (run.chosenTier === 'lookup' && run.childSteps >= LOOKUP_THRASH_STEPS) ||
+      (run.chosenTier === 'bounded' && run.childSteps >= BOUNDED_THRASH_STEPS) ||
+      (run.maxFileEdits ?? 0) >= LOOP_FILE_EDIT_THRESHOLD ||
+      run.finishReason === 'length',
     () => 'thrash',
   ),
   Match.when({ status: 'interrupted' }, () => 'abandoned'),
@@ -299,7 +365,8 @@ export type TelemetryWrite = Data.TaggedEnum<{
     readonly settled: RoutingRunSettle;
     readonly notice?: SettledRunNotice | undefined;
   };
-  readonly MarkRetried: { readonly id: string };
+  readonly MarkRetried: { readonly id: string; readonly updatedAt?: number | undefined };
+  readonly MarkRework: { readonly id: string; readonly updatedAt?: number | undefined };
   readonly SaveVector: {
     readonly runId: string;
     readonly canonicalModel: string;
@@ -334,7 +401,8 @@ export const executeTelemetryWrite = (repo: TelemetryRepo, write: TelemetryWrite
     Match.tagsExhaustive({
       Insert: ({ run }) => repo.insertRun(run),
       Settle: ({ settled }) => repo.settleRun(settled),
-      MarkRetried: ({ id }) => repo.markRetried({ id }),
+      MarkRetried: ({ id, updatedAt }) => repo.markRetried(compact({ id, updatedAt })),
+      MarkRework: ({ id, updatedAt }) => repo.markRework(compact({ id, updatedAt })),
       SaveVector: ({ runId, canonicalModel, qualifiedModel, canonicalResolved, embeddingText }) =>
         Effect.gen(function* () {
           const { embedder, closing } = runtime;
@@ -414,10 +482,13 @@ export type RecordRunInput = {
   readonly transport: 'native' | 't3';
   readonly agent: string | undefined;
   readonly parentModel: string;
+  readonly parentCanonicalModel?: string | undefined;
+  readonly parentCanonicalResolved?: boolean | undefined;
   readonly chosenModel: string;
   readonly canonicalModel?: string;
   readonly qualifiedModel?: string;
   readonly canonicalResolved?: boolean;
+  readonly costRatio?: number | undefined;
   readonly chosenTier: ChosenTier;
   readonly decisionSource: DecisionSource;
   readonly prompt: string;
@@ -439,8 +510,9 @@ export function startRunInStore(
   const cutoff = now - RETRY_WINDOW_MS;
 
   const [retried, nextRecent] = partition(
-    store.recent.filter((recent) => recent.settledAt >= cutoff),
+    store.recent.filter((recent) => retainRecentEntry(recent, cutoff, store.childCounters)),
     (recent) =>
+      recent.settledAt >= cutoff &&
       recent.parentSession === input.parentSession &&
       recent.chosenTier !== 'parent' &&
       promptsOverlap(recent.promptTokens, promptTokens),
@@ -459,7 +531,7 @@ export function startRunInStore(
   });
 
   const writes: Array<TelemetryWrite> = [
-    ...retried.map(({ id }) => TelemetryWrite.MarkRetried({ id })),
+    ...retried.map(({ id }) => TelemetryWrite.MarkRetried({ id, updatedAt: Math.trunc(now) })),
     TelemetryWrite.Insert({
       run: {
         id: input.id,
@@ -468,7 +540,13 @@ export function startRunInStore(
         transport: input.transport,
         agent: input.agent ?? null,
         parentModel: input.parentModel,
+        parentCanonicalModel: input.parentCanonicalModel ?? null,
+        parentCanonicalResolved: input.parentCanonicalResolved ? 1 : 0,
         chosenModel: input.chosenModel,
+        canonicalModel: input.canonicalModel ?? null,
+        qualifiedModel: input.qualifiedModel ?? null,
+        canonicalResolved: input.canonicalResolved ? 1 : 0,
+        costRatio: input.costRatio !== undefined && Number.isFinite(input.costRatio) ? input.costRatio : null,
         chosenTier: input.chosenTier,
         decisionSource: input.decisionSource,
         promptHash: hashPrompt(input.prompt),
@@ -478,7 +556,15 @@ export function startRunInStore(
     }),
   ];
 
-  return [writes, { active: nextActive, childCounters: store.childCounters, recent: nextRecent }];
+  return [
+    writes,
+    {
+      active: nextActive,
+      childCounters: store.childCounters,
+      recent: nextRecent,
+      recentEdits: pruneRecentEdits(store.recentEdits, cutoff, nextActive, store.childCounters),
+    },
+  ];
 }
 
 function hasPendingRunForParent(active: ReadonlyMap<string, RunState>, parentSession: string): boolean {
@@ -529,7 +615,7 @@ export function trackChildSessionInStore(
 
   const nextCounters = new Map(store.childCounters);
   nextCounters.set(input.childSession, { ...emptyChildCounters, speculativeParent: input.parentSession });
-  return { active: store.active, childCounters: nextCounters, recent: store.recent };
+  return { ...store, childCounters: nextCounters };
 }
 
 export function bindChildSessionInStore(
@@ -547,7 +633,7 @@ export function bindChildSessionInStore(
   const boundCounters = bindCounters(store.childCounters, input.childSession);
   const nextCounters = pruneSpeculativeCounters(boundCounters, nextActive, current.parentSession);
 
-  return { active: nextActive, childCounters: nextCounters, recent: store.recent };
+  return { ...store, active: nextActive, childCounters: nextCounters };
 }
 
 type ResolvedTerminal = {
@@ -636,6 +722,161 @@ function isConfirmedSuccess(terminal: ChildExecutionTerminal | undefined): boole
   );
 }
 
+function hasReworkOverlap(entry: RecentSettled, fileEdits: ReadonlyMap<string, ReadonlyArray<number>>): boolean {
+  return entry.filesTouched.some((file) => {
+    const timestamps = fileEdits.get(file);
+    return (
+      timestamps !== undefined &&
+      timestamps.some((editedAt) => editedAt >= entry.settledAt && editedAt - entry.settledAt <= RETRY_WINDOW_MS)
+    );
+  });
+}
+
+function retainRecentEntry(
+  entry: RecentSettled,
+  cutoff: number,
+  childCounters: ReadonlyMap<string, ChildSessionCounters>,
+): boolean {
+  if (entry.settledAt >= cutoff) {
+    return true;
+  }
+  return (
+    entry.chosenTier !== 'parent' &&
+    entry.outcome === 'ok' &&
+    entry.filesTouched.length > 0 &&
+    Iterable.some(childCounters.values(), (counters) => hasReworkOverlap(entry, counters.fileEdits))
+  );
+}
+
+function retainRecentEdit(
+  edit: RecentFileEdit,
+  cutoff: number,
+  active: ReadonlyMap<string, RunState>,
+  childCounters: ReadonlyMap<string, ChildSessionCounters>,
+): boolean {
+  if (edit.editedAt >= cutoff) {
+    return true;
+  }
+  return Iterable.some(active.values(), (run) => {
+    if (
+      run.parentSession !== edit.parentSession ||
+      run.chosenTier === 'parent' ||
+      (edit.tierLevel !== undefined && edit.tierLevel <= TIER_LEVEL[run.chosenTier])
+    ) {
+      return false;
+    }
+    if (run.phase === 'pending') {
+      return run.startedAt <= edit.editedAt;
+    }
+    const counters = childCounters.get(run.childSession);
+    return counters !== undefined && counters.filesTouched.includes(edit.file);
+  });
+}
+
+function pruneRecentEdits(
+  edits: ReadonlyArray<RecentFileEdit>,
+  cutoff: number,
+  active: ReadonlyMap<string, RunState>,
+  childCounters: ReadonlyMap<string, ChildSessionCounters>,
+): ReadonlyArray<RecentFileEdit> {
+  return edits.filter((edit) => retainRecentEdit(edit, cutoff, active, childCounters));
+}
+
+function wasReworkedByRecentEdits(
+  edits: ReadonlyArray<RecentFileEdit>,
+  parentSession: string,
+  tierLevel: number,
+  files: ReadonlyArray<string>,
+  settledAt: number,
+): boolean {
+  return (
+    files.length > 0 &&
+    edits.some(
+      (edit) =>
+        edit.parentSession === parentSession &&
+        (edit.tierLevel === undefined || edit.tierLevel > tierLevel) &&
+        edit.editedAt >= settledAt &&
+        edit.editedAt - settledAt <= RETRY_WINDOW_MS &&
+        files.includes(edit.file),
+    )
+  );
+}
+
+function collectReworkWrites(
+  recent: ReadonlyArray<RecentSettled>,
+  parentSession: string,
+  fileEdits: ReadonlyMap<string, ReadonlyArray<number>>,
+  now: number,
+  childCounters: ReadonlyMap<string, ChildSessionCounters>,
+  updatedAt: number,
+  minTierLevel?: number,
+): readonly [writes: ReadonlyArray<TelemetryWrite>, nextRecent: ReadonlyArray<RecentSettled>] {
+  const cutoff = now - RETRY_WINDOW_MS;
+  if (fileEdits.size === 0) {
+    return [[], recent.filter((entry) => retainRecentEntry(entry, cutoff, childCounters))];
+  }
+
+  const [reworked, untouched] = partition(
+    recent,
+    (entry) =>
+      entry.parentSession === parentSession &&
+      entry.chosenTier !== 'parent' &&
+      entry.outcome === 'ok' &&
+      (minTierLevel === undefined || minTierLevel > TIER_LEVEL[entry.chosenTier]) &&
+      entry.filesTouched.length > 0 &&
+      hasReworkOverlap(entry, fileEdits),
+  );
+
+  const retainedUntouched = untouched.filter((entry) => retainRecentEntry(entry, cutoff, childCounters));
+  if (reworked.length === 0) {
+    return [[], retainedUntouched];
+  }
+
+  const retainedReworked = reworked
+    .filter((entry) => entry.settledAt >= cutoff)
+    .map((entry) => ({ ...entry, outcome: 'rework' as const, filesTouched: [] }));
+
+  return [
+    reworked.map(({ id }) => TelemetryWrite.MarkRework({ id, updatedAt: Math.trunc(updatedAt) })),
+    [...retainedUntouched, ...retainedReworked],
+  ];
+}
+
+export function recordParentStepFilesInStore(
+  store: TrackerStore,
+  input: { readonly parentSession: string; readonly files: ReadonlyArray<string>; readonly at?: number | undefined },
+  now: number,
+): readonly [writes: ReadonlyArray<TelemetryWrite>, next: TrackerStore] {
+  if (store.childCounters.has(input.parentSession)) {
+    return [[], store];
+  }
+  const files = normalizeStepFiles(input.files);
+  if (files.length === 0) {
+    return [[], store];
+  }
+  const editedAt = input.at ?? now;
+  const updatedAt = Math.max(editedAt, now);
+  const fileEdits = new Map<string, ReadonlyArray<number>>(files.map((file) => [file, [editedAt]]));
+  const [writes, nextRecent] = collectReworkWrites(
+    store.recent,
+    input.parentSession,
+    fileEdits,
+    editedAt,
+    store.childCounters,
+    updatedAt,
+  );
+  const nextRecentEdits = [
+    ...pruneRecentEdits(store.recentEdits, editedAt - RETRY_WINDOW_MS, store.active, store.childCounters),
+    ...files.map((file) => ({
+      parentSession: input.parentSession,
+      tierLevel: undefined,
+      file,
+      editedAt,
+    })),
+  ];
+  return [writes, { ...store, recent: nextRecent, recentEdits: nextRecentEdits }];
+}
+
 function finalizeRun(
   store: TrackerStore,
   current: RunState,
@@ -643,11 +884,12 @@ function finalizeRun(
   counters: ChildSessionCounters,
   toolStatus: 'completed' | 'error',
   now: number,
-): readonly [write: TelemetryWrite, next: TrackerStore] {
+): readonly [writes: ReadonlyArray<TelemetryWrite>, next: TrackerStore] {
   const { childSteps, toolErrors, terminal } = counters;
   const resolved = resolveTerminal(terminal, toolStatus, now);
   const durationMs = Math.max(0, Math.round(resolved.endedAt - current.startedAt));
-  const outcome = classifyOutcome({
+  const maxFileEdits = Math.max(0, ...Iterable.map(counters.fileEdits.values(), (times) => times.length));
+  const baseOutcome = classifyOutcome({
     status: resolved.status,
     transientError: resolved.transientError,
     interruptReason: resolved.interruptReason,
@@ -655,8 +897,21 @@ function finalizeRun(
     chosenTier: current.chosenTier,
     childSteps,
     toolErrors,
+    maxFileEdits,
     parentRetried: false,
   });
+  const tierLevel = TIER_LEVEL[current.chosenTier];
+  const reworkedRetroactively =
+    baseOutcome === 'ok' &&
+    current.chosenTier !== 'parent' &&
+    wasReworkedByRecentEdits(
+      store.recentEdits,
+      current.parentSession,
+      tierLevel,
+      counters.filesTouched,
+      resolved.endedAt,
+    );
+  const outcome: Outcome = reworkedRetroactively ? 'rework' : baseOutcome;
 
   const nextActive = new Map(store.active);
   nextActive.delete(current.id);
@@ -667,18 +922,45 @@ function finalizeRun(
   }
   const prunedCounters = pruneSpeculativeCounters(nextCounters, nextActive, current.parentSession);
 
-  const cutoff = resolved.endedAt - RETRY_WINDOW_MS;
-  const nextRecent = [
-    ...store.recent.filter((entry) => entry.settledAt >= cutoff),
+  const [reworkWrites, prunedRecent] = collectReworkWrites(
+    store.recent,
+    current.parentSession,
+    counters.fileEdits,
+    resolved.endedAt,
+    prunedCounters,
+    Math.max(resolved.endedAt, now),
+    tierLevel,
+  );
+  const nextRecent: ReadonlyArray<RecentSettled> = [
+    ...prunedRecent,
     {
       id: current.id,
       parentSession: current.parentSession,
       agent: current.agent,
       chosenTier: current.chosenTier,
+      outcome,
+      filesTouched: counters.filesTouched,
       promptTokens: current.promptTokens,
       settledAt: resolved.endedAt,
     },
   ];
+  const newEdits: ReadonlyArray<RecentFileEdit> =
+    tierLevel > TIER_LEVEL.lookup
+      ? [...counters.fileEdits.entries()].flatMap(([file, timestamps]) =>
+          timestamps.map((editedAt) => ({
+            parentSession: current.parentSession,
+            tierLevel,
+            file,
+            editedAt,
+          })),
+        )
+      : [];
+  const nextRecentEdits = pruneRecentEdits(
+    [...store.recentEdits, ...newEdits],
+    resolved.endedAt - RETRY_WINDOW_MS,
+    nextActive,
+    prunedCounters,
+  );
 
   const write = TelemetryWrite.Settle({
     settled: {
@@ -690,6 +972,7 @@ function finalizeRun(
       toolErrors,
       parentRetried: 0,
       outcome,
+      settledAt: Math.trunc(Math.max(resolved.endedAt, now)),
       inputTokens: counters.hasTokenUsage ? Math.round(counters.inputTokens) : null,
       outputTokens: counters.hasTokenUsage ? Math.round(counters.outputTokens) : null,
       reasoningTokens: counters.hasTokenUsage ? Math.round(counters.reasoningTokens) : null,
@@ -709,7 +992,10 @@ function finalizeRun(
     }),
   });
 
-  return [write, { active: nextActive, childCounters: prunedCounters, recent: nextRecent }];
+  return [
+    [...reworkWrites, write],
+    { active: nextActive, childCounters: prunedCounters, recent: nextRecent, recentEdits: nextRecentEdits },
+  ];
 }
 
 function findBoundRunByChild(store: TrackerStore, childSession: string): RunState | undefined {
@@ -722,15 +1008,15 @@ export function recordChildEventInStore(
   store: TrackerStore,
   event: ChildSessionEvent,
   now: number,
-): readonly [write: TelemetryWrite | undefined, next: TrackerStore] {
+): readonly [writes: ReadonlyArray<TelemetryWrite>, next: TrackerStore] {
   const current = store.childCounters.get(event.childSession);
   if (!current) {
-    return [undefined, store];
+    return [[], store];
   }
 
   const updated = applyChildEvent(current, event, now);
   if (updated === current) {
-    return [undefined, store];
+    return [[], store];
   }
 
   const bound = updated.terminal ? findBoundRunByChild(store, event.childSession) : undefined;
@@ -740,7 +1026,7 @@ export function recordChildEventInStore(
 
   const nextCounters = new Map(store.childCounters);
   nextCounters.set(event.childSession, updated);
-  return [undefined, { active: store.active, childCounters: nextCounters, recent: store.recent }];
+  return [[], { ...store, childCounters: nextCounters }];
 }
 
 function withShutdownTerminal(counters: ChildSessionCounters, now: number): ChildSessionCounters {
@@ -766,8 +1052,8 @@ export function settleDeferredRunsInStore(
     }
 
     const counters = withShutdownTerminal(nextStore.childCounters.get(run.childSession) ?? emptyChildCounters, now);
-    const [write, updated] = finalizeRun(nextStore, run, run.childSession, counters, 'completed', now);
-    writes.push(write);
+    const [runWrites, updated] = finalizeRun(nextStore, run, run.childSession, counters, 'completed', now);
+    writes.push(...runWrites);
     nextStore = updated;
   }
 
@@ -785,8 +1071,8 @@ export function forgetChildSessionInStore(
   const bound = findBoundRunByChild(nextStore, sessionID);
   if (bound?.phase === 'async') {
     const counters = withShutdownTerminal(nextStore.childCounters.get(sessionID) ?? emptyChildCounters, now);
-    const [write, updated] = finalizeRun(nextStore, bound, sessionID, counters, 'completed', now);
-    writes.push(write);
+    const [runWrites, updated] = finalizeRun(nextStore, bound, sessionID, counters, 'completed', now);
+    writes.push(...runWrites);
     nextStore = updated;
   } else if (bound?.phase === 'running') {
     // Keep the running entry until execute.after arrives so tool-error precedence matches the unbound path.
@@ -795,7 +1081,7 @@ export function forgetChildSessionInStore(
     if (frozen !== counters) {
       const nextCounters = new Map(nextStore.childCounters);
       nextCounters.set(sessionID, frozen);
-      nextStore = { active: nextStore.active, childCounters: nextCounters, recent: nextStore.recent };
+      nextStore = { ...nextStore, childCounters: nextCounters };
     }
   } else {
     const existing = nextStore.childCounters.get(sessionID);
@@ -806,12 +1092,12 @@ export function forgetChildSessionInStore(
         if (frozen !== existing) {
           const nextCounters = new Map(nextStore.childCounters);
           nextCounters.set(sessionID, frozen);
-          nextStore = { active: nextStore.active, childCounters: nextCounters, recent: nextStore.recent };
+          nextStore = { ...nextStore, childCounters: nextCounters };
         }
       } else {
         const nextCounters = new Map(nextStore.childCounters);
         nextCounters.delete(sessionID);
-        nextStore = { active: nextStore.active, childCounters: nextCounters, recent: nextStore.recent };
+        nextStore = { ...nextStore, childCounters: nextCounters };
       }
     }
   }
@@ -826,10 +1112,10 @@ export function settleRunInStore(
   store: TrackerStore,
   input: SettleRunInput,
   now: number,
-): readonly [write: TelemetryWrite | undefined, next: TrackerStore] {
+): readonly [writes: ReadonlyArray<TelemetryWrite>, next: TrackerStore] {
   const current = store.active.get(input.id);
   if (!current) {
-    return [undefined, store];
+    return [[], store];
   }
 
   const childSession = input.childSession ?? (current.phase === 'pending' ? null : current.childSession);
@@ -848,7 +1134,7 @@ export function settleRunInStore(
       nextActive.set(current.id, { ...current, phase: 'async', childSession });
       const boundCounters = bindCounters(store.childCounters, childSession);
       const nextCounters = pruneSpeculativeCounters(boundCounters, nextActive, current.parentSession);
-      return [undefined, { active: nextActive, childCounters: nextCounters, recent: store.recent }];
+      return [[], { ...store, active: nextActive, childCounters: nextCounters }];
     }
   }
 
@@ -859,14 +1145,23 @@ export type EscalationCheckInput = {
   readonly chosenModel: string;
   readonly qualifiedModel?: string;
   readonly canonicalResolved?: boolean;
+  readonly costRatio?: number | undefined;
+  readonly costWeight?: number | undefined;
+  readonly parentCanonicalModel?: string | undefined;
+  readonly parentQualifiedModel?: string | undefined;
+  readonly parentCanonicalResolved?: boolean | undefined;
   readonly agent: string | undefined;
   readonly prompt: string;
 };
 
 export type EscalationMatch = {
+  readonly source: 'vectors' | 'aggregate';
   readonly neighborIds: ReadonlyArray<string>;
   readonly failureRate: number;
   readonly samples: number;
+  readonly wilsonUpper: number;
+  readonly utility: number;
+  readonly parentUtility: number;
 };
 
 export type TelemetryTracker = {
@@ -877,6 +1172,11 @@ export type TelemetryTracker = {
   }) => Effect.Effect<void>;
   readonly bindChildSession: (input: { readonly id: string; readonly childSession: string }) => Effect.Effect<void>;
   readonly recordChildEvent: (event: ChildSessionEvent) => Effect.Effect<void>;
+  readonly recordParentStepFiles: (input: {
+    readonly parentSession: string;
+    readonly files: ReadonlyArray<string>;
+    readonly at?: number | undefined;
+  }) => Effect.Effect<void>;
   readonly forgetChildSession: (childSession: string) => Effect.Effect<void>;
   readonly recordEnd: (input: SettleRunInput) => Effect.Effect<void>;
   readonly checkEscalation: (input: EscalationCheckInput) => Effect.Effect<EscalationMatch | undefined>;
@@ -887,6 +1187,7 @@ export const noopTelemetryTracker: TelemetryTracker = {
   trackChildSession: () => Effect.void,
   bindChildSession: () => Effect.void,
   recordChildEvent: () => Effect.void,
+  recordParentStepFiles: () => Effect.void,
   forgetChildSession: () => Effect.void,
   recordEnd: () => Effect.void,
   checkEscalation: () => Effect.succeed(undefined),
@@ -915,11 +1216,11 @@ export function createInMemoryTracker(
     const storeRef = yield* Ref.make<TrackerStore>(emptyTrackerStore);
 
     const modifyAndNotify = (
-      update: (store: TrackerStore) => readonly [write: TelemetryWrite | undefined, next: TrackerStore],
+      update: (store: TrackerStore) => readonly [writes: ReadonlyArray<TelemetryWrite>, next: TrackerStore],
     ) =>
       Effect.gen(function* () {
-        const write = yield* Ref.modify(storeRef, update);
-        if (write) {
+        const writes = yield* Ref.modify(storeRef, update);
+        for (const write of writes) {
           notifySettle(write, onSettled);
         }
       });
@@ -930,15 +1231,10 @@ export function createInMemoryTracker(
       trackChildSession: (input) => Ref.update(storeRef, (store) => trackChildSessionInStore(store, input)),
       bindChildSession: (input) => Ref.update(storeRef, (store) => bindChildSessionInStore(store, input)),
       recordChildEvent: (event) => modifyAndNotify((store) => recordChildEventInStore(store, event, clock())),
+      recordParentStepFiles: (input) =>
+        Ref.modify(storeRef, (store) => recordParentStepFilesInStore(store, input, clock())).pipe(Effect.asVoid),
       forgetChildSession: (childSession) =>
-        Effect.gen(function* () {
-          const writes = yield* Ref.modify(storeRef, (store) =>
-            forgetChildSessionInStore(store, childSession, clock()),
-          );
-          for (const write of writes) {
-            notifySettle(write, onSettled);
-          }
-        }),
+        modifyAndNotify((store) => forgetChildSessionInStore(store, childSession, clock())),
       recordEnd: (input) => modifyAndNotify((store) => settleRunInStore(store, input, clock())),
       checkEscalation: () => Effect.succeed(undefined),
     };
@@ -947,7 +1243,7 @@ export function createInMemoryTracker(
 
 export type TrackerVectorOptions = {
   readonly embedder?: EmbedderHandle;
-  readonly escalation?: EscalationConfig;
+  readonly escalation?: Partial<EscalationConfig>;
   readonly onSettled?: (notice: SettledRunNotice) => void;
 };
 
@@ -961,7 +1257,10 @@ export function makeTelemetryTracker(
     const writeQueue = yield* Queue.dropping<RunWriteJob, Cause.Done>(WRITE_QUEUE_CAPACITY);
     const vectorQueue = yield* Queue.dropping<PendingVector, Cause.Done>(WRITE_QUEUE_CAPACITY);
     const closing = yield* Deferred.make<void>();
-    const escalationConfig = vectorOptions.escalation ?? DEFAULT_ESCALATION_CONFIG;
+    const escalationConfig: EscalationConfig = {
+      ...DEFAULT_ESCALATION_CONFIG,
+      ...vectorOptions.escalation,
+    };
     const writeRuntime: WriteRuntime = compact({
       embedder: vectorOptions.embedder,
       closing,
@@ -1006,11 +1305,11 @@ export function makeTelemetryTracker(
     );
 
     const modifyAndEnqueue = (
-      update: (store: TrackerStore) => readonly [write: TelemetryWrite | undefined, next: TrackerStore],
+      update: (store: TrackerStore) => readonly [writes: ReadonlyArray<TelemetryWrite>, next: TrackerStore],
     ) =>
       Effect.gen(function* () {
-        const write = yield* Ref.modify(storeRef, update);
-        if (write) {
+        const writes = yield* Ref.modify(storeRef, update);
+        for (const write of writes) {
           yield* enqueue({ write });
         }
       });
@@ -1039,33 +1338,81 @@ export function makeTelemetryTracker(
       trackChildSession: (input) => Ref.update(storeRef, (store) => trackChildSessionInStore(store, input)),
       bindChildSession: (input) => Ref.update(storeRef, (store) => bindChildSessionInStore(store, input)),
       recordChildEvent: (event) => modifyAndEnqueue((store) => recordChildEventInStore(store, event, clock())),
+      recordParentStepFiles: (input) =>
+        modifyAndEnqueue((store) => recordParentStepFilesInStore(store, input, clock())),
       forgetChildSession: (childSession) =>
-        Effect.gen(function* () {
-          const writes = yield* Ref.modify(storeRef, (store) =>
-            forgetChildSessionInStore(store, childSession, clock()),
-          );
-          for (const write of writes) {
-            yield* enqueue({ write });
-          }
-        }),
+        modifyAndEnqueue((store) => forgetChildSessionInStore(store, childSession, clock())),
       recordEnd: (input) => modifyAndEnqueue((store) => settleRunInStore(store, input, clock())),
       checkEscalation: (input) =>
         Effect.gen(function* () {
-          const embedder = vectorOptions.embedder;
-          if (!embedder) {
-            return undefined;
-          }
-          const ready = yield* embedder.poll;
-          if (!ready) {
-            return undefined;
+          const costWeight = input.costWeight ?? escalationConfig.costWeight;
+          const canonicalResolved = input.canonicalResolved ?? false;
+          const parentRows = input.parentCanonicalModel
+            ? yield* repo
+                .findParentOutcomes({
+                  canonicalModel: input.parentCanonicalModel,
+                  qualifiedModel: input.parentQualifiedModel ?? null,
+                  canonicalResolved: input.parentCanonicalResolved ? 1 : 0,
+                  limit: escalationConfig.maxCandidates,
+                })
+                .pipe(Effect.catchCause(() => Effect.succeed([])))
+            : [];
+          const parentBaseline = estimateParentBaseline(parentRows, escalationConfig.minAggregateSamples);
+
+          // 1. Prefer similarity-weighted vector neighbors when embedder is ready and enough similar runs exist.
+          const ready = vectorOptions.embedder ? yield* vectorOptions.embedder.poll : undefined;
+          const queryVec = ready
+            ? yield* Effect.try(() => ready.embed(formatEmbeddingText(input.prompt))).pipe(
+                Effect.catchCause(() => Effect.succeed(undefined)),
+              )
+            : undefined;
+          if (ready && queryVec) {
+            const rows = yield* repo
+              .findSettledVectors({
+                modelName: ready.modelName,
+                dims: ready.dims,
+                canonicalModel: input.chosenModel,
+                qualifiedModel: input.qualifiedModel ?? null,
+                canonicalResolved: canonicalResolved ? 1 : 0,
+                agent: input.agent ?? null,
+                limit: escalationConfig.maxCandidates,
+              })
+              .pipe(Effect.catchCause(() => Effect.succeed([])));
+
+            const neighbors = rankNeighbors(queryVec, rows, escalationConfig.minSimilarity);
+            const analysis = analyzeEscalation(
+              input.chosenModel,
+              input.agent,
+              neighbors,
+              {
+                minSimilarity: escalationConfig.minSimilarity,
+                minSamples: escalationConfig.minSamples,
+                costWeight,
+              },
+              input.qualifiedModel,
+              canonicalResolved,
+              input.costRatio,
+              parentBaseline,
+            );
+            if (!analysis.coldStart) {
+              if (!analysis.escalate) {
+                return undefined;
+              }
+              return {
+                source: 'vectors' as const,
+                neighborIds: analysis.matches.map((match) => match.runId),
+                failureRate: analysis.failureRate,
+                samples: analysis.matches.length,
+                wilsonUpper: analysis.wilsonUpper,
+                utility: analysis.utility,
+                parentUtility: analysis.parentUtility,
+              };
+            }
           }
 
-          const queryVec = ready.embed(formatEmbeddingText(input.prompt));
-          const canonicalResolved = input.canonicalResolved ?? false;
-          const rows = yield* repo
-            .findSettledVectors({
-              modelName: ready.modelName,
-              dims: ready.dims,
+          // 2. Fall back to per-(canonical_model, agent) SQLite aggregates when vectors are off or sparse.
+          const aggregateRows = yield* repo
+            .findModelOutcomes({
               canonicalModel: input.chosenModel,
               qualifiedModel: input.qualifiedModel ?? null,
               canonicalResolved: canonicalResolved ? 1 : 0,
@@ -1074,23 +1421,27 @@ export function makeTelemetryTracker(
             })
             .pipe(Effect.catchCause(() => Effect.succeed([])));
 
-          const neighbors = rankNeighbors(queryVec, rows, escalationConfig.minSimilarity);
-          const analysis = analyzeEscalation(
-            input.chosenModel,
-            input.agent,
-            neighbors,
-            escalationConfig,
-            input.qualifiedModel,
-            canonicalResolved,
-          );
-          if (!analysis.escalate) {
+          const summary = summarizeOutcomes(aggregateRows);
+          const ratio = effectiveCostRatio(summary.avgCostUsd, parentBaseline.avgCostUsd, input.costRatio);
+          const decision = evaluateCandidateUtility({
+            summary,
+            minSamples: escalationConfig.minAggregateSamples,
+            costRatio: ratio,
+            costWeight,
+            parentSuccessProb: parentBaseline.successProb,
+          });
+          if (!decision.escalate) {
             return undefined;
           }
 
           return {
-            neighborIds: analysis.matches.map((match) => match.runId),
-            failureRate: analysis.failureRate,
-            samples: analysis.matches.length,
+            source: 'aggregate' as const,
+            neighborIds: [],
+            failureRate: decision.failureRate,
+            samples: decision.samples,
+            wilsonUpper: decision.wilsonUpper,
+            utility: decision.utility,
+            parentUtility: decision.parentUtility,
           };
         }),
     };
@@ -1099,7 +1450,7 @@ export function makeTelemetryTracker(
 
 export type OpenTelemetryTrackerOptions = {
   readonly createEmbedder?: () => Effect.Effect<EmbedderHandle, never, Scope.Scope>;
-  readonly escalation?: EscalationConfig;
+  readonly escalation?: Partial<EscalationConfig>;
   readonly onSettled?: (notice: SettledRunNotice) => void;
 };
 
