@@ -12,6 +12,7 @@ import {
   bindChildSessionInStore,
   ChildExecutionTerminal,
   classifyOutcome,
+  createInMemoryTracker,
   emptyTrackerStore,
   forgetChildSessionInStore,
   hashPrompt,
@@ -24,6 +25,7 @@ import {
   tokenizePrompt,
   trackChildSessionInStore,
 } from '../src/telemetry/tracker';
+import type { SettledRunNotice } from '../src/telemetry/tracker';
 import { opus, setupPlugin, sonnet } from './plugin-fixture';
 
 type RunRow = {
@@ -79,6 +81,23 @@ const listFilesTask = (): SubagentTaskInput => ({
   agent: 'explore',
   prompt: 'list files',
 });
+
+const startStepRun = (store: typeof emptyTrackerStore, id: string, transport: 'native' | 't3', now: number) =>
+  startRunInStore(
+    store,
+    {
+      id,
+      parentSession: 'ses_root',
+      transport,
+      agent: 'explore',
+      parentModel: 'anthropic/claude-opus#high',
+      chosenModel: 'anthropic/claude-sonnet#low',
+      chosenTier: 'lookup',
+      decisionSource: 'parent',
+      prompt: `task ${id}`,
+    },
+    now,
+  );
 
 function readRuns(dbPath: string): Array<RunRow> {
   const db = new Database(dbPath, { readonly: true });
@@ -1515,5 +1534,250 @@ describe('plugin telemetry integration', () => {
     );
     expect(p4.childCounters.has('ses_legit')).toBeTrue();
     expect(p4.childCounters.has('ses_stray_sibling')).toBeFalse();
+  });
+
+  test('preserves confirmed transient provider errors on tool errors, isolates TTFT to step 1 using host timestamps, and tracks tokens/cost independently', async () => {
+    // 1. Synchronous tool error after confirmed transient 429 preserves provider_error and retryAfterMs.
+    const [, t1] = startStepRun(emptyTrackerStore, 'call_sync_429', 'native', 1000);
+    const t2 = bindChildSessionInStore(t1, { id: 'call_sync_429', childSession: 'ses_sync_429' });
+    const [, t3] = recordChildEventInStore(
+      t2,
+      { type: 'session.execution.failed', childSession: 'ses_sync_429', transient: true, retryAfterMs: 60_000 },
+      1400,
+    );
+    const [sync429Write] = settleRunInStore(
+      t3,
+      { id: 'call_sync_429', status: 'error', childSession: 'ses_sync_429' },
+      1500,
+    );
+    expect(sync429Write?._tag).toBe('Settle');
+    if (sync429Write?._tag === 'Settle') {
+      expect(sync429Write.settled).toMatchObject({
+        status: 'error',
+        durationMs: 400,
+        outcome: 'provider_error',
+      });
+      expect(sync429Write.notice).toEqual({
+        chosenModel: 'anthropic/claude-sonnet#low',
+        outcome: 'provider_error',
+        confirmed: true,
+        retryAfterMs: 60_000,
+      });
+    }
+
+    // Non-transient child failure + tool error preserves ordinary error precedence.
+    const [, n1] = startStepRun(emptyTrackerStore, 'call_sync_err', 'native', 2000);
+    const n2 = bindChildSessionInStore(n1, { id: 'call_sync_err', childSession: 'ses_sync_err' });
+    const [, n3] = recordChildEventInStore(
+      n2,
+      { type: 'session.execution.failed', childSession: 'ses_sync_err', transient: false },
+      2200,
+    );
+    const [syncErrWrite] = settleRunInStore(
+      n3,
+      { id: 'call_sync_err', status: 'error', childSession: 'ses_sync_err' },
+      2500,
+    );
+    expect(syncErrWrite?._tag).toBe('Settle');
+    if (syncErrWrite?._tag === 'Settle') {
+      expect(syncErrWrite.settled).toMatchObject({ status: 'error', durationMs: 500, outcome: 'error' });
+    }
+
+    // 2. TTFT uses host timestamps and never crosses step boundaries.
+    const [, m1] = startStepRun(emptyTrackerStore, 'call_ttft_host', 'native', 100);
+    const m2 = bindChildSessionInStore(m1, { id: 'call_ttft_host', childSession: 'ses_ttft_host' });
+    const [, m3] = recordChildEventInStore(
+      m2,
+      { type: 'session.step.started', childSession: 'ses_ttft_host', stepId: 'msg_1', startedAt: 100 },
+      5000,
+    );
+    const [, m4] = recordChildEventInStore(
+      m3,
+      { type: 'session.step.first-token', childSession: 'ses_ttft_host', stepId: 'msg_1', at: 240 },
+      5500,
+    );
+    const [ttftHostWrite] = settleRunInStore(
+      m4,
+      { id: 'call_ttft_host', status: 'completed', childSession: 'ses_ttft_host' },
+      5600,
+    );
+    expect(ttftHostWrite?._tag).toBe('Settle');
+    if (ttftHostWrite?._tag === 'Settle') {
+      expect(ttftHostWrite.settled.ttftMs).toBe(140);
+    }
+
+    // Step 1 ends without first-token; step 2's first-token must not produce a cross-step TTFT.
+    const [, c1] = startStepRun(emptyTrackerStore, 'call_cross_step', 'native', 100);
+    const c2 = bindChildSessionInStore(c1, { id: 'call_cross_step', childSession: 'ses_cross_step' });
+    const [, c3] = recordChildEventInStore(
+      c2,
+      { type: 'session.step.started', childSession: 'ses_cross_step', stepId: 'msg_1', startedAt: 100 },
+      100,
+    );
+    const [, c4] = recordChildEventInStore(
+      c3,
+      { type: 'session.step.ended', childSession: 'ses_cross_step', stepId: 'msg_1', costUsd: 0 },
+      110,
+    );
+    const [, c5] = recordChildEventInStore(
+      c4,
+      { type: 'session.step.started', childSession: 'ses_cross_step', stepId: 'msg_2', startedAt: 800 },
+      800,
+    );
+    const [, c6] = recordChildEventInStore(
+      c5,
+      { type: 'session.step.first-token', childSession: 'ses_cross_step', stepId: 'msg_2', at: 900 },
+      900,
+    );
+    const [crossStepWrite] = settleRunInStore(
+      c6,
+      { id: 'call_cross_step', status: 'completed', childSession: 'ses_cross_step' },
+      950,
+    );
+    expect(crossStepWrite?._tag).toBe('Settle');
+    if (crossStepWrite?._tag === 'Settle') {
+      // Cost-only 0 must not fabricate zero token counts, and TTFT remains null.
+      expect(crossStepWrite.settled).toMatchObject({
+        ttftMs: null,
+        costUsd: 0,
+        inputTokens: null,
+        outputTokens: null,
+        reasoningTokens: null,
+        cacheReadTokens: null,
+        cacheWriteTokens: null,
+      });
+    }
+
+    // Step 2 starting with a different stepId before step 1 ends closes step 1; step 1 ending without started blocks step 2 start.
+    const [, b1] = startStepRun(emptyTrackerStore, 'call_step_switch', 'native', 100);
+    const b2 = bindChildSessionInStore(b1, { id: 'call_step_switch', childSession: 'ses_step_switch' });
+    const [, b3] = recordChildEventInStore(
+      b2,
+      { type: 'session.step.started', childSession: 'ses_step_switch', stepId: 'msg_1', startedAt: 100 },
+      100,
+    );
+    const [, b4] = recordChildEventInStore(
+      b3,
+      { type: 'session.step.started', childSession: 'ses_step_switch', stepId: 'msg_2', startedAt: 500 },
+      500,
+    );
+    const [, b5] = recordChildEventInStore(
+      b4,
+      { type: 'session.step.first-token', childSession: 'ses_step_switch', stepId: 'msg_2', at: 600 },
+      600,
+    );
+    const [, b6] = recordChildEventInStore(
+      b5,
+      {
+        type: 'session.step.ended',
+        childSession: 'ses_step_switch',
+        tokens: { input: 100, output: 20, reasoning: 0, cacheRead: 10, cacheWrite: 5 },
+      },
+      700,
+    );
+    const [, b7] = recordChildEventInStore(
+      b6,
+      {
+        type: 'session.step.ended',
+        childSession: 'ses_step_switch',
+        tokens: { input: -5, output: 1, reasoning: 0, cacheRead: 0, cacheWrite: 0 },
+        costUsd: -1,
+        finish: 'length',
+        files: ['src/a.ts'],
+      },
+      800,
+    );
+    const [stepSwitchWrite] = settleRunInStore(
+      b7,
+      { id: 'call_step_switch', status: 'completed', childSession: 'ses_step_switch' },
+      850,
+    );
+    expect(stepSwitchWrite?._tag).toBe('Settle');
+    if (stepSwitchWrite?._tag === 'Settle') {
+      // Tokens without valid cost keep costUsd null; negative tokens/cost are ignored while valid finish/files persist.
+      expect(stepSwitchWrite.settled).toMatchObject({
+        ttftMs: null,
+        inputTokens: 100,
+        outputTokens: 20,
+        reasoningTokens: 0,
+        cacheReadTokens: 10,
+        cacheWriteTokens: 5,
+        costUsd: null,
+        finishReason: 'length',
+        filesTouched: '["src/a.ts"]',
+        outcome: 'thrash',
+      });
+    }
+
+    // Step 1 ends without step.started; later step.started does not attach to step 1.
+    const [, ns1] = startStepRun(emptyTrackerStore, 'call_no_start', 't3', 100);
+    const ns2 = bindChildSessionInStore(ns1, { id: 'call_no_start', childSession: 'ses_no_start' });
+    const [, ns3] = recordChildEventInStore(ns2, { type: 'session.step.ended', childSession: 'ses_no_start' }, 150);
+    const [, ns4] = recordChildEventInStore(
+      ns3,
+      { type: 'session.step.started', childSession: 'ses_no_start', stepId: 'msg_2', startedAt: 200 },
+      200,
+    );
+    expect(ns4).toBe(ns3);
+    const [t3Write] = settleRunInStore(ns4, { id: 'call_no_start', status: 'completed', childSession: undefined }, 250);
+    expect(t3Write?._tag).toBe('Settle');
+    if (t3Write?._tag === 'Settle') {
+      expect(t3Write.notice?.confirmed).toBeFalse();
+    }
+
+    // 3. In-memory tracker delivers settlement notices without SQLite.
+    const notices: Array<SettledRunNotice> = [];
+    let now = 1000;
+    const mem = await Effect.runPromise(
+      createInMemoryTracker(
+        () => now,
+        (notice) => notices.push(notice),
+      ),
+    );
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        yield* mem.recordStart({
+          id: 'mem_1',
+          parentSession: 'ses_root',
+          transport: 'native',
+          agent: 'explore',
+          parentModel: 'anthropic/claude-opus#high',
+          chosenModel: 'anthropic/claude-sonnet#low',
+          chosenTier: 'lookup',
+          decisionSource: 'parent',
+          prompt: 'in memory test',
+        });
+        yield* mem.trackChildSession({ childSession: 'ses_mem_1', parentSession: 'ses_root' });
+        yield* mem.bindChildSession({ id: 'mem_1', childSession: 'ses_mem_1' });
+        yield* mem.recordEnd({ id: 'mem_1', status: 'completed', childSession: 'ses_mem_1', childRunning: true });
+        now = 1500;
+        yield* mem.recordChildEvent({
+          type: 'session.execution.failed',
+          childSession: 'ses_mem_1',
+          transient: true,
+          retryAfterMs: 15_000,
+        });
+        yield* mem.recordStart({
+          id: 'mem_2',
+          parentSession: 'ses_root',
+          transport: 'native',
+          agent: 'explore',
+          parentModel: 'anthropic/claude-opus#high',
+          chosenModel: 'anthropic/claude-sonnet#low',
+          chosenTier: 'lookup',
+          decisionSource: 'parent',
+          prompt: 'deleted async run',
+        });
+        yield* mem.recordEnd({ id: 'mem_2', status: 'completed', childSession: 'ses_mem_2', childRunning: true });
+        yield* mem.forgetChildSession('ses_mem_2');
+        expect(
+          yield* mem.checkEscalation({ chosenModel: 'anthropic/claude-sonnet', agent: 'explore', prompt: 'test' }),
+        ).toBeUndefined();
+      }),
+    );
+    expect(notices).toEqual([
+      { chosenModel: 'anthropic/claude-sonnet#low', outcome: 'provider_error', confirmed: true, retryAfterMs: 15_000 },
+      { chosenModel: 'anthropic/claude-sonnet#low', outcome: 'cancelled', confirmed: true },
+    ]);
   });
 });

@@ -91,9 +91,13 @@ describe('circuit breaker', () => {
     expect(breaker.isOpen(sol.ref)).toBeFalse();
     expect(breaker.selectHealthyStepUp(parent, ladder, 0)).toEqual(EscalatedTarget.Rung({ rung: sol, index: 1 }));
 
-    // Advancing past Retry-After expires luna automatically.
+    // Advancing past Retry-After expires luna automatically, and later trips prune stale entries.
     now = 160_000;
     expect(breaker.isOpen(luna.ref)).toBeFalse();
     expect(breaker.cooldownUntil(luna.ref)).toBeUndefined();
+    expect(breaker.trip('openai/gpt-6.2-sol#low', 10_000)).toBe(170_000);
+    now = 170_000;
+    expect(breaker.trip('openai/gpt-6-luna#none', 10_000)).toBe(180_000);
+    expect(breaker.isOpen(sol.ref)).toBeFalse();
   });
 });

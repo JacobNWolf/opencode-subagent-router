@@ -1,7 +1,7 @@
-import { Iterable, Option } from 'effect';
 import { clamp } from 'es-toolkit';
 
-import { EscalatedTarget } from '../telemetry/vectors';
+import { stepUpTarget } from '../telemetry/vectors';
+import type { EscalatedTarget } from '../telemetry/vectors';
 import type { LadderRung, ModelRef } from './types';
 
 export const DEFAULT_COOLDOWN_MS = 30_000;
@@ -77,8 +77,14 @@ export function createCircuitBreaker(clock: () => number = Date.now): CircuitBre
     isOpen,
     cooldownUntil,
     trip: (modelKey, retryAfterMs) => {
+      const now = clock();
+      for (const [existingKey, existingUntil] of openUntil) {
+        if (now >= existingUntil) {
+          openUntil.delete(existingKey);
+        }
+      }
       const key = modelCooldownKeyFromSpec(modelKey);
-      const nextUntil = clock() + cooldownDurationMs(retryAfterMs);
+      const nextUntil = now + cooldownDurationMs(retryAfterMs);
       const existing = openUntil.get(key);
       const until = existing !== undefined && existing > nextUntil ? existing : nextUntil;
       openUntil.set(key, until);
@@ -87,18 +93,7 @@ export function createCircuitBreaker(clock: () => number = Date.now): CircuitBre
     recordSuccess: (modelKey) => {
       openUntil.delete(modelCooldownKeyFromSpec(modelKey));
     },
-    selectHealthyStepUp: (parent, ladder, chosenIndex) => {
-      const candidate = Option.getOrUndefined(
-        Iterable.findFirst(
-          ladder.slice(chosenIndex + 1).entries(),
-          ([, rung]) => (rung.costRatio === undefined || rung.costRatio <= 1) && !isOpen(rung.ref),
-        ),
-      );
-      if (candidate) {
-        const [offset, rung] = candidate;
-        return EscalatedTarget.Rung({ rung, index: chosenIndex + 1 + offset });
-      }
-      return EscalatedTarget.Parent({ ref: parent });
-    },
+    selectHealthyStepUp: (parent, ladder, chosenIndex) =>
+      stepUpTarget(parent, ladder, chosenIndex, (rung) => !isOpen(rung.ref)),
   };
 }

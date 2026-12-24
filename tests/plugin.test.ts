@@ -29,6 +29,28 @@ type TaskInput = {
 const hardEval: EvalResult = { ...cheapEval, choice: 'keep', kind: 'diagnosis' };
 const task = (overrides: TaskInput = {}): TaskInput => ({ agent: 'explore', prompt: 'find files', ...overrides });
 
+const createEventEmitter = () => {
+  const queue = Effect.runSync(
+    Queue.unbounded<{ readonly event?: unknown; readonly barrier?: Deferred.Deferred<void> }>(),
+  );
+  const events = Stream.fromQueue(queue).pipe(
+    Stream.mapEffect(({ event, barrier }) =>
+      barrier ? Deferred.succeed(barrier, undefined).pipe(Effect.as(undefined)) : Effect.succeed(event),
+    ),
+    Stream.filter((event): event is NonNullable<typeof event> => event !== undefined),
+  );
+  const emit = (event: unknown) =>
+    Effect.runPromise(
+      Effect.gen(function* () {
+        const barrier = yield* Deferred.make<void>();
+        yield* Queue.offer(queue, { event });
+        yield* Queue.offer(queue, { barrier });
+        yield* Deferred.await(barrier);
+      }),
+    );
+  return { events, emit };
+};
+
 const anthropicModel = (
   id: string,
   name: string,
@@ -450,24 +472,7 @@ describe('subagent routing', () => {
   });
 
   test('pins session routing instructions across background catalog refreshes until the parent model changes', async () => {
-    const queue = Effect.runSync(
-      Queue.unbounded<{ readonly event?: unknown; readonly barrier?: Deferred.Deferred<void> }>(),
-    );
-    const events = Stream.fromQueue(queue).pipe(
-      Stream.mapEffect(({ event, barrier }) =>
-        barrier ? Deferred.succeed(barrier, undefined).pipe(Effect.as(undefined)) : Effect.succeed(event),
-      ),
-      Stream.filter((event): event is NonNullable<typeof event> => event !== undefined),
-    );
-    const emit = (event: unknown) =>
-      Effect.runPromise(
-        Effect.gen(function* () {
-          const barrier = yield* Deferred.make<void>();
-          yield* Queue.offer(queue, { event });
-          yield* Queue.offer(queue, { barrier });
-          yield* Deferred.await(barrier);
-        }),
-      );
+    const { events, emit } = createEventEmitter();
 
     let currentModels: ReadonlyArray<CatalogModel> = [opus];
     let currentCaller: CallerSession = parentCaller;
@@ -503,25 +508,32 @@ describe('subagent routing', () => {
     }
   });
 
-  test('trips circuit breaker on transient provider errors, steps up native/evaluator/T3 calls, and recovers on expiry or success', async () => {
-    const queue = Effect.runSync(
-      Queue.unbounded<{ readonly event?: unknown; readonly barrier?: Deferred.Deferred<void> }>(),
-    );
-    const events = Stream.fromQueue(queue).pipe(
-      Stream.mapEffect(({ event, barrier }) =>
-        barrier ? Deferred.succeed(barrier, undefined).pipe(Effect.as(undefined)) : Effect.succeed(event),
-      ),
-      Stream.filter((event): event is NonNullable<typeof event> => event !== undefined),
-    );
-    const emit = (event: unknown) =>
-      Effect.runPromise(
-        Effect.gen(function* () {
-          const barrier = yield* Deferred.make<void>();
-          yield* Queue.offer(queue, { event });
-          yield* Queue.offer(queue, { barrier });
-          yield* Deferred.await(barrier);
-        }),
-      );
+  test('does not pin empty instructions on temporary catalog load failure and recovers on next prompt', async () => {
+    let attempts = 0;
+    const fixture = await setupPlugin({
+      loadModels: () => {
+        attempts += 1;
+        return attempts === 1 ? Effect.fail(new Error('temporary outage')) : Effect.succeed({ data: [opus] });
+      },
+    });
+
+    try {
+      await fixture.prompt('ses_recover');
+      expect(attempts).toBe(1);
+      expect(fixture.instructionPuts).toHaveLength(0);
+      expect(fixture.instructionRemoves).toHaveLength(0);
+
+      await fixture.prompt('ses_recover');
+      expect(attempts).toBe(2);
+      expect(fixture.instructionPuts).toHaveLength(1);
+      expect(fixture.instructionPuts[0]?.value).toContain('claude-agent/opus#low');
+    } finally {
+      await fixture.close();
+    }
+  });
+
+  test('trips circuit breaker on transient provider errors, steps up native/evaluator/T3 calls, and recovers before expiry on confirmed native success', async () => {
+    const { events, emit } = createEventEmitter();
 
     let now = 50_000;
     const haikuEntry = anthropicModel('claude-haiku-5-5', 'Claude Haiku 5.5', 'claude-haiku', 0.1, 0.5);
@@ -537,8 +549,19 @@ describe('subagent routing', () => {
     });
 
     try {
-      // 1. Run on haiku#low hits HTTP 429 with 60s Retry-After -> trips circuit breaker for haiku.
+      // 1. Two concurrent runs start on haiku#low; the first hits HTTP 429 with 60s Retry-After -> trips circuit breaker.
       await fixture.run('subagent', task({ model: 'claude-agent/haiku#low' }), 'ses_root', 'call_429');
+      await fixture.run('subagent', task({ model: 'claude-agent/haiku#low' }), 'ses_root', 'call_inflight_ok');
+      await fixture.run(
+        'mcp__t3_code__delegate_task',
+        {
+          task: 'inflight t3',
+          role: 'research',
+          target: { model: 'claude-agent/haiku', options: [{ id: 'variant', value: 'low' }] },
+        },
+        'ses_root',
+        'call_t3_inflight',
+      );
       await fixture.after({
         id: 'call_429',
         tool: 'subagent',
@@ -549,6 +572,15 @@ describe('subagent routing', () => {
       await emit({
         type: 'session.execution.failed',
         data: { sessionID: 'ses_429', error: { status: 429, retryAfterMs: 60_000 } },
+      });
+
+      // Completing an unconfirmed T3 launch must NOT clear the active cooldown on haiku.
+      await fixture.after({
+        id: 'call_t3_inflight',
+        tool: 'mcp__t3_code__delegate_task',
+        sessionID: 'ses_root',
+        status: 'completed',
+        result: { metadata: { sessionID: 'ses_t3_inflight', status: 'running' } },
       });
 
       // 2. Parent-chosen haiku#low now steps up to healthy sonnet#low.
@@ -577,24 +609,132 @@ describe('subagent routing', () => {
       expect(t3Input.target.model).toBe('claude-agent/sonnet');
       expect(fixture.logs.at(-1)).toBe('circuit_breaker_step_up');
 
-      // 5. After Retry-After expires, haiku#low is admitted again; a successful run clears cooldown cleanly.
-      now += 60_000;
-      const recovered = await fixture.run(
-        'subagent',
-        task({ model: 'claude-agent/haiku#low' }),
-        'ses_root',
-        'call_recovered',
-      );
-      expect(recovered.model).toBe('claude-agent/haiku#low');
-      expect(fixture.logs.at(-1)).toBe('parent_downgraded');
+      // 5. Confirmed native success on the in-flight haiku run clears cooldown BEFORE the 60s expiry.
+      now += 1000;
       await fixture.after({
-        id: 'call_recovered',
+        id: 'call_inflight_ok',
         tool: 'subagent',
         sessionID: 'ses_root',
         status: 'completed',
-        result: { metadata: { sessionID: 'ses_recovered', status: 'running' } },
+        result: { metadata: { sessionID: 'ses_inflight_ok', status: 'running' } },
       });
-      await emit({ type: 'session.execution.succeeded', data: { sessionID: 'ses_recovered' } });
+      await emit({ type: 'session.execution.succeeded', data: { sessionID: 'ses_inflight_ok' } });
+
+      const recoveredBeforeExpiry = await fixture.run(
+        'subagent',
+        task({ model: 'claude-agent/haiku#low' }),
+        'ses_root',
+        'call_recovered_early',
+      );
+      expect(recoveredBeforeExpiry.model).toBe('claude-agent/haiku#low');
+      expect(fixture.logs.at(-1)).toBe('parent_downgraded');
+
+      // 6. Malformed step payload preserves valid fields and unknown events do not crash or invalidate.
+      await emit({ type: 'unknown.event', data: { bad: true } });
+      await emit({
+        type: 'session.step.ended',
+        data: { sessionID: 'ses_429', tokens: { input: 'bad' }, finish: 'length', files: ['src/index.ts'] },
+      });
+    } finally {
+      await fixture.close();
+    }
+  });
+
+  test('enforces circuit breaker with telemetry disabled, skips evaluator when all rungs are open, and honors breaker on refreshed pinned variants', async () => {
+    const { events, emit } = createEventEmitter();
+    let now = 10_000;
+    const sonnetEntry = anthropicModel('claude-sonnet-5-5', 'Claude Sonnet 5.5', 'claude-sonnet', 2, 10);
+    const opusEntry = anthropicModel('claude-opus-5-5', 'Claude Opus 5.5', 'claude-opus', 4, 20);
+    let currentSonnet: CatalogModel = sonnet;
+
+    const fixture = await setupPlugin({
+      options: {
+        telemetry: false,
+      },
+      events,
+      now: () => now,
+      loadModels: () => Effect.succeed({ data: [opus, currentSonnet] }),
+      loadMetadata: () => Effect.succeed(anthropicCatalog([opusEntry, sonnetEntry])),
+    });
+
+    try {
+      // Pin instructions advertising claude-agent/sonnet#low and claude-agent/opus#low.
+      await fixture.prompt('ses_root');
+      expect(fixture.instructionPuts[0]?.value).toContain('claude-agent/sonnet#low');
+
+      // Synchronous tool error after confirmed 429 still trips the breaker even with telemetry: false.
+      await fixture.run('subagent', task({ model: 'claude-agent/sonnet#low' }), 'ses_root', 'call_sync_429');
+      await emit({
+        type: 'session.tool.progress',
+        data: { id: 'call_sync_429', metadata: { sessionID: 'ses_sync_429' } },
+      });
+      await emit({
+        type: 'session.execution.failed',
+        data: { sessionID: 'ses_sync_429', error: { status: 429, retryAfterMs: 60_000 } },
+      });
+      await fixture.after({
+        id: 'call_sync_429',
+        tool: 'subagent',
+        sessionID: 'ses_root',
+        status: 'error',
+        error: new Error('rate limited'),
+      });
+
+      // Refresh catalog introducing `none` on sonnet so current ladder has sonnet#none, while pinned instruction still says sonnet#low.
+      currentSonnet = { ...sonnet, variants: [{ id: 'none' }, { id: 'low' }, { id: 'high' }] };
+      await emit({ type: 'model.updated' });
+
+      // Parent follows still-pinned sonnet#low -> recognized as advertised rung and stepped up to opus#low (not treated as pinned_model).
+      const afterRefresh = await fixture.run(
+        'subagent',
+        task({ model: 'claude-agent/sonnet#low' }),
+        'ses_root',
+        'call_pinned_variant',
+      );
+      expect(afterRefresh.model).toBe('claude-agent/opus#low');
+      expect(fixture.logs.at(-1)).toBe('circuit_breaker_step_up');
+
+      // Trip opus#low as well so ALL ladder rungs are in cooldown -> omitting model skips evaluator completely.
+      await fixture.after({
+        id: 'call_pinned_variant',
+        tool: 'subagent',
+        sessionID: 'ses_root',
+        status: 'completed',
+        result: { metadata: { sessionID: 'ses_opus_429', status: 'running' } },
+      });
+      await emit({
+        type: 'session.execution.failed',
+        data: { sessionID: 'ses_opus_429', error: { status: 503, retryAfterMs: 60_000 } },
+      });
+
+      const generatedBefore = fixture.generated.length;
+      const allOpenChoice = await fixture.run('subagent', task(), 'ses_root', 'call_all_open');
+      expect(allOpenChoice).toEqual(task());
+      expect(fixture.generated).toHaveLength(generatedBefore);
+      expect(fixture.logs.at(-1)).toBe('all_rungs_in_cooldown');
+
+      // If a previously advertised rung drops out of the refreshed ladder while remaining in the catalog, it steps safely to parent.
+      currentSonnet = { ...sonnet, capabilities: { tools: false, input: ['text'], output: ['text'] } };
+      await emit({ type: 'models-dev.refreshed' });
+      const droppedRung = await fixture.run(
+        'subagent',
+        task({ model: 'claude-agent/sonnet#low' }),
+        'ses_root',
+        'call_dropped_rung',
+      );
+      expect(droppedRung.model).toBe('claude-agent/opus#high');
+      expect(fixture.logs.at(-1)).toBe('circuit_breaker_step_up');
+
+      // After cooldown expires, calling a previously advertised rung logs parent_downgraded cleanly.
+      now += 60_000;
+      const expiredDropped = await fixture.run(
+        'subagent',
+        task({ model: 'claude-agent/sonnet#low' }),
+        'ses_root',
+        'call_dropped_expired',
+      );
+      expect(expiredDropped.model).toBe('claude-agent/sonnet#low');
+      expect(fixture.logs.at(-1)).toBe('parent_downgraded');
     } finally {
       await fixture.close();
     }

@@ -693,15 +693,26 @@ export function resolveFastDecision(
   if (crossModel.candidates.length > 0) {
     const lowEffort = resolveLowEffort(parent, enabledModels);
     const total = crossModel.candidates.length + (lowEffort ? 1 : 0);
-    const candidateRungs = crossModel.candidates.map((candidate, index) => {
-      const ratio = costRatios.get(`${candidate.providerID}/${candidate.modelID}`);
-      const tier = rungTierOf(false, ratio, index, total);
-      return targetRef(candidate, tier);
+    const candidateEntries = crossModel.candidates.map((candidate, index): LadderRung => {
+      const costRatio = costRatios.get(`${candidate.providerID}/${candidate.modelID}`);
+      const tier = rungTierOf(false, costRatio, index, total);
+      const ref = targetRef(candidate, tier);
+      return compact({ ref, tier, costRatio, label: formatModelRef(ref) });
     });
-    const rungs = lowEffort ? [...candidateRungs, lowEffort] : candidateRungs;
+    const ladder: ReadonlyArray<LadderRung> = lowEffort
+      ? [
+          ...candidateEntries,
+          compact({
+            ref: lowEffort,
+            tier: 'focused' as const,
+            costRatio: costRatios.get(`${lowEffort.providerID}/${lowEffort.modelID}`),
+            label: formatModelRef(lowEffort),
+          }),
+        ]
+      : candidateEntries;
     return {
-      rungs,
-      ladder: labelLadder(parent, rungs, costRatios),
+      rungs: ladder.map((rung) => rung.ref),
+      ladder,
       reason: 'same_generation_cheaper',
       ...details,
     };

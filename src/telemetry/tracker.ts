@@ -62,7 +62,8 @@ export type ChildSessionCounters = {
   readonly terminal: ChildExecutionTerminal | undefined;
   /** Parent session for speculatively tracked counters; cleared once bound to a run. */
   readonly speculativeParent?: string | undefined;
-  readonly hasStepUsage: boolean;
+  readonly hasTokenUsage: boolean;
+  readonly hasCost: boolean;
   readonly inputTokens: number;
   readonly outputTokens: number;
   readonly reasoningTokens: number;
@@ -70,6 +71,8 @@ export type ChildSessionCounters = {
   readonly cacheWriteTokens: number;
   readonly costUsd: number;
   readonly firstStepStartedAt: number | undefined;
+  readonly firstStepId: string | undefined;
+  readonly firstStepClosed: boolean;
   readonly ttftMs: number | undefined;
   readonly finishReason: FinishReason | undefined;
   readonly filesTouched: ReadonlyArray<string>;
@@ -79,7 +82,8 @@ export const emptyChildCounters: ChildSessionCounters = {
   childSteps: 0,
   toolErrors: 0,
   terminal: undefined,
-  hasStepUsage: false,
+  hasTokenUsage: false,
+  hasCost: false,
   inputTokens: 0,
   outputTokens: 0,
   reasoningTokens: 0,
@@ -87,6 +91,8 @@ export const emptyChildCounters: ChildSessionCounters = {
   cacheWriteTokens: 0,
   costUsd: 0,
   firstStepStartedAt: undefined,
+  firstStepId: undefined,
+  firstStepClosed: false,
   ttftMs: undefined,
   finishReason: undefined,
   filesTouched: [],
@@ -95,6 +101,7 @@ export const emptyChildCounters: ChildSessionCounters = {
 type RunBase = {
   readonly id: string;
   readonly parentSession: string;
+  readonly transport: 'native' | 't3';
   readonly agent: string | undefined;
   readonly chosenModel: string;
   readonly chosenTier: ChosenTier;
@@ -128,11 +135,22 @@ export const emptyTrackerStore: TrackerStore = {
 };
 
 export type ChildSessionEvent =
-  | { readonly type: 'session.step.started'; readonly childSession: string }
-  | { readonly type: 'session.step.first-token'; readonly childSession: string }
+  | {
+      readonly type: 'session.step.started';
+      readonly childSession: string;
+      readonly stepId?: string | undefined;
+      readonly startedAt?: number | undefined;
+    }
+  | {
+      readonly type: 'session.step.first-token';
+      readonly childSession: string;
+      readonly stepId?: string | undefined;
+      readonly at?: number | undefined;
+    }
   | {
       readonly type: 'session.step.ended';
       readonly childSession: string;
+      readonly stepId?: string | undefined;
       readonly tokens?: StepTokens | undefined;
       readonly costUsd?: number | undefined;
       readonly finish?: FinishReason | undefined;
@@ -152,6 +170,21 @@ export type ChildSessionEvent =
       readonly reason: InterruptReason;
     };
 
+function isNonNegativeFinite(value: number | undefined): value is number {
+  return value !== undefined && Number.isFinite(value) && value >= 0;
+}
+
+function isValidStepTokens(tokens: StepTokens | undefined): tokens is StepTokens {
+  return (
+    tokens !== undefined &&
+    isNonNegativeFinite(tokens.input) &&
+    isNonNegativeFinite(tokens.output) &&
+    isNonNegativeFinite(tokens.reasoning) &&
+    isNonNegativeFinite(tokens.cacheRead) &&
+    isNonNegativeFinite(tokens.cacheWrite)
+  );
+}
+
 export const applyChildEvent = (
   counters: ChildSessionCounters,
   event: ChildSessionEvent,
@@ -164,25 +197,52 @@ export const applyChildEvent = (
 
   return Match.value(event).pipe(
     Match.discriminatorsExhaustive('type')({
-      'session.step.started': () =>
-        counters.firstStepStartedAt === undefined ? { ...counters, firstStepStartedAt: now } : counters,
-      'session.step.first-token': () =>
-        counters.ttftMs === undefined && counters.firstStepStartedAt !== undefined
-          ? { ...counters, ttftMs: Math.max(0, Math.round(now - counters.firstStepStartedAt)) }
-          : counters,
-      'session.step.ended': ({ tokens, costUsd, finish, files }) => ({
-        ...counters,
-        childSteps: counters.childSteps + 1,
-        hasStepUsage: counters.hasStepUsage || tokens !== undefined || costUsd !== undefined,
-        inputTokens: counters.inputTokens + (tokens?.input ?? 0),
-        outputTokens: counters.outputTokens + (tokens?.output ?? 0),
-        reasoningTokens: counters.reasoningTokens + (tokens?.reasoning ?? 0),
-        cacheReadTokens: counters.cacheReadTokens + (tokens?.cacheRead ?? 0),
-        cacheWriteTokens: counters.cacheWriteTokens + (tokens?.cacheWrite ?? 0),
-        costUsd: counters.costUsd + (costUsd ?? 0),
-        finishReason: finish ?? counters.finishReason,
-        filesTouched: files && files.length > 0 ? uniq([...counters.filesTouched, ...files]) : counters.filesTouched,
-      }),
+      'session.step.started': ({ stepId, startedAt }) => {
+        if (counters.firstStepStartedAt === undefined) {
+          return counters.childSteps === 0 && !counters.firstStepClosed
+            ? { ...counters, firstStepStartedAt: startedAt ?? now, firstStepId: stepId }
+            : counters;
+        }
+        if (
+          !counters.firstStepClosed &&
+          counters.firstStepId !== undefined &&
+          stepId !== undefined &&
+          stepId !== counters.firstStepId
+        ) {
+          return { ...counters, firstStepClosed: true };
+        }
+        return counters;
+      },
+      'session.step.first-token': ({ stepId, at }) => {
+        if (
+          counters.ttftMs !== undefined ||
+          counters.firstStepStartedAt === undefined ||
+          counters.firstStepClosed ||
+          (counters.firstStepId !== undefined && stepId !== undefined && stepId !== counters.firstStepId)
+        ) {
+          return counters;
+        }
+        return { ...counters, ttftMs: Math.max(0, Math.round((at ?? now) - counters.firstStepStartedAt)) };
+      },
+      'session.step.ended': ({ tokens, costUsd, finish, files }) => {
+        const validTokens = isValidStepTokens(tokens) ? tokens : undefined;
+        const validCost = isNonNegativeFinite(costUsd) ? costUsd : undefined;
+        return {
+          ...counters,
+          childSteps: counters.childSteps + 1,
+          firstStepClosed: true,
+          hasTokenUsage: counters.hasTokenUsage || validTokens !== undefined,
+          hasCost: counters.hasCost || validCost !== undefined,
+          inputTokens: counters.inputTokens + (validTokens?.input ?? 0),
+          outputTokens: counters.outputTokens + (validTokens?.output ?? 0),
+          reasoningTokens: counters.reasoningTokens + (validTokens?.reasoning ?? 0),
+          cacheReadTokens: counters.cacheReadTokens + (validTokens?.cacheRead ?? 0),
+          cacheWriteTokens: counters.cacheWriteTokens + (validTokens?.cacheWrite ?? 0),
+          costUsd: counters.costUsd + (validCost ?? 0),
+          finishReason: finish ?? counters.finishReason,
+          filesTouched: files && files.length > 0 ? uniq([...counters.filesTouched, ...files]) : counters.filesTouched,
+        };
+      },
       'session.tool.failed': () => ({ ...counters, toolErrors: counters.toolErrors + 1 }),
       'session.execution.succeeded': () => ({
         ...counters,
@@ -200,6 +260,7 @@ export const applyChildEvent = (
   );
 };
 
+// Keep outcome directly derivable from persisted run fields (status, final finish_reason, child_steps, tool_errors).
 export const classifyOutcome = Match.type<{
   readonly status: RunStatus;
   readonly transientError?: boolean | undefined;
@@ -228,6 +289,7 @@ export const classifyOutcome = Match.type<{
 export type SettledRunNotice = {
   readonly chosenModel: string;
   readonly outcome: Outcome;
+  readonly confirmed: boolean;
   readonly retryAfterMs?: number | undefined;
 };
 
@@ -389,6 +451,7 @@ export function startRunInStore(
     phase: 'pending',
     id: input.id,
     parentSession: input.parentSession,
+    transport: input.transport,
     agent: input.agent,
     chosenModel: input.chosenModel,
     chosenTier: input.chosenTier,
@@ -502,13 +565,31 @@ function resolveTerminal(
   fallbackNow: number,
 ): ResolvedTerminal {
   if (toolStatus === 'error') {
-    return {
-      status: 'error',
-      transientError: false,
-      retryAfterMs: undefined,
-      interruptReason: undefined,
-      endedAt: fallbackNow,
-    };
+    const transientFailure = terminal
+      ? Match.value(terminal).pipe(
+          Match.tag('Failed', ({ endedAt, transient, retryAfterMs }) =>
+            transient === true
+              ? {
+                  status: 'error' as const,
+                  transientError: true,
+                  retryAfterMs,
+                  interruptReason: undefined,
+                  endedAt,
+                }
+              : undefined,
+          ),
+          Match.orElse(() => undefined),
+        )
+      : undefined;
+    return (
+      transientFailure ?? {
+        status: 'error',
+        transientError: false,
+        retryAfterMs: undefined,
+        interruptReason: undefined,
+        endedAt: fallbackNow,
+      }
+    );
   }
   if (!terminal) {
     return {
@@ -600,12 +681,12 @@ function finalizeRun(
       toolErrors,
       parentRetried: 0,
       outcome,
-      inputTokens: counters.hasStepUsage ? Math.round(counters.inputTokens) : null,
-      outputTokens: counters.hasStepUsage ? Math.round(counters.outputTokens) : null,
-      reasoningTokens: counters.hasStepUsage ? Math.round(counters.reasoningTokens) : null,
-      cacheReadTokens: counters.hasStepUsage ? Math.round(counters.cacheReadTokens) : null,
-      cacheWriteTokens: counters.hasStepUsage ? Math.round(counters.cacheWriteTokens) : null,
-      costUsd: counters.hasStepUsage ? counters.costUsd : null,
+      inputTokens: counters.hasTokenUsage ? Math.round(counters.inputTokens) : null,
+      outputTokens: counters.hasTokenUsage ? Math.round(counters.outputTokens) : null,
+      reasoningTokens: counters.hasTokenUsage ? Math.round(counters.reasoningTokens) : null,
+      cacheReadTokens: counters.hasTokenUsage ? Math.round(counters.cacheReadTokens) : null,
+      cacheWriteTokens: counters.hasTokenUsage ? Math.round(counters.cacheWriteTokens) : null,
+      costUsd: counters.hasCost ? counters.costUsd : null,
       ttftMs: counters.ttftMs ?? null,
       finishReason: counters.finishReason ?? null,
       filesTouched: counters.filesTouched.length > 0 ? JSON.stringify(counters.filesTouched) : null,
@@ -613,6 +694,7 @@ function finalizeRun(
     notice: compact({
       chosenModel: current.chosenModel,
       outcome,
+      confirmed: current.transport === 'native',
       retryAfterMs: resolved.retryAfterMs,
     }),
   });
@@ -800,6 +882,59 @@ export const noopTelemetryTracker: TelemetryTracker = {
   checkEscalation: () => Effect.succeed(undefined),
 };
 
+function notifySettle(write: TelemetryWrite, onSettled: ((notice: SettledRunNotice) => void) | undefined): void {
+  if (!onSettled) {
+    return;
+  }
+  Match.value(write).pipe(
+    Match.tag('Settle', ({ notice }) => {
+      if (notice) {
+        onSettled(notice);
+      }
+    }),
+    Match.orElse(() => undefined),
+  );
+}
+
+/** Tracks in-memory run lifecycle for circuit-breaker callbacks when SQLite persistence is disabled or unavailable. */
+export function createInMemoryTracker(
+  clock: () => number = Date.now,
+  onSettled?: (notice: SettledRunNotice) => void,
+): Effect.Effect<TelemetryTracker> {
+  return Effect.gen(function* () {
+    const storeRef = yield* Ref.make<TrackerStore>(emptyTrackerStore);
+
+    const modifyAndNotify = (
+      update: (store: TrackerStore) => readonly [write: TelemetryWrite | undefined, next: TrackerStore],
+    ) =>
+      Effect.gen(function* () {
+        const write = yield* Ref.modify(storeRef, update);
+        if (write) {
+          notifySettle(write, onSettled);
+        }
+      });
+
+    return {
+      recordStart: (input) =>
+        Ref.modify(storeRef, (store) => startRunInStore(store, input, clock())).pipe(Effect.asVoid),
+      trackChildSession: (input) => Ref.update(storeRef, (store) => trackChildSessionInStore(store, input)),
+      bindChildSession: (input) => Ref.update(storeRef, (store) => bindChildSessionInStore(store, input)),
+      recordChildEvent: (event) => modifyAndNotify((store) => recordChildEventInStore(store, event, clock())),
+      forgetChildSession: (childSession) =>
+        Effect.gen(function* () {
+          const writes = yield* Ref.modify(storeRef, (store) =>
+            forgetChildSessionInStore(store, childSession, clock()),
+          );
+          for (const write of writes) {
+            notifySettle(write, onSettled);
+          }
+        }),
+      recordEnd: (input) => modifyAndNotify((store) => settleRunInStore(store, input, clock())),
+      checkEscalation: () => Effect.succeed(undefined),
+    };
+  });
+}
+
 export type TrackerVectorOptions = {
   readonly embedder?: EmbedderHandle;
   readonly escalation?: EscalationConfig;
@@ -840,15 +975,8 @@ export function makeTelemetryTracker(
     );
 
     const enqueue = (job: RunWriteJob, notify = true) => {
-      if (notify && vectorOptions.onSettled) {
-        Match.value(job.write).pipe(
-          Match.tag('Settle', ({ notice }) => {
-            if (notice) {
-              vectorOptions.onSettled?.(notice);
-            }
-          }),
-          Match.orElse(() => undefined),
-        );
+      if (notify) {
+        notifySettle(job.write, vectorOptions.onSettled);
       }
       return Queue.offer(writeQueue, job).pipe(Effect.asVoid);
     };
