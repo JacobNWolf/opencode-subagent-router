@@ -2306,6 +2306,14 @@ describe('plugin telemetry integration', () => {
     );
     expect(dotParentWrites).toEqual([]);
 
+    // Trailing whitespace in real filenames is preserved (distinct from trimmed filename).
+    const [spaceParentWrites] = recordParentStepFilesInStore(
+      expiredStore,
+      { parentSession: 'ses_p', files: ['src/a.ts '] },
+      25,
+    );
+    expect(spaceParentWrites).toEqual([]);
+
     // Parent editing normalized alias path within window triggers rework for both recent subagents that touched src/a.ts.
     const [normParentWrites] = recordParentStepFilesInStore(
       expiredStore,

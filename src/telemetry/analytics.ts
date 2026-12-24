@@ -548,7 +548,7 @@ export function formatEvalReport(report: EvalReport): string {
 
   const deltaSign = report.costDeltaRatio >= 0 ? '+' : '';
   return [
-    `Offline Utility Replay (costWeight=${report.costWeight}, minSamples=${report.minSamples})`,
+    `Offline Utility Replay (costWeight=${report.costWeight}, minSamples=${report.minSamples}; aggregate outcomes only, vector-neighbor routing not replayed)`,
     `Evaluated downgraded runs: ${report.evaluatedDowngradedRuns} | Kept: ${report.kept} | Stepped up: ${report.steppedUp}`,
     `Stepped-up breakdown: ${report.avoidedFailures} avoided failures, ${report.falsePositives} false positives`,
     `Failure rate: ${pct(report.actualFailureRate)} -> ${pct(report.projectedFailureRate)}`,

@@ -114,11 +114,10 @@ export const emptyChildCounters: ChildSessionCounters = {
 };
 
 function normalizeFilePath(file: string): string | undefined {
-  const trimmed = file.trim().replaceAll('\\', '/');
-  if (trimmed.length === 0) {
+  if (file.trim().length === 0) {
     return undefined;
   }
-  const normalized = posix.normalize(trimmed);
+  const normalized = posix.normalize(file.replaceAll('\\', '/'));
   return normalized === '.' ? undefined : normalized;
 }
 

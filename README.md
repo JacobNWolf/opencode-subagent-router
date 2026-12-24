@@ -203,7 +203,7 @@ All options are optional. Use route overrides when catalog metadata is incomplet
 - `evaluator`: `"lowest"` (default; uses the cheapest rung on the ladder), `"none"` (disables the fallback evaluator), or an explicit model spec such as `"openai/gpt-6-luna#low"`.
 - `timeoutMs`: Timeout in milliseconds for the fallback evaluator and catalog load (default `3000`).
 - `confidenceMin`: Minimum confidence from `0` to `1` (default `0.6`) required for the fallback evaluator to downgrade.
-- `costWeight`: Cost-sensitivity weight `λ` from `0` to `2` (default `0.25`) used by Wilson + retry-adjusted utility routing. Lower values require higher empirical reliability before keeping a cheaper rung; tune offline with `eval --lambda`.
+- `costWeight`: Cost-sensitivity weight `λ` from `0` to `2` (default `0.25`) used by Wilson + retry-adjusted utility routing. Lower values put less weight on cost savings relative to reliability (the exact reliability threshold depends on the rung's cost ratio and parent baseline); tune offline with `eval --lambda`.
 - `telemetry`: `true` (default). Records routing decisions and outcomes in local SQLite (`$XDG_DATA_HOME/opencode/subagent-router.db`, or `telemetryPath` if set).
 - `vectors`: `{ "enabled": false, "backend": "model2vec", "model": "minishlab/potion-base-2M" }` (default). Enables local prompt embeddings and history-based escalation when `telemetry` is `true`.
 - `routes`: Explicit `provider/model` overrides. Set `fast` to one target or a cheapest-first ladder. The last matching route wins. Omit `parent.variant` to match every variant of that parent model.

@@ -901,6 +901,7 @@ export function attachRouter(
           costRatio?: number,
         ) => {
           const identity = identityOf(chosenRef);
+          const sameAsParent = chosenRef.providerID === parent.providerID && chosenRef.modelID === parent.modelID;
           return tracker.recordStart({
             id: event.id,
             parentSession: event.sessionID,
@@ -913,7 +914,7 @@ export function attachRouter(
             canonicalModel: identity.canonical,
             qualifiedModel: identity.qualified,
             canonicalResolved: identity.resolved,
-            costRatio: costRatio ?? (chosenTier === 'parent' ? 1 : undefined),
+            costRatio: costRatio ?? (sameAsParent ? 1 : undefined),
             chosenTier,
             decisionSource,
             prompt: task.prompt,
@@ -1010,7 +1011,11 @@ export function attachRouter(
                       rung.ref.modelID === choice.rung.ref.modelID,
                   );
             const chosenIndex = sameModelIndex >= 0 ? sameModelIndex : resolution.ladder.length;
-            const stepUp = yield* checkStepUp(choice.rung.ref, choice.rung.costRatio);
+            const currentRatio =
+              sameModelIndex >= 0
+                ? (resolution.ladder[sameModelIndex]?.costRatio ?? choice.rung.costRatio)
+                : choice.rung.costRatio;
+            const stepUp = yield* checkStepUp(choice.rung.ref, currentRatio);
             if (stepUp) {
               yield* applyStepUp(chosenIndex, chosenModel, true, stepUp);
               return;
@@ -1046,7 +1051,7 @@ export function attachRouter(
                 ...resolution.details,
               },
             });
-            yield* recordRun(choice.rung.ref, choice.rung.tier, 'parent', choice.rung.costRatio);
+            yield* recordRun(choice.rung.ref, choice.rung.tier, 'parent', currentRatio);
             return;
           }
           case ParentChoiceKind.pinned:

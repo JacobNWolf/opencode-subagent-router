@@ -16,6 +16,7 @@ import {
 } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 
 import { regex } from 'arkregex';
@@ -219,7 +220,7 @@ function install() {
 }
 
 function runTelemetrySubcommand(args) {
-  const cliPath = resolve(import.meta.dirname, './telemetry.ts');
+  const cliPath = fileURLToPath(new URL('./telemetry.ts', import.meta.url));
   try {
     execFileSync('bun', [cliPath, ...args], { stdio: 'inherit' });
   } catch (error) {

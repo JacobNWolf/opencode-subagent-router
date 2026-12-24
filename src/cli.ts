@@ -16,7 +16,7 @@ import { DEFAULT_AGGREGATE_MIN_SAMPLES } from './telemetry/utility';
 const CLI_HELP = `Usage: opencode-subagent-router <stats|eval> [options]
 
   stats                     Show routing success rates, Wilson CIs, TTFT, cache hits, and cost
-  eval                      Replay settled runs offline through Wilson + utility routing
+  eval                      Replay aggregate per-model/agent outcomes offline (vector-neighbor routing not replayed)
 
 Options:
   --db <path>               Path to telemetry SQLite DB (default: ~/.local/share/opencode/subagent-router.db)

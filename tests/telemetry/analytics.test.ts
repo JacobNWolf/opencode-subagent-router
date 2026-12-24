@@ -478,7 +478,9 @@ describe('telemetry analytics, offline eval replay, and CLI', () => {
       expect(JSON.parse(runTelemetryCli(['stats', '--db', dbPath, '--json']))).toMatchObject({ totalRuns: 4 });
 
       const evalText = runTelemetryCli(['eval', '--db', dbPath, '--lambda', '0.3', '--min-samples', '2']);
-      expect(evalText).toContain('Offline Utility Replay (costWeight=0.3, minSamples=2)');
+      expect(evalText).toContain(
+        'Offline Utility Replay (costWeight=0.3, minSamples=2; aggregate outcomes only, vector-neighbor routing not replayed)',
+      );
 
       expect(JSON.parse(runTelemetryCli(['eval', '--db', dbPath, '--json']))).toMatchObject({
         evaluatedDowngradedRuns: 4,
