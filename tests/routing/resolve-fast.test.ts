@@ -906,6 +906,25 @@ describe('resolveFast', () => {
       reason: 'same_model_low',
       rungs: [{ providerID: 'openai', modelID: 'gpt-6-sol', variant: 'low' }],
     });
+
+    // Explicit route variants that are no longer supported by the known catalog model are dropped.
+    const lunaNoneOnly: EnabledModel = { ...cheaper, variants: new Set(['none']) };
+    expect(
+      resolveFastDecision({ providerID: 'openai', modelID: 'gpt-6-sol', variant: 'high' }, [parent, lunaNoneOnly], {
+        routes: [
+          {
+            parent: { model: 'openai/gpt-6-sol' },
+            fast: [
+              { model: 'openai/gpt-6-luna', variant: 'low' },
+              { model: 'openai/gpt-6-luna', variant: 'none' },
+            ],
+          },
+        ],
+      }),
+    ).toMatchObject({
+      reason: 'explicit_route',
+      rungs: [{ providerID: 'openai', modelID: 'gpt-6-luna', variant: 'none' }],
+    });
   });
 
   test('falls through when every explicit rung is invalid', () => {

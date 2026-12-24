@@ -102,6 +102,14 @@ function isValidOverride(parent: ModelRef, override: ModelRef): boolean {
   return !sameModel || effortRank(override.variant) < effortRank(parent.variant);
 }
 
+function overrideVariantSupported(override: ModelRef, enabledModels: ReadonlyArray<EnabledModel>): boolean {
+  if (override.variant === undefined) {
+    return true;
+  }
+  const known = enabledModels.find((model) => sameSelectableModel(model, override));
+  return known === undefined || known.variants.has(override.variant);
+}
+
 function withinParentPriceCeiling(parent: ModelRef, override: ModelRef, models: ReadonlyArray<EnabledModel>): boolean {
   const parentModel = models.find((model) => sameSelectableModel(model, parent));
   const overrideModel = models.find((model) => sameSelectableModel(model, override));
@@ -675,7 +683,10 @@ export function resolveFastDecision(
       ? buildProfiles(enabledModels, context.modelsDev).map((p) => p.enabled)
       : enabledModels;
     const override = matchedRoutes.filter(
-      (rung) => isValidOverride(parent, rung) && withinParentPriceCeiling(parent, rung, costModels),
+      (rung) =>
+        isValidOverride(parent, rung) &&
+        overrideVariantSupported(rung, enabledModels) &&
+        withinParentPriceCeiling(parent, rung, costModels),
     );
     if (override.length > 0) {
       const costRatios = buildCostRatios(parent, costModels);

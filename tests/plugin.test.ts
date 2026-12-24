@@ -529,13 +529,13 @@ describe('subagent routing', () => {
       getCaller: () => currentCaller,
       loadModels: () => {
         modelAttempts += 1;
-        return modelAttempts === 1 || modelAttempts === 2 || modelAttempts === 4
+        return modelAttempts === 1 || modelAttempts === 2 || modelAttempts === 5
           ? Effect.fail(new Error('temporary catalog outage'))
           : Effect.succeed({ data: [opus, sonnet] });
       },
       loadMetadata: () => {
         metadataAttempts += 1;
-        return metadataAttempts <= 3
+        return metadataAttempts <= 3 || metadataAttempts === 5
           ? Effect.fail(modelMetadataLoadError(new Error('temporary metadata outage')))
           : Effect.succeed(anthropicCatalog([opusEntry, expensiveSonnetEntry]));
       },
@@ -567,16 +567,29 @@ describe('subagent routing', () => {
       expect(fixture.instructionPuts[0]?.value).toContain('claude-agent/opus#low');
       expect(fixture.instructionPuts[0]?.value).not.toContain('claude-agent/sonnet');
 
-      // 4. Switching parent model during a catalog outage (modelAttempts=4 fails) removes obsolete instructions and leaves session eligible for retry.
+      // 4. Subsequent metadata refresh failure (modelAttempts=4 succeeds, metadataAttempts=5 fails) retains the established price ceiling during execution.
+      await emit({ type: 'models-dev.refreshed' });
+      const duringMetadataRefreshOutage = await fixture.run(
+        'subagent',
+        task(),
+        'ses_recover',
+        'call_during_metadata_refresh_outage',
+      );
+      expect(modelAttempts).toBe(4);
+      expect(metadataAttempts).toBe(5);
+      expect(duringMetadataRefreshOutage.model).toBe('claude-agent/opus#low');
+      expect(fixture.generated.at(-1)?.model).toEqual(Model.Ref.parse('claude-agent/opus#low'));
+
+      // 5. Switching parent model during a catalog outage (modelAttempts=5 fails) removes obsolete instructions and leaves session eligible for retry.
       await emit({ type: 'model.updated' });
       currentCaller = { model: { providerID: 'claude-agent', id: 'sonnet', variant: 'low' } };
       await fixture.prompt('ses_recover');
-      expect(modelAttempts).toBe(4);
+      expect(modelAttempts).toBe(5);
       expect(fixture.instructionRemoves).toHaveLength(1);
 
-      // 5. After recovery (modelAttempts=5 succeeds), sonnet#low resolves cleanly against the cheaper opus model and puts fresh instructions.
+      // 6. After recovery (modelAttempts=6 succeeds), sonnet#low resolves cleanly against the cheaper opus model and puts fresh instructions.
       await fixture.prompt('ses_recover');
-      expect(modelAttempts).toBe(5);
+      expect(modelAttempts).toBe(6);
       expect(fixture.instructionPuts).toHaveLength(2);
       expect(fixture.instructionPuts[1]?.value).toContain('`claude-agent/sonnet#low` (parent)');
       expect(fixture.instructionPuts[1]?.value).toContain('claude-agent/opus#low');

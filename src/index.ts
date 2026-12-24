@@ -279,9 +279,14 @@ function makeRouter(
       (exit) => (Exit.isSuccess(exit) ? Duration.infinity : 0),
     ),
   );
+  let lastKnownMetadata: Catalog | undefined;
   const getModelMetadata = cachedMetadata.pipe(
+    Effect.tap((metadata) => {
+      lastKnownMetadata = metadata;
+      return Effect.void;
+    }),
     Effect.catchCause((cause) =>
-      log('warn', 'model_metadata_load_failed', { error: Cause.pretty(cause) }).pipe(Effect.as(undefined)),
+      log('warn', 'model_metadata_load_failed', { error: Cause.pretty(cause) }).pipe(Effect.as(lastKnownMetadata)),
     ),
   );
 
