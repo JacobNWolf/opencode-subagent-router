@@ -1489,6 +1489,58 @@ describe('resolveFast', () => {
       rungs: [{ providerID: 'custom-gateway', modelID: 'acme/nebula-9-grand', variant: 'low' }],
       details: { crossModel: 'no_eligible_candidate' },
     });
+
+    // Zero-base untiered OpenCode candidate still adopts a matching tiered provider listing (0/0 rising to 15/60 at 50k).
+    const withZeroBaseTieredListing = structuredClone(withProviderListing);
+    withZeroBaseTieredListing.providers['custom-gateway']!.models['acme/nebula-9-small'] = providerModel(
+      'acme/nebula-9-small',
+      'nebula-small',
+      {
+        input: 0,
+        output: 0,
+        tiers: [{ tier: { type: 'context', size: 50_000 }, input: 15, output: 60 }],
+      },
+    );
+    const zeroBaseTieredGateway = [
+      enabledModel('custom-gateway', 'acme/nebula-9-grand', baseSchedule(10, 40), { family: 'nebula-grand' }),
+      enabledModel('custom-gateway', 'acme/nebula-9-small', baseSchedule(0, 0), { family: 'nebula-small' }),
+    ];
+    expect(
+      resolveFastDecision(
+        { providerID: 'custom-gateway', modelID: 'acme/nebula-9-grand', variant: 'high' },
+        zeroBaseTieredGateway,
+        { modelsDev: withZeroBaseTieredListing },
+      ),
+    ).toMatchObject({
+      reason: 'same_model_low',
+      rungs: [{ providerID: 'custom-gateway', modelID: 'acme/nebula-9-grand', variant: 'low' }],
+      details: { crossModel: 'no_eligible_candidate' },
+    });
+
+    // On a mixed gateway, an omitted OpenCode parent cost with a 0/0 provider listing stays free instead of falling back to upstream.
+    const withFreeParentListing = structuredClone(withProviderListing);
+    withFreeParentListing.providers['custom-gateway']!.models['acme/nebula-9-grand'] = providerModel(
+      'acme/nebula-9-grand',
+      'nebula-grand',
+      { input: 0, output: 0 },
+    );
+    const omittedFreeParent = [
+      omit(enabledModel('custom-gateway', 'acme/nebula-9-grand', baseSchedule(0, 0), { family: 'nebula-grand' }), [
+        'cost',
+      ]),
+      enabledModel('custom-gateway', 'acme/nebula-9-small', baseSchedule(1, 4), { family: 'nebula-small' }),
+    ];
+    expect(
+      resolveFastDecision(
+        { providerID: 'custom-gateway', modelID: 'acme/nebula-9-grand', variant: 'high' },
+        omittedFreeParent,
+        { modelsDev: withFreeParentListing },
+      ),
+    ).toMatchObject({
+      reason: 'same_model_low',
+      rungs: [{ providerID: 'custom-gateway', modelID: 'acme/nebula-9-grand', variant: 'low' }],
+      details: { crossModel: 'no_eligible_candidate' },
+    });
   });
 
   test('downgrades audio-capable flagships and 128k-output parents to compatible coding siblings', () => {

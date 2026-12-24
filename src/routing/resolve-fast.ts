@@ -167,8 +167,9 @@ function isNonZeroPriced(schedule: PriceSchedule | undefined): schedule is Price
 }
 
 /**
- * Prefer OpenCode's actual non-zero prices (upgrading an untiered schedule to Models.dev tiers when base prices agree),
- * and fall back to provider or upstream lab list prices only for unpriced or subscription providers.
+ * On metered/mixed providers, preserve explicit OpenCode prices (adopting matching Models.dev tiers when untiered)
+ * and explicit provider listings (including 0/0 free tiers). On subscription providers (no paid models on the
+ * provider), fall back to non-zero provider or upstream lab list prices.
  */
 function actualCost(
   enabled: EnabledModel,
@@ -177,21 +178,20 @@ function actualCost(
   subscriptionProvider: boolean,
 ): PriceSchedule | undefined {
   const openCode = enabled.cost;
-  if (isNonZeroPriced(openCode)) {
-    if (
-      openCode.bands.length === 1 &&
-      providerListed &&
-      providerListed.bands.length > 1 &&
-      listedCostAgrees(openCode, providerListed)
-    ) {
-      return providerListed;
-    }
-    return openCode;
-  }
 
-  // On a mixed free/paid gateway, keep genuinely free (0/0) offerings at zero instead of substituting list prices.
-  if (openCode !== undefined && !subscriptionProvider) {
-    return openCode;
+  if (!subscriptionProvider) {
+    if (openCode !== undefined) {
+      if (
+        openCode.bands.length === 1 &&
+        providerListed &&
+        providerListed.bands.length > 1 &&
+        listedCostAgrees(openCode, providerListed)
+      ) {
+        return providerListed;
+      }
+      return openCode;
+    }
+    return providerListed ?? upstreamListed;
   }
 
   const candidates = compactArray([providerListed, upstreamListed]);
