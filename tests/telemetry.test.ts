@@ -1560,7 +1560,7 @@ describe('plugin telemetry integration', () => {
       expect(sync429Write.notice).toEqual({
         chosenModel: 'anthropic/claude-sonnet#low',
         outcome: 'provider_error',
-        confirmed: true,
+        confirmedSuccess: false,
         retryAfterMs: 60_000,
       });
     }
@@ -1722,7 +1722,23 @@ describe('plugin telemetry integration', () => {
     const [t3Write] = settleRunInStore(ns4, { id: 'call_no_start', status: 'completed', childSession: undefined }, 250);
     expect(t3Write?._tag).toBe('Settle');
     if (t3Write?._tag === 'Settle') {
-      expect(t3Write.notice?.confirmed).toBeFalse();
+      expect(t3Write.notice?.confirmedSuccess).toBeFalse();
+    }
+
+    // Native run settling completed WITHOUT a Succeeded child terminal is not confirmedSuccess.
+    const [, unconf1] = startStepRun(emptyTrackerStore, 'call_unconfirmed_native', 'native', 300);
+    const unconf2 = bindChildSessionInStore(unconf1, {
+      id: 'call_unconfirmed_native',
+      childSession: 'ses_unconfirmed_native',
+    });
+    const [unconfWrite] = settleRunInStore(
+      unconf2,
+      { id: 'call_unconfirmed_native', status: 'completed', childSession: 'ses_unconfirmed_native' },
+      350,
+    );
+    expect(unconfWrite?._tag).toBe('Settle');
+    if (unconfWrite?._tag === 'Settle') {
+      expect(unconfWrite.notice?.confirmedSuccess).toBeFalse();
     }
 
     // 3. In-memory tracker delivers settlement notices without SQLite.
@@ -1776,8 +1792,13 @@ describe('plugin telemetry integration', () => {
       }),
     );
     expect(notices).toEqual([
-      { chosenModel: 'anthropic/claude-sonnet#low', outcome: 'provider_error', confirmed: true, retryAfterMs: 15_000 },
-      { chosenModel: 'anthropic/claude-sonnet#low', outcome: 'cancelled', confirmed: true },
+      {
+        chosenModel: 'anthropic/claude-sonnet#low',
+        outcome: 'provider_error',
+        confirmedSuccess: false,
+        retryAfterMs: 15_000,
+      },
+      { chosenModel: 'anthropic/claude-sonnet#low', outcome: 'cancelled', confirmedSuccess: false },
     ]);
   });
 });

@@ -101,7 +101,6 @@ export const emptyChildCounters: ChildSessionCounters = {
 type RunBase = {
   readonly id: string;
   readonly parentSession: string;
-  readonly transport: 'native' | 't3';
   readonly agent: string | undefined;
   readonly chosenModel: string;
   readonly chosenTier: ChosenTier;
@@ -289,7 +288,7 @@ export const classifyOutcome = Match.type<{
 export type SettledRunNotice = {
   readonly chosenModel: string;
   readonly outcome: Outcome;
-  readonly confirmed: boolean;
+  readonly confirmedSuccess: boolean;
   readonly retryAfterMs?: number | undefined;
 };
 
@@ -451,7 +450,6 @@ export function startRunInStore(
     phase: 'pending',
     id: input.id,
     parentSession: input.parentSession,
-    transport: input.transport,
     agent: input.agent,
     chosenModel: input.chosenModel,
     chosenTier: input.chosenTier,
@@ -627,6 +625,16 @@ function resolveTerminal(
   );
 }
 
+function isConfirmedSuccess(terminal: ChildExecutionTerminal | undefined): boolean {
+  return (
+    terminal !== undefined &&
+    Match.value(terminal).pipe(
+      Match.tag('Succeeded', () => true),
+      Match.orElse(() => false),
+    )
+  );
+}
+
 function finalizeRun(
   store: TrackerStore,
   current: RunState,
@@ -694,7 +702,7 @@ function finalizeRun(
     notice: compact({
       chosenModel: current.chosenModel,
       outcome,
-      confirmed: current.transport === 'native',
+      confirmedSuccess: isConfirmedSuccess(counters.terminal) && outcome === 'ok',
       retryAfterMs: resolved.retryAfterMs,
     }),
   });

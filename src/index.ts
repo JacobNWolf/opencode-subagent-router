@@ -101,6 +101,8 @@ const decodeAgentModel = Schema.decodeUnknownOption(
 const NonNegativeFinite = Schema.Finite.check(Schema.isGreaterThanOrEqualTo(0));
 const PositiveInt = Schema.Int.check(Schema.isGreaterThan(0));
 
+const decodeString = Schema.decodeUnknownOption(Schema.String);
+const decodeFinite = Schema.decodeUnknownOption(Schema.Finite);
 const decodeStepTokens = Schema.decodeUnknownOption(
   Schema.Struct({
     input: NonNegativeFinite,
@@ -115,6 +117,12 @@ const decodeStepTokens = Schema.decodeUnknownOption(
 const decodeCost = Schema.decodeUnknownOption(NonNegativeFinite);
 const decodeFinish = Schema.decodeUnknownOption(FinishReasonSchema);
 const decodeFiles = Schema.decodeUnknownOption(Schema.Array(Schema.String));
+const decodeExecutionError = Schema.decodeUnknownOption(
+  Schema.Struct({
+    status: Schema.optionalKey(Schema.Unknown),
+    retryAfterMs: Schema.optionalKey(Schema.Unknown),
+  }),
+);
 const decodeStatus = Schema.decodeUnknownOption(Schema.Int);
 const decodeRetryAfter = Schema.decodeUnknownOption(PositiveInt);
 
@@ -130,7 +138,7 @@ const decodeHostEvent = Schema.decodeUnknownOption(
       type: Schema.Literal('session.created'),
       data: Schema.Struct({
         sessionID: Schema.String,
-        parentID: Schema.optionalKey(Schema.String),
+        parentID: Schema.optionalKey(Schema.Unknown),
       }),
     }),
     Schema.Struct({
@@ -142,26 +150,26 @@ const decodeHostEvent = Schema.decodeUnknownOption(
     }),
     Schema.Struct({
       type: Schema.Literal('session.step.started'),
-      created: Schema.optionalKey(Schema.Finite),
+      created: Schema.optionalKey(Schema.Unknown),
       data: Schema.Struct({
         sessionID: Schema.String,
-        assistantMessageID: Schema.optionalKey(Schema.String),
-        started: Schema.optionalKey(Schema.Finite),
+        assistantMessageID: Schema.optionalKey(Schema.Unknown),
+        started: Schema.optionalKey(Schema.Unknown),
       }),
     }),
     Schema.Struct({
       type: Schema.Literal('session.step.first-token'),
-      created: Schema.optionalKey(Schema.Finite),
+      created: Schema.optionalKey(Schema.Unknown),
       data: Schema.Struct({
         sessionID: Schema.String,
-        assistantMessageID: Schema.optionalKey(Schema.String),
+        assistantMessageID: Schema.optionalKey(Schema.Unknown),
       }),
     }),
     Schema.Struct({
       type: Schema.Literal('session.step.ended'),
       data: Schema.Struct({
         sessionID: Schema.String,
-        assistantMessageID: Schema.optionalKey(Schema.String),
+        assistantMessageID: Schema.optionalKey(Schema.Unknown),
         tokens: Schema.optionalKey(Schema.Unknown),
         cost: Schema.optionalKey(Schema.Unknown),
         finish: Schema.optionalKey(Schema.Unknown),
@@ -180,19 +188,14 @@ const decodeHostEvent = Schema.decodeUnknownOption(
       type: Schema.Literal('session.execution.failed'),
       data: Schema.Struct({
         sessionID: Schema.String,
-        error: Schema.optionalKey(
-          Schema.Struct({
-            status: Schema.optionalKey(Schema.Unknown),
-            retryAfterMs: Schema.optionalKey(Schema.Unknown),
-          }),
-        ),
+        error: Schema.optionalKey(Schema.Unknown),
       }),
     }),
     Schema.Struct({
       type: Schema.Literal('session.execution.interrupted'),
       data: Schema.Struct({
         sessionID: Schema.String,
-        reason: Schema.optionalKey(Schema.String),
+        reason: Schema.optionalKey(Schema.Unknown),
       }),
     }),
   ]),
@@ -333,7 +336,8 @@ function makeRouter(
       }
 
       const healthy = ladder.filter((rung) => !breaker.isOpen(rung.ref));
-      const evaluator = healthy.length > 0 ? selectEvaluator(options.evaluator, healthy) : undefined;
+      const configured = healthy.length > 0 ? selectEvaluator(options.evaluator, healthy) : undefined;
+      const evaluator = configured && breaker.isOpen(configured) ? healthy[0]?.ref : configured;
       if (!evaluator) {
         yield* log('info', healthy.length === 0 ? 'all_rungs_in_cooldown' : 'evaluator_disabled', { parent });
         return undefined;
@@ -525,7 +529,7 @@ export function attachRouter(
     const onSettled = (notice: SettledRunNotice) => {
       if (notice.outcome === 'provider_error') {
         breaker.trip(notice.chosenModel, notice.retryAfterMs);
-      } else if (notice.outcome === 'ok' && notice.confirmed) {
+      } else if (notice.confirmedSuccess) {
         breaker.recordSuccess(notice.chosenModel);
       }
     };
@@ -584,7 +588,16 @@ export function attachRouter(
         }
 
         const { catalog, resolution } = yield* resolve(parent);
-        if (catalog === undefined && resolution.ladder.length === 0) {
+        if (catalog === undefined) {
+          if (existing !== undefined) {
+            if (existing.instruction !== null) {
+              yield* hostRequest(
+                'session.instructions.remove',
+                ctx.session.instructions.entry.remove({ sessionID, key: INSTRUCTION_KEY }),
+              );
+            }
+            syncedInstructions.delete(sessionID);
+          }
           return;
         }
 
@@ -640,10 +653,12 @@ export function attachRouter(
                 syncedInstructions.delete(data.sessionID);
                 return tracker.forgetChildSession(data.sessionID);
               },
-              'session.created': ({ data }) =>
-                data.parentID
-                  ? tracker.trackChildSession({ childSession: data.sessionID, parentSession: data.parentID })
-                  : Effect.void,
+              'session.created': ({ data }) => {
+                const parentID = Option.getOrUndefined(decodeString(data.parentID));
+                return parentID
+                  ? tracker.trackChildSession({ childSession: data.sessionID, parentSession: parentID })
+                  : Effect.void;
+              },
               'session.tool.progress': ({ data }) => {
                 const { childSession } = extractChildMetadata(data.metadata);
                 return childSession ? tracker.bindChildSession({ id: data.id, childSession }) : Effect.void;
@@ -653,8 +668,9 @@ export function attachRouter(
                   compact({
                     type: 'session.step.started' as const,
                     childSession: data.sessionID,
-                    stepId: data.assistantMessageID,
-                    startedAt: data.started ?? created,
+                    stepId: Option.getOrUndefined(decodeString(data.assistantMessageID)),
+                    startedAt:
+                      Option.getOrUndefined(decodeFinite(data.started)) ?? Option.getOrUndefined(decodeFinite(created)),
                   }),
                 ),
               'session.step.first-token': ({ created, data }) =>
@@ -662,8 +678,8 @@ export function attachRouter(
                   compact({
                     type: 'session.step.first-token' as const,
                     childSession: data.sessionID,
-                    stepId: data.assistantMessageID,
-                    at: created,
+                    stepId: Option.getOrUndefined(decodeString(data.assistantMessageID)),
+                    at: Option.getOrUndefined(decodeFinite(created)),
                   }),
                 ),
               'session.step.ended': ({ data }) => {
@@ -672,7 +688,7 @@ export function attachRouter(
                   compact({
                     type: 'session.step.ended' as const,
                     childSession: data.sessionID,
-                    stepId: data.assistantMessageID,
+                    stepId: Option.getOrUndefined(decodeString(data.assistantMessageID)),
                     tokens: tokens
                       ? {
                           input: tokens.input,
@@ -693,10 +709,11 @@ export function attachRouter(
               'session.execution.succeeded': ({ data }) =>
                 tracker.recordChildEvent({ type: 'session.execution.succeeded', childSession: data.sessionID }),
               'session.execution.failed': ({ data }) => {
-                const error = data.error
+                const rawError = Option.getOrUndefined(decodeExecutionError(data.error));
+                const error = rawError
                   ? compact({
-                      status: Option.getOrUndefined(decodeStatus(data.error.status)),
-                      retryAfterMs: Option.getOrUndefined(decodeRetryAfter(data.error.retryAfterMs)),
+                      status: Option.getOrUndefined(decodeStatus(rawError.status)),
+                      retryAfterMs: Option.getOrUndefined(decodeRetryAfter(rawError.retryAfterMs)),
                     })
                   : undefined;
                 return tracker.recordChildEvent(
@@ -712,7 +729,7 @@ export function attachRouter(
                 tracker.recordChildEvent({
                   type: 'session.execution.interrupted',
                   childSession: data.sessionID,
-                  reason: toInterruptReason(data.reason),
+                  reason: toInterruptReason(Option.getOrUndefined(decodeString(data.reason))),
                 }),
             }),
           );
@@ -902,16 +919,26 @@ export function attachRouter(
               yield* applyStepUp(chosenIndex, chosenModel, true, stepUp);
               return;
             }
+            if (sameModelIndex < 0) {
+              if (target.kind === 'native') {
+                target.input.model = parentModel;
+              } else {
+                target.t3.stripModel();
+              }
+              yield* hostLog('info', 'advertised_rung_ineligible', { parent, incoming: rawModel });
+              yield* recordRun(parent, 'parent', 'fallback_keep');
+              return;
+            }
             yield* hostLog('info', 'parent_downgraded', {
               parent,
               fast: choice.rung.ref,
               incoming: rawModel,
-              routing: compact({
+              routing: {
                 reason: resolution.reason,
                 rungs: resolution.rungs,
-                rung: sameModelIndex >= 0 ? sameModelIndex : undefined,
+                rung: sameModelIndex,
                 ...resolution.details,
-              }),
+              },
             });
             yield* recordRun(choice.rung.ref, choice.rung.tier, 'parent');
             return;
