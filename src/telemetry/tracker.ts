@@ -1,7 +1,9 @@
+import { posix } from 'node:path';
+
 import { regex } from 'arkregex';
 import { Data, Deferred, Effect, Fiber, Iterable, Layer, Match, Option, Queue, Ref, Stream } from 'effect';
 import type { Cause, Scope } from 'effect';
-import { intersection, partition, uniq } from 'es-toolkit';
+import { partition, uniq } from 'es-toolkit';
 
 import { compact } from '../compact';
 import { telemetryLayer, telemetryRepo } from './db';
@@ -15,13 +17,7 @@ import type {
   RunStatus,
   TelemetryRepo,
 } from './db';
-import {
-  DEFAULT_PARENT_SUCCESS_PRIOR,
-  effectiveCostRatio,
-  estimateParentBaseline,
-  evaluateCandidateUtility,
-  summarizeOutcomes,
-} from './utility';
+import { effectiveCostRatio, estimateParentBaseline, evaluateCandidateUtility, summarizeOutcomes } from './utility';
 import {
   analyzeEscalation,
   DEFAULT_ESCALATION_CONFIG,
@@ -93,7 +89,7 @@ export type ChildSessionCounters = {
   readonly ttftMs: number | undefined;
   readonly finishReason: FinishReason | undefined;
   readonly filesTouched: ReadonlyArray<string>;
-  readonly fileEditCounts: Readonly<Record<string, number>>;
+  readonly fileEdits: ReadonlyMap<string, ReadonlyArray<number>>;
 };
 
 export const emptyChildCounters: ChildSessionCounters = {
@@ -114,8 +110,29 @@ export const emptyChildCounters: ChildSessionCounters = {
   ttftMs: undefined,
   finishReason: undefined,
   filesTouched: [],
-  fileEditCounts: {},
+  fileEdits: new Map(),
 };
+
+function normalizeFilePath(file: string): string | undefined {
+  const trimmed = file.trim().replaceAll('\\', '/');
+  if (trimmed.length === 0) {
+    return undefined;
+  }
+  const normalized = posix.normalize(trimmed);
+  return normalized === '.' ? undefined : normalized;
+}
+
+function normalizeStepFiles(files: ReadonlyArray<string> | undefined): ReadonlyArray<string> {
+  if (!files || files.length === 0) {
+    return [];
+  }
+  return uniq(
+    files.flatMap((file) => {
+      const normalized = normalizeFilePath(file);
+      return normalized ? [normalized] : [];
+    }),
+  );
+}
 
 type RunBase = {
   readonly id: string;
@@ -247,14 +264,15 @@ export const applyChildEvent = (
       'session.step.ended': ({ tokens, costUsd, finish, files }) => {
         const validTokens = isValidStepTokens(tokens) ? tokens : undefined;
         const validCost = isNonNegativeFinite(costUsd) ? costUsd : undefined;
-        const stepFiles = files && files.length > 0 ? uniq(files) : [];
-        const nextFileEditCounts =
-          stepFiles.length > 0
-            ? {
-                ...counters.fileEditCounts,
-                ...Object.fromEntries(stepFiles.map((file) => [file, (counters.fileEditCounts[file] ?? 0) + 1])),
-              }
-            : counters.fileEditCounts;
+        const stepFiles = normalizeStepFiles(files);
+        let nextFileEdits = counters.fileEdits;
+        if (stepFiles.length > 0) {
+          const updated = new Map(counters.fileEdits);
+          for (const file of stepFiles) {
+            updated.set(file, [...(updated.get(file) ?? []), now]);
+          }
+          nextFileEdits = updated;
+        }
         return {
           ...counters,
           childSteps: counters.childSteps + 1,
@@ -268,8 +286,8 @@ export const applyChildEvent = (
           cacheWriteTokens: counters.cacheWriteTokens + (validTokens?.cacheWrite ?? 0),
           costUsd: counters.costUsd + (validCost ?? 0),
           finishReason: finish ?? counters.finishReason,
-          filesTouched: stepFiles.length > 0 ? uniq([...counters.filesTouched, ...stepFiles]) : counters.filesTouched,
-          fileEditCounts: nextFileEditCounts,
+          filesTouched: stepFiles.length > 0 ? [...nextFileEdits.keys()] : counters.filesTouched,
+          fileEdits: nextFileEdits,
         };
       },
       'session.tool.failed': () => ({ ...counters, toolErrors: counters.toolErrors + 1 }),
@@ -477,8 +495,9 @@ export function startRunInStore(
   const cutoff = now - RETRY_WINDOW_MS;
 
   const [retried, nextRecent] = partition(
-    store.recent.filter((recent) => recent.settledAt >= cutoff),
+    store.recent.filter((recent) => retainRecentEntry(recent, cutoff, store.childCounters)),
     (recent) =>
+      recent.settledAt >= cutoff &&
       recent.parentSession === input.parentSession &&
       recent.chosenTier !== 'parent' &&
       promptsOverlap(recent.promptTokens, promptTokens),
@@ -678,38 +697,66 @@ function isConfirmedSuccess(terminal: ChildExecutionTerminal | undefined): boole
   );
 }
 
+function hasReworkOverlap(entry: RecentSettled, fileEdits: ReadonlyMap<string, ReadonlyArray<number>>): boolean {
+  return entry.filesTouched.some((file) => {
+    const timestamps = fileEdits.get(file);
+    return (
+      timestamps !== undefined &&
+      timestamps.some((editedAt) => editedAt >= entry.settledAt && editedAt - entry.settledAt <= RETRY_WINDOW_MS)
+    );
+  });
+}
+
+function retainRecentEntry(
+  entry: RecentSettled,
+  cutoff: number,
+  childCounters: ReadonlyMap<string, ChildSessionCounters>,
+): boolean {
+  if (entry.settledAt >= cutoff) {
+    return true;
+  }
+  return (
+    entry.chosenTier !== 'parent' &&
+    entry.outcome === 'ok' &&
+    entry.filesTouched.length > 0 &&
+    Iterable.some(childCounters.values(), (counters) => hasReworkOverlap(entry, counters.fileEdits))
+  );
+}
+
 function collectReworkWrites(
   recent: ReadonlyArray<RecentSettled>,
   parentSession: string,
-  files: ReadonlyArray<string>,
+  fileEdits: ReadonlyMap<string, ReadonlyArray<number>>,
   now: number,
+  childCounters: ReadonlyMap<string, ChildSessionCounters>,
   minTierLevel?: number,
 ): readonly [writes: ReadonlyArray<TelemetryWrite>, nextRecent: ReadonlyArray<RecentSettled>] {
   const cutoff = now - RETRY_WINDOW_MS;
-  const fresh = recent.filter((entry) => entry.settledAt >= cutoff);
-  if (files.length === 0) {
-    return [[], fresh];
+  if (fileEdits.size === 0) {
+    return [[], recent.filter((entry) => retainRecentEntry(entry, cutoff, childCounters))];
   }
 
   const [reworked, untouched] = partition(
-    fresh,
+    recent,
     (entry) =>
       entry.parentSession === parentSession &&
       entry.chosenTier !== 'parent' &&
       entry.outcome === 'ok' &&
       (minTierLevel === undefined || minTierLevel > TIER_LEVEL[entry.chosenTier]) &&
       entry.filesTouched.length > 0 &&
-      intersection(entry.filesTouched, files).length > 0,
+      hasReworkOverlap(entry, fileEdits),
   );
 
+  const retainedUntouched = untouched.filter((entry) => retainRecentEntry(entry, cutoff, childCounters));
   if (reworked.length === 0) {
-    return [[], fresh];
+    return [[], retainedUntouched];
   }
 
-  return [
-    reworked.map(({ id }) => TelemetryWrite.MarkRework({ id })),
-    [...untouched, ...reworked.map((entry) => ({ ...entry, outcome: 'rework' as const, filesTouched: [] }))],
-  ];
+  const retainedReworked = reworked
+    .filter((entry) => entry.settledAt >= cutoff)
+    .map((entry) => ({ ...entry, outcome: 'rework' as const, filesTouched: [] }));
+
+  return [reworked.map(({ id }) => TelemetryWrite.MarkRework({ id })), [...retainedUntouched, ...retainedReworked]];
 }
 
 export function recordParentStepFilesInStore(
@@ -717,10 +764,21 @@ export function recordParentStepFilesInStore(
   input: { readonly parentSession: string; readonly files: ReadonlyArray<string> },
   now: number,
 ): readonly [writes: ReadonlyArray<TelemetryWrite>, next: TrackerStore] {
-  if (store.childCounters.has(input.parentSession) || input.files.length === 0) {
+  if (store.childCounters.has(input.parentSession)) {
     return [[], store];
   }
-  const [writes, nextRecent] = collectReworkWrites(store.recent, input.parentSession, input.files, now);
+  const files = normalizeStepFiles(input.files);
+  if (files.length === 0) {
+    return [[], store];
+  }
+  const fileEdits = new Map<string, ReadonlyArray<number>>(files.map((file) => [file, [now]]));
+  const [writes, nextRecent] = collectReworkWrites(
+    store.recent,
+    input.parentSession,
+    fileEdits,
+    now,
+    store.childCounters,
+  );
   if (writes.length === 0 && nextRecent.length === store.recent.length) {
     return [[], store];
   }
@@ -738,7 +796,7 @@ function finalizeRun(
   const { childSteps, toolErrors, terminal } = counters;
   const resolved = resolveTerminal(terminal, toolStatus, now);
   const durationMs = Math.max(0, Math.round(resolved.endedAt - current.startedAt));
-  const maxFileEdits = Math.max(0, ...Object.values(counters.fileEditCounts));
+  const maxFileEdits = Math.max(0, ...Iterable.map(counters.fileEdits.values(), (times) => times.length));
   const outcome = classifyOutcome({
     status: resolved.status,
     transientError: resolved.transientError,
@@ -763,8 +821,9 @@ function finalizeRun(
   const [reworkWrites, prunedRecent] = collectReworkWrites(
     store.recent,
     current.parentSession,
-    counters.filesTouched,
+    counters.fileEdits,
     resolved.endedAt,
+    prunedCounters,
     TIER_LEVEL[current.chosenTier],
   );
   const nextRecent: ReadonlyArray<RecentSettled> = [
@@ -1171,15 +1230,16 @@ export function makeTelemetryTracker(
                 })
                 .pipe(Effect.catchCause(() => Effect.succeed([])))
             : [];
-          const parentBaseline =
-            parentRows.length > 0
-              ? estimateParentBaseline(parentRows, escalationConfig.minAggregateSamples)
-              : { successProb: DEFAULT_PARENT_SUCCESS_PRIOR, avgCostUsd: undefined };
+          const parentBaseline = estimateParentBaseline(parentRows, escalationConfig.minAggregateSamples);
 
           // 1. Prefer similarity-weighted vector neighbors when embedder is ready and enough similar runs exist.
           const ready = vectorOptions.embedder ? yield* vectorOptions.embedder.poll : undefined;
-          if (ready) {
-            const queryVec = ready.embed(formatEmbeddingText(input.prompt));
+          const queryVec = ready
+            ? yield* Effect.try(() => ready.embed(formatEmbeddingText(input.prompt))).pipe(
+                Effect.catchCause(() => Effect.succeed(undefined)),
+              )
+            : undefined;
+          if (ready && queryVec) {
             const rows = yield* repo
               .findSettledVectors({
                 modelName: ready.modelName,

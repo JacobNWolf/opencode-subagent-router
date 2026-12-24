@@ -2167,4 +2167,179 @@ describe('plugin telemetry integration', () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test('evaluates rework strictly by edit timestamp, normalizes paths, and isolates prototype property names', () => {
+    // 1. Bounded sibling edits `a` at t=1 BEFORE lookup settles at t=10; bounded settles at t=20 -> NO rework.
+    let store = emptyTrackerStore;
+    [, store] = startRunInStore(
+      store,
+      {
+        id: 'b_early',
+        parentSession: 'ses_p',
+        transport: 'native',
+        agent: 'general',
+        parentModel: 'p',
+        chosenModel: 'b',
+        chosenTier: 'bounded',
+        decisionSource: 'parent',
+        prompt: 'bounded work on alpha',
+      },
+      0,
+    );
+    store = trackChildSessionInStore(store, { childSession: 'ses_b_early', parentSession: 'ses_p' });
+    store = bindChildSessionInStore(store, { id: 'b_early', childSession: 'ses_b_early' });
+    [, store] = recordChildEventInStore(
+      store,
+      { type: 'session.step.ended', childSession: 'ses_b_early', files: ['src/a.ts'] },
+      1,
+    );
+
+    [, store] = startRunInStore(
+      store,
+      {
+        id: 'l_mid',
+        parentSession: 'ses_p',
+        transport: 'native',
+        agent: 'explore',
+        parentModel: 'p',
+        chosenModel: 'l',
+        chosenTier: 'lookup',
+        decisionSource: 'parent',
+        prompt: 'lookup edit on alpha',
+      },
+      5,
+    );
+    store = trackChildSessionInStore(store, { childSession: 'ses_l_mid', parentSession: 'ses_p' });
+    store = bindChildSessionInStore(store, { id: 'l_mid', childSession: 'ses_l_mid' });
+    [, store] = recordChildEventInStore(
+      store,
+      { type: 'session.step.ended', childSession: 'ses_l_mid', files: ['./src/sub/../a.ts'] },
+      8,
+    );
+    [, store] = settleRunInStore(store, { id: 'l_mid', status: 'completed', childSession: 'ses_l_mid' }, 10);
+
+    const [earlySettleWrites, afterEarly] = settleRunInStore(
+      store,
+      { id: 'b_early', status: 'completed', childSession: 'ses_b_early' },
+      20,
+    );
+    expect(earlySettleWrites.map((w) => w._tag)).toEqual(['Settle']);
+
+    // 2. Bounded edits `a` at t=13 (within 120s of l_mid settledAt=10), defers async, another run starts at t=120_012
+    //    (must NOT falsely trigger MarkRetried), then bounded settles at t=120_015 -> DOES trigger MarkRework!
+    let lateStore = afterEarly;
+    [, lateStore] = startRunInStore(
+      lateStore,
+      {
+        id: 'b_late',
+        parentSession: 'ses_p',
+        transport: 'native',
+        agent: 'general',
+        parentModel: 'p',
+        chosenModel: 'b',
+        chosenTier: 'bounded',
+        decisionSource: 'parent',
+        prompt: 'follow up fix',
+      },
+      11,
+    );
+    lateStore = trackChildSessionInStore(lateStore, { childSession: 'ses_b_late', parentSession: 'ses_p' });
+    lateStore = bindChildSessionInStore(lateStore, { id: 'b_late', childSession: 'ses_b_late' });
+    [, lateStore] = recordChildEventInStore(
+      lateStore,
+      { type: 'session.step.ended', childSession: 'ses_b_late', files: [String.raw`src\a.ts`] },
+      13,
+    );
+    [, lateStore] = settleRunInStore(
+      lateStore,
+      { id: 'b_late', status: 'completed', childSession: 'ses_b_late', childRunning: true },
+      14,
+    );
+
+    const [unrelatedStartWrites, afterUnrelated] = startRunInStore(
+      lateStore,
+      {
+        id: 'l_expired_retry',
+        parentSession: 'ses_p',
+        transport: 'native',
+        agent: 'explore',
+        parentModel: 'p',
+        chosenModel: 'l',
+        chosenTier: 'lookup',
+        decisionSource: 'parent',
+        prompt: 'lookup edit on alpha',
+      },
+      120_012,
+    );
+    expect(unrelatedStartWrites.map((w) => w._tag)).toEqual(['Insert']);
+
+    const [lateSettleWrites] = recordChildEventInStore(
+      afterUnrelated,
+      { type: 'session.execution.succeeded', childSession: 'ses_b_late' },
+      120_015,
+    );
+    expect(lateSettleWrites.map((w) => w._tag)).toEqual(['MarkRework', 'Settle']);
+
+    // 3. Edit AFTER 120s window (t=120_025 vs settledAt=10 and 20) does NOT trigger rework.
+    const expiredStore = afterEarly;
+    const [expiredParentWrites] = recordParentStepFilesInStore(
+      expiredStore,
+      { parentSession: 'ses_p', files: ['src/a.ts'] },
+      120_025,
+    );
+    expect(expiredParentWrites).toEqual([]);
+
+    // Normalized empty/dot paths are ignored cleanly.
+    const [dotParentWrites] = recordParentStepFilesInStore(
+      expiredStore,
+      { parentSession: 'ses_p', files: ['  ', '.', './'] },
+      25,
+    );
+    expect(dotParentWrites).toEqual([]);
+
+    // Parent editing normalized alias path within window triggers rework for both recent subagents that touched src/a.ts.
+    const [normParentWrites] = recordParentStepFilesInStore(
+      expiredStore,
+      { parentSession: 'ses_p', files: ['./src/nested/../a.ts'] },
+      25,
+    );
+    expect(normParentWrites.map((w) => w._tag)).toEqual(['MarkRework', 'MarkRework']);
+
+    // 4. Prototype property names (`toString`, `__proto__`) and alias deduplication in one step.
+    let protoStore = emptyTrackerStore;
+    [, protoStore] = startRunInStore(
+      protoStore,
+      {
+        id: 'proto_run',
+        parentSession: 'ses_proto',
+        transport: 'native',
+        agent: 'general',
+        parentModel: 'p',
+        chosenModel: 'c',
+        chosenTier: 'bounded',
+        decisionSource: 'parent',
+        prompt: 'edit special filenames',
+      },
+      100,
+    );
+    protoStore = trackChildSessionInStore(protoStore, { childSession: 'ses_c_proto', parentSession: 'ses_proto' });
+    protoStore = bindChildSessionInStore(protoStore, { id: 'proto_run', childSession: 'ses_c_proto' });
+    for (let step = 0; step < 4; step += 1) {
+      [, protoStore] = recordChildEventInStore(
+        protoStore,
+        {
+          type: 'session.step.ended',
+          childSession: 'ses_c_proto',
+          files: ['toString', './toString', '__proto__', ' '],
+        },
+        200 + step * 10,
+      );
+    }
+    const [[protoSettle]] = settleRunInStore(
+      protoStore,
+      { id: 'proto_run', status: 'completed', childSession: 'ses_c_proto' },
+      300,
+    );
+    expect(protoSettle?._tag === 'Settle' && protoSettle.settled.outcome).toBe('thrash');
+  });
 });

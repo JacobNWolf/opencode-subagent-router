@@ -44,7 +44,7 @@ import {
   shouldEscalate,
   stepUpTarget,
 } from '../src/telemetry/vectors';
-import type { NeighborOutcome } from '../src/telemetry/vectors';
+import type { EmbedderHandle, NeighborOutcome } from '../src/telemetry/vectors';
 import { opus, setupPlugin, sonnet } from './plugin-fixture';
 
 const encoder = new TextEncoder();
@@ -1249,6 +1249,75 @@ describe('vector persistence, tracker escalation, and plugin integration', () =>
           }),
         ),
       ).toBeUndefined();
+
+      // Synchronous embed() exception falls through to SQLite aggregates instead of failing routing
+      for (let i = 1; i <= 5; i += 1) {
+        await Effect.runPromise(
+          repo.insertRun({
+            id: `agg_fb_${i}`,
+            createdAt: 10_000 + i,
+            parentSession: 'ses_root',
+            transport: 'native',
+            agent: 'explore',
+            parentModel: 'claude-agent/opus#high',
+            chosenModel: 'claude-agent/haiku#low',
+            canonicalModel: 'anthropic/claude-haiku-5-5#low',
+            qualifiedModel: 'claude-agent/haiku#low',
+            canonicalResolved: 1,
+            costRatio: 0.05,
+            chosenTier: 'lookup',
+            decisionSource: 'parent',
+            promptHash: hashPrompt(`agg fail ${i}`),
+            promptPreview: `agg fail ${i}`,
+            promptChars: 10,
+          }),
+        );
+        await Effect.runPromise(
+          repo.settleRun({
+            id: `agg_fb_${i}`,
+            childSession: null,
+            status: 'error',
+            durationMs: 100,
+            childSteps: 1,
+            toolErrors: 0,
+            parentRetried: 0,
+            outcome: 'error',
+            inputTokens: null,
+            outputTokens: null,
+            reasoningTokens: null,
+            cacheReadTokens: null,
+            cacheWriteTokens: null,
+            costUsd: null,
+            ttftMs: null,
+            finishReason: null,
+            filesTouched: null,
+          }),
+        );
+      }
+      const throwingEmbedder: EmbedderHandle = {
+        poll: Effect.succeed({
+          modelName: 'broken',
+          dims: 4,
+          embed: () => {
+            throw new Error('tokenizer boom');
+          },
+        }),
+        await: Effect.succeed(undefined),
+      };
+      const fallbackTracker = await Effect.runPromise(
+        makeTelemetryTracker(repo, Date.now, { embedder: throwingEmbedder }).pipe(Scope.provide(scope)),
+      );
+      const aggMatch = await Effect.runPromise(
+        fallbackTracker.checkEscalation({
+          chosenModel: 'anthropic/claude-haiku-5-5#low',
+          qualifiedModel: 'claude-agent/haiku#low',
+          canonicalResolved: true,
+          costRatio: 0.05,
+          agent: 'explore',
+          prompt: 'boom prompt',
+        }),
+      );
+      expect(aggMatch?.source).toBe('aggregate');
     } finally {
       await Effect.runPromise(Scope.close(scope, Exit.void));
     }

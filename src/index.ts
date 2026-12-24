@@ -31,7 +31,7 @@ import { defaultTelemetryDbPath, FinishReasonSchema } from './telemetry/db';
 import type { ChosenTier, DecisionSource } from './telemetry/db';
 import { createInMemoryTracker, openTelemetryTracker, toInterruptReason } from './telemetry/tracker';
 import type { EscalationMatch, SettledRunNotice } from './telemetry/tracker';
-import { createEmbedderHandle } from './telemetry/vectors';
+import { createEmbedderHandle, EscalatedTarget } from './telemetry/vectors';
 
 const ID = 'opencode-subagent-router';
 const SERVICE = 'subagent-router';
@@ -865,22 +865,16 @@ export function attachRouter(
           return escalation ? StepUpReason.History({ escalation }) : undefined;
         });
         const selectHealthyUtilityTarget = Effect.fnUntraced(function* (startIndex: number) {
-          let cursor = startIndex;
-          while (true) {
-            const candidate = breaker.selectHealthyStepUp(parent, resolution.ladder, cursor);
-            const nextRung = Match.value(candidate).pipe(
-              Match.tag('Rung', (matched) => matched),
-              Match.orElse(() => undefined),
-            );
-            if (!nextRung) {
-              return candidate;
-            }
-            const escalation = yield* checkUtility(nextRung.rung.ref, nextRung.rung.costRatio);
-            if (!escalation) {
-              return candidate;
-            }
-            cursor = nextRung.index;
-          }
+          const healthyRungs = resolution.ladder.flatMap((rung, index) =>
+            index > startIndex && !breaker.isOpen(rung.ref) ? [{ rung, index }] : [],
+          );
+          const selected = yield* Effect.findFirst(healthyRungs, ({ rung }) =>
+            checkUtility(rung.ref, rung.costRatio).pipe(Effect.map((escalation) => escalation === undefined)),
+          );
+          return Option.match(selected, {
+            onSome: ({ rung, index }) => EscalatedTarget.Rung({ rung, index }),
+            onNone: () => EscalatedTarget.Parent({ ref: parent }),
+          });
         });
         const recordRun = (
           chosenRef: ModelRef,

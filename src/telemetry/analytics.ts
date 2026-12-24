@@ -1,12 +1,12 @@
 import { Database } from 'bun:sqlite';
 
-import { countBy, groupBy, mean, meanBy, median, orderBy, round, sum, sumBy } from 'es-toolkit';
+import { Array as Arr } from 'effect';
+import { countBy, mapValues, mean, meanBy, median, orderBy, partition, round, sum, sumBy } from 'es-toolkit';
 
 import { DEFAULT_COST_WEIGHT } from '../runtime';
 import type { ChosenTier, Outcome } from './db';
 import {
   DEFAULT_AGGREGATE_MIN_SAMPLES,
-  DEFAULT_PARENT_SUCCESS_PRIOR,
   effectiveCostRatio,
   estimateParentBaseline,
   evaluateCandidateUtility,
@@ -15,13 +15,14 @@ import {
   summarizeOutcomes,
   wilsonBounds,
 } from './utility';
-import type { OutcomeSample } from './utility';
+import { DEFAULT_ESCALATION_CONFIG } from './vectors';
 
 const MS_PER_DAY = 86_400_000;
 
 export type AnalyticsRunRow = {
   readonly id: string;
   readonly createdAt: number;
+  readonly durationMs: number | null;
   readonly parentModel: string;
   readonly chosenModel: string;
   readonly canonicalModel: string | null;
@@ -65,6 +66,7 @@ export function readAnalyticsRuns(
     const select = [
       'id AS id',
       'created_at AS createdAt',
+      col('duration_ms', 'durationMs'),
       'parent_model AS parentModel',
       'chosen_model AS chosenModel',
       col('canonical_model', 'canonicalModel'),
@@ -139,44 +141,34 @@ export type StatsReport = {
   readonly groups: ReadonlyArray<StatsGroup>;
 };
 
-function estimatedParentCostUsd(run: AnalyticsRunRow, parentAvgCosts: ReadonlyMap<string, number>): number | undefined {
+function estimatedParentCostUsd(
+  run: AnalyticsRunRow,
+  parentAvgCosts: Readonly<Record<string, number>>,
+): number | undefined {
   if (run.costUsd !== null && run.costRatio !== null && run.costRatio > 0 && run.costRatio <= 1) {
     return run.costUsd / run.costRatio;
   }
-  return parentAvgCosts.get(run.parentModel);
+  return parentAvgCosts[run.parentModel];
 }
 
 export function computeStats(runs: ReadonlyArray<AnalyticsRunRow>): StatsReport {
-  const parentRunsByModel = groupBy(
+  const parentRunsByModel = Arr.groupBy(
     runs.filter(
       (run): run is AnalyticsRunRow & { readonly costUsd: number } =>
         run.chosenTier === 'parent' && run.costUsd !== null,
     ),
     (run) => run.parentModel,
   );
-  const parentAvgCosts = new Map<string, number>();
-  for (const [parentModel, parentRuns] of Object.entries(parentRunsByModel)) {
-    parentAvgCosts.set(
-      parentModel,
-      meanBy(parentRuns, (run) => run.costUsd),
-    );
-  }
+  const parentAvgCosts = mapValues(parentRunsByModel, (parentRuns) => meanBy(parentRuns, (run) => run.costUsd));
 
-  const grouped = new Map<string, [AnalyticsRunRow, ...Array<AnalyticsRunRow>]>();
-  for (const run of runs) {
-    const key = `${run.chosenModel}\u0000${run.chosenTier}\u0000${run.agent ?? 'default'}`;
-    const existing = grouped.get(key);
-    if (existing) {
-      existing.push(run);
-    } else {
-      grouped.set(key, [run]);
-    }
-  }
-
-  const groups: Array<StatsGroup> = [...grouped.values()].map((entries) => {
+  const grouped = Arr.groupBy(
+    runs,
+    (run) => `${run.chosenModel}\u0000${run.chosenTier}\u0000${run.agent ?? 'default'}`,
+  );
+  const groups: Array<StatsGroup> = Object.values(grouped).map((entries) => {
     const [first] = entries;
     const outcomes = countBy(entries, (entry) => entry.outcome);
-    const summary = summarizeOutcomes(entries.map((entry) => ({ outcome: entry.outcome, costUsd: entry.costUsd })));
+    const summary = summarizeOutcomes(entries);
     const bounds = wilsonBounds(summary.successWeight, summary.totalWeight);
 
     const ttfts = entries.flatMap((entry) => (entry.ttftMs !== null && entry.ttftMs >= 0 ? [entry.ttftMs] : []));
@@ -239,6 +231,7 @@ export function computeStats(runs: ReadonlyArray<AnalyticsRunRow>): StatsReport 
 export type EvalReplayOptions = {
   readonly costWeight?: number | undefined;
   readonly minSamples?: number | undefined;
+  readonly maxHistory?: number | undefined;
 };
 
 export type EvalReport = {
@@ -256,18 +249,109 @@ export type EvalReport = {
   readonly costDeltaRatio: number;
 };
 
-function modelHistoryKey(run: AnalyticsRunRow): string {
-  const model = run.canonicalModel ?? run.chosenModel.toLowerCase();
-  return `${model}\u0000${run.agent ?? ''}`;
+type ReplayModelIdentity = {
+  readonly canonicalModel: string;
+  readonly qualifiedModel: string | null;
+  readonly canonicalResolved: number;
+};
+
+/** Mirrors live SQL matching in `findModelOutcomes` / `findParentOutcomes` across canonical, unresolved, and legacy rows. */
+function matchesReplayIdentity(past: AnalyticsRunRow, target: ReplayModelIdentity): boolean {
+  if (past.canonicalModel === target.canonicalModel) {
+    return true;
+  }
+  if (
+    target.qualifiedModel !== null &&
+    past.qualifiedModel !== null &&
+    past.qualifiedModel.toLowerCase() === target.qualifiedModel.toLowerCase() &&
+    (past.canonicalResolved === 0 || target.canonicalResolved === 0)
+  ) {
+    return true;
+  }
+  if (past.canonicalModel === null) {
+    const chosenLower = past.chosenModel.toLowerCase();
+    return (
+      chosenLower === target.canonicalModel.toLowerCase() ||
+      (target.qualifiedModel !== null && chosenLower === target.qualifiedModel.toLowerCase())
+    );
+  }
+  return false;
 }
 
-/** Replays settled runs chronologically through the Wilson + retry-adjusted utility policy. */
+function candidateIdentityOf(run: AnalyticsRunRow): ReplayModelIdentity {
+  const chosenLower = run.chosenModel.toLowerCase();
+  return {
+    canonicalModel: run.canonicalModel ?? chosenLower,
+    qualifiedModel: run.qualifiedModel ?? chosenLower,
+    canonicalResolved: run.canonicalResolved,
+  };
+}
+
+function parentIdentityOf(parentModel: string, canonicalByQualified: ReadonlyMap<string, string>): ReplayModelIdentity {
+  const qualifiedLower = parentModel.toLowerCase();
+  const canonical = canonicalByQualified.get(qualifiedLower);
+  if (canonical !== undefined) {
+    return { canonicalModel: canonical, qualifiedModel: qualifiedLower, canonicalResolved: 1 };
+  }
+  return { canonicalModel: qualifiedLower, qualifiedModel: qualifiedLower, canonicalResolved: 0 };
+}
+
+function recentMatchingRuns(
+  history: ReadonlyArray<AnalyticsRunRow>,
+  limit: number,
+  predicate: (past: AnalyticsRunRow) => boolean,
+): ReadonlyArray<AnalyticsRunRow> {
+  const matched: Array<AnalyticsRunRow> = [];
+  for (let i = history.length - 1; i >= 0 && matched.length < limit; i -= 1) {
+    const past = history[i];
+    if (past && predicate(past)) {
+      matched.push(past);
+    }
+  }
+  return matched;
+}
+
+function insertChronological(list: Array<AnalyticsRunRow>, run: AnalyticsRunRow): void {
+  const index = list.findIndex(
+    (existing) => run.createdAt < existing.createdAt || (run.createdAt === existing.createdAt && run.id < existing.id),
+  );
+  if (index === -1) {
+    list.push(run);
+    return;
+  }
+  list.splice(index, 0, run);
+}
+
+/** Replays settled runs chronologically through the Wilson + retry-adjusted utility policy without future leakage. */
 export function replayUtilityEval(runs: ReadonlyArray<AnalyticsRunRow>, options: EvalReplayOptions = {}): EvalReport {
   const costWeight = options.costWeight ?? DEFAULT_COST_WEIGHT;
   const minSamples = options.minSamples ?? DEFAULT_AGGREGATE_MIN_SAMPLES;
+  const maxHistory = options.maxHistory ?? DEFAULT_ESCALATION_CONFIG.maxCandidates;
 
-  const modelHistory = new Map<string, Array<OutcomeSample>>();
-  const parentHistory = new Map<string, Array<OutcomeSample>>();
+  const ordered = orderBy(
+    runs.filter((run) => isEvaluatedOutcome(run.outcome)),
+    ['createdAt', 'id'],
+    ['asc', 'asc'],
+  );
+
+  const settledCandidates: Array<AnalyticsRunRow> = [];
+  const settledParents: Array<AnalyticsRunRow> = [];
+  const parentCanonicalByQualified = new Map<string, string>();
+  let pending: Array<{ readonly settledAt: number; readonly run: AnalyticsRunRow }> = [];
+
+  const commitRun = (settled: AnalyticsRunRow) => {
+    if (settled.chosenTier === 'parent') {
+      insertChronological(settledParents, settled);
+      if (settled.canonicalResolved === 1 && settled.canonicalModel !== null) {
+        parentCanonicalByQualified.set(settled.chosenModel.toLowerCase(), settled.canonicalModel);
+        if (settled.qualifiedModel !== null) {
+          parentCanonicalByQualified.set(settled.qualifiedModel.toLowerCase(), settled.canonicalModel);
+        }
+      }
+      return;
+    }
+    insertChronological(settledCandidates, settled);
+  };
 
   let evaluatedDowngradedRuns = 0;
   let kept = 0;
@@ -279,27 +363,34 @@ export function replayUtilityEval(runs: ReadonlyArray<AnalyticsRunRow>, options:
   let actualCostUnits = 0;
   let projectedCostUnits = 0;
 
-  for (const run of runs) {
-    if (!isEvaluatedOutcome(run.outcome)) {
-      continue;
+  for (const run of ordered) {
+    // Only outcomes settled at or before this run started were observable when the routing decision was made.
+    const [ready, stillPending] = partition(pending, (item) => item.settledAt <= run.createdAt);
+    if (ready.length > 0) {
+      for (const item of ready) {
+        commitRun(item.run);
+      }
+      pending = stillPending;
     }
 
-    const sample: OutcomeSample = { outcome: run.outcome, costUsd: run.costUsd };
-    const parentSamples = parentHistory.get(run.parentModel) ?? [];
-
+    const settledAt = run.createdAt + Math.max(0, run.durationMs ?? 0);
     if (run.chosenTier === 'parent') {
-      parentSamples.push(sample);
-      parentHistory.set(run.parentModel, parentSamples);
+      pending.push({ settledAt, run });
       continue;
     }
 
-    const key = modelHistoryKey(run);
-    const pastSamples = modelHistory.get(key) ?? [];
-    const parentBaseline =
-      parentSamples.length > 0
-        ? estimateParentBaseline(parentSamples, minSamples)
-        : { successProb: DEFAULT_PARENT_SUCCESS_PRIOR, avgCostUsd: undefined };
+    const candidateIdentity = candidateIdentityOf(run);
+    const parentIdentity = parentIdentityOf(run.parentModel, parentCanonicalByQualified);
+    const pastSamples = recentMatchingRuns(
+      settledCandidates,
+      maxHistory,
+      (past) => past.agent === run.agent && matchesReplayIdentity(past, candidateIdentity),
+    );
+    const parentSamples = recentMatchingRuns(settledParents, maxHistory, (past) =>
+      matchesReplayIdentity(past, parentIdentity),
+    );
 
+    const parentBaseline = estimateParentBaseline(parentSamples, minSamples);
     const summary = summarizeOutcomes(pastSamples);
     const ratio = effectiveCostRatio(summary.avgCostUsd, parentBaseline.avgCostUsd, run.costRatio ?? undefined);
     const decision = evaluateCandidateUtility({
@@ -311,7 +402,11 @@ export function replayUtilityEval(runs: ReadonlyArray<AnalyticsRunRow>, options:
     });
 
     const failed = isFailureOutcome(run.outcome);
-    const runCost = run.costRatio ?? ratio;
+    const runCost = effectiveCostRatio(
+      run.costUsd ?? summary.avgCostUsd,
+      parentBaseline.avgCostUsd,
+      run.costRatio ?? undefined,
+    );
     const retryCost = failed ? runCost + 1 : runCost;
 
     evaluatedDowngradedRuns += 1;
@@ -337,8 +432,7 @@ export function replayUtilityEval(runs: ReadonlyArray<AnalyticsRunRow>, options:
       projectedCostUnits += retryCost;
     }
 
-    pastSamples.push(sample);
-    modelHistory.set(key, pastSamples);
+    pending.push({ settledAt, run });
   }
 
   const actualFailureRate = evaluatedDowngradedRuns > 0 ? actualFailures / evaluatedDowngradedRuns : 0;
@@ -374,7 +468,7 @@ export function formatStatsReport(report: StatsReport): string {
     `Subagent Router Stats (${report.totalRuns} runs, ${report.evaluatedRuns} evaluated)`,
     `Total cost: $${report.totalCostUsd.toFixed(4)} | Estimated savings vs parent: $${report.estimatedSavingsUsd.toFixed(4)}`,
     '',
-    'Model | Tier | Agent | Runs | Success (Wilson 90% CI) | Failures (T/RW/RT/E/I/PE) | Med TTFT | Cache Hit | Cost',
+    'Model | Tier | Agent | Runs | Success (Wilson 80% CI) | Failures (T/RW/RT/E/I/PE) | Med TTFT | Cache Hit | Cost',
     '--- | --- | --- | --- | --- | --- | --- | --- | ---',
     ...report.groups.map((group) => {
       const ci = `${pct(group.successRate)} [${pct(group.wilsonLower)}, ${pct(group.wilsonUpper)}]`;

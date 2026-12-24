@@ -689,6 +689,30 @@ describe('resolveFast', () => {
     ]);
     // Fable 5.1 costs more than the parent, so it is excluded on price rather than superseded.
     expect(decision.details).toEqual({ superseded: 2 });
+
+    // Mid-cost automatic candidates (all above 0.15 ratio) still assign lookup to the cheapest rung when >=2 cross-model rungs exist.
+    const midCostEnabled = [
+      enabledModel('acme', 'nova-5-grand', baseSchedule(10, 100), { family: 'nova-grand' }),
+      enabledModel('acme', 'nova-5-fast', baseSchedule(2, 20), { family: 'nova-fast' }),
+      enabledModel('acme', 'nova-5-mid', baseSchedule(3.5, 35), { family: 'nova-mid' }),
+      enabledModel('acme', 'nova-5-strong', baseSchedule(6, 60), { family: 'nova-strong' }),
+    ];
+    const midCostCatalog = syntheticCatalog([
+      { canonicalID: 'acme/nova-5-grand', family: 'nova-grand', cost: { input: 10, output: 100 } },
+      { canonicalID: 'acme/nova-5-fast', family: 'nova-fast', cost: { input: 2, output: 20 } },
+      { canonicalID: 'acme/nova-5-mid', family: 'nova-mid', cost: { input: 3.5, output: 35 } },
+      { canonicalID: 'acme/nova-5-strong', family: 'nova-strong', cost: { input: 6, output: 60 } },
+    ]);
+    const midCostDecision = resolveFastDecision(
+      { providerID: 'acme', modelID: 'nova-5-grand', variant: 'high' },
+      midCostEnabled,
+      { modelsDev: midCostCatalog },
+    );
+    expect(midCostDecision.ladder.map((rung) => [rung.ref.modelID, rung.tier])).toEqual([
+      ['nova-5-fast', 'lookup'],
+      ['nova-5-strong', 'bounded'],
+      ['nova-5-grand', 'focused'],
+    ]);
   });
 
   test('does not restore superseded or capability-rejected models through legacy fallback', () => {

@@ -26,24 +26,41 @@ Options:
   --json                    Print JSON output
   --help                    Show this help`;
 
-function parsePositiveNumber(raw: string | undefined, name: string): number | undefined {
+function parseFiniteFlag(raw: string | undefined, name: string): number | undefined {
   if (raw === undefined) {
     return undefined;
   }
-  const value = Number(raw);
-  if (!Number.isFinite(value) || value <= 0) {
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) {
+    throw new Error(`Expected --${name} to be a valid number.`);
+  }
+  const value = Number(trimmed);
+  if (!Number.isFinite(value)) {
+    throw new Error(`Expected --${name} to be a finite number.`);
+  }
+  return value;
+}
+
+function parsePositiveNumber(raw: string | undefined, name: string): number | undefined {
+  const value = parseFiniteFlag(raw, name);
+  if (value !== undefined && value <= 0) {
     throw new Error(`Expected --${name} to be a positive number.`);
   }
   return value;
 }
 
-function parseNonNegativeNumber(raw: string | undefined, name: string): number | undefined {
-  if (raw === undefined) {
-    return undefined;
+function parsePositiveInteger(raw: string | undefined, name: string): number | undefined {
+  const value = parseFiniteFlag(raw, name);
+  if (value !== undefined && (!Number.isInteger(value) || value < 1)) {
+    throw new Error(`Expected --${name} to be a positive integer.`);
   }
-  const value = Number(raw);
-  if (!Number.isFinite(value) || value < 0) {
-    throw new Error(`Expected --${name} to be a non-negative number.`);
+  return value;
+}
+
+function parseCostWeight(raw: string | undefined): number | undefined {
+  const value = parseFiniteFlag(raw, 'lambda');
+  if (value !== undefined && (value < 0 || value > 2)) {
+    throw new Error('Expected --lambda to be a number between 0 and 2.');
   }
   return value;
 }
@@ -83,11 +100,8 @@ export function runTelemetryCli(argv: ReadonlyArray<string>): string {
     return values.json ? JSON.stringify(report, null, 2) : formatStatsReport(report);
   }
 
-  const costWeight = parseNonNegativeNumber(values.lambda, 'lambda');
-  const minSamples = parsePositiveNumber(values['min-samples'], 'min-samples');
-  const report = replayUtilityEval(runs, {
-    costWeight,
-    minSamples: minSamples === undefined ? undefined : Math.round(minSamples),
-  });
+  const costWeight = parseCostWeight(values.lambda);
+  const minSamples = parsePositiveInteger(values['min-samples'], 'min-samples');
+  const report = replayUtilityEval(runs, { costWeight, minSamples });
   return values.json ? JSON.stringify(report, null, 2) : formatEvalReport(report);
 }

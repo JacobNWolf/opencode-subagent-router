@@ -21,6 +21,7 @@ import { hashPrompt } from '../../src/telemetry/tracker';
 const sampleRow = (overrides: Partial<AnalyticsRunRow> = {}): AnalyticsRunRow => ({
   id: 'r1',
   createdAt: 10_000,
+  durationMs: 0,
   parentModel: 'anthropic/claude-opus#high',
   chosenModel: 'anthropic/claude-haiku#none',
   canonicalModel: 'anthropic/claude-haiku-5-5#none',
@@ -129,6 +130,119 @@ describe('telemetry analytics, offline eval replay, and CLI', () => {
     expect(text).toContain('1 avoided failures, 1 false positives');
   });
 
+  test('replay respects settlement times, canonical/legacy identity parity, history caps, and observed costs', () => {
+    // 1. Temporal settlement ordering (including out-of-order settlement): 5 failing runs start at t=0 and finish at t=60_000;
+    //    6th starts at t=100 (finishes at t=150), 7th starts at t=200 (sees only 6th -> kept), 8th starts at t=60_005 (escalates!).
+    const temporalRuns: ReadonlyArray<AnalyticsRunRow> = [
+      ...Array.from({ length: 5 }, (_, i) =>
+        sampleRow({ id: `slow_${i}`, createdAt: i, durationMs: 60_000, outcome: 'error' }),
+      ),
+      sampleRow({ id: 'mid_overlap', createdAt: 100, durationMs: 50, outcome: 'ok' }),
+      sampleRow({ id: 'mid_after_ok', createdAt: 200, durationMs: 50, outcome: 'ok' }),
+      sampleRow({ id: 'after_settle', createdAt: 60_005, durationMs: 50, outcome: 'error' }),
+    ];
+    const temporalReport = replayUtilityEval(temporalRuns, { minSamples: 5 });
+    expect(temporalReport.kept).toBe(7);
+    expect(temporalReport.steppedUp).toBe(1);
+    expect(temporalReport.avoidedFailures).toBe(1);
+
+    // 2. Identity parity (legacy + unresolved + canonical aliases, ignoring unrelated models) and history cap (maxHistory):
+    const identityRuns: ReadonlyArray<AnalyticsRunRow> = [
+      // Parent canonical alias: resolved parent under prov-a/p shares canonical lab/p
+      sampleRow({
+        id: 'pa_1',
+        createdAt: 100,
+        chosenTier: 'parent',
+        parentModel: 'prov-a/p',
+        chosenModel: 'prov-a/p',
+        canonicalModel: 'lab/p',
+        qualifiedModel: 'prov-a/p',
+        canonicalResolved: 1,
+        costUsd: 1,
+        costRatio: 1,
+        outcome: 'ok',
+      }),
+      // Unrelated model in history must not match prov/c
+      sampleRow({
+        id: 'other_1',
+        createdAt: 150,
+        parentModel: 'prov-a/p',
+        chosenModel: 'other/m',
+        canonicalModel: 'other/m',
+        qualifiedModel: 'other/m',
+        canonicalResolved: 1,
+        outcome: 'ok',
+      }),
+      // 3 legacy rows + 2 unresolved rows on prov/c fail, followed by resolved lab/c with qualified prov/c -> escalates!
+      ...Array.from({ length: 3 }, (_, i) =>
+        sampleRow({
+          id: `leg_${i}`,
+          createdAt: 200 + i,
+          parentModel: 'prov-a/p',
+          chosenModel: 'prov/c',
+          canonicalModel: null,
+          qualifiedModel: null,
+          canonicalResolved: 0,
+          outcome: 'error',
+        }),
+      ),
+      ...Array.from({ length: 2 }, (_, i) =>
+        sampleRow({
+          id: `unres_${i}`,
+          createdAt: 300 + i,
+          parentModel: 'prov-a/p',
+          chosenModel: 'prov/c',
+          canonicalModel: 'prov/c',
+          qualifiedModel: 'prov/c',
+          canonicalResolved: 0,
+          outcome: 'error',
+        }),
+      ),
+      sampleRow({
+        id: 'resolved_next',
+        createdAt: 400,
+        parentModel: 'prov-a/p',
+        chosenModel: 'prov/c',
+        canonicalModel: 'lab/c',
+        qualifiedModel: 'prov/c',
+        canonicalResolved: 1,
+        outcome: 'error',
+      }),
+    ];
+    const idReport = replayUtilityEval(identityRuns, { minSamples: 5 });
+    expect(idReport.steppedUp).toBe(1);
+
+    // History cap: 10 old failures followed by 10 recent successes with maxHistory=10 recovers once old failures age out!
+    const capRuns: ReadonlyArray<AnalyticsRunRow> = [
+      ...Array.from({ length: 10 }, (_, i) => sampleRow({ id: `old_f_${i}`, createdAt: 1000 + i, outcome: 'error' })),
+      ...Array.from({ length: 10 }, (_, i) => sampleRow({ id: `new_ok_${i}`, createdAt: 2000 + i, outcome: 'ok' })),
+      sampleRow({ id: 'after_window', createdAt: 3000, outcome: 'ok' }),
+    ];
+    const capReport = replayUtilityEval(capRuns, { minSamples: 5, maxHistory: 10 });
+    const uncappedReport = replayUtilityEval(capRuns, { minSamples: 5, maxHistory: 100 });
+    expect(capReport.steppedUp).toBe(11);
+    expect(capReport.steppedUp).toBeLessThan(uncappedReport.steppedUp);
+
+    // 3. Observed cost accounting matches utility decision (candidate $2 vs parent $1 overrides static ratio 0.1).
+    const costRuns: ReadonlyArray<AnalyticsRunRow> = [
+      sampleRow({
+        id: 'cost_p',
+        createdAt: 10,
+        chosenTier: 'parent',
+        chosenModel: 'anthropic/claude-opus#high',
+        costUsd: 1,
+        costRatio: 1,
+      }),
+      ...Array.from({ length: 6 }, (_, i) =>
+        sampleRow({ id: `cost_c_${i}`, createdAt: 100 + i, costUsd: 2, costRatio: 0.1, outcome: 'ok' }),
+      ),
+    ];
+    const costReport = replayUtilityEval(costRuns, { minSamples: 5 });
+    expect(costReport.actualCostUnits).toBe(12);
+    expect(costReport.steppedUp).toBe(1);
+    expect(costReport.projectedCostUnits).toBe(11);
+  });
+
   test('reads current and legacy SQLite DBs read-only and executes stats/eval CLI subcommands', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'subagent-router-cli-'));
     const dbPath = join(dir, 'runs.db');
@@ -212,8 +326,14 @@ describe('telemetry analytics, offline eval replay, and CLI', () => {
       }
       expect(() => runTelemetryCli(['stats', '--db', join(dir, 'missing.db')])).toThrow('not found');
       expect(() => runTelemetryCli(['stats', '--db', dbPath, '--days', '0'])).toThrow('--days');
+      expect(() => runTelemetryCli(['stats', '--db', dbPath, '--days='])).toThrow('--days');
+      expect(() => runTelemetryCli(['stats', '--db', dbPath, '--days=abc'])).toThrow('--days');
       expect(() => runTelemetryCli(['eval', '--db', dbPath, '--lambda=-1'])).toThrow('--lambda');
+      expect(() => runTelemetryCli(['eval', '--db', dbPath, '--lambda=3'])).toThrow('--lambda');
+      expect(() => runTelemetryCli(['eval', '--db', dbPath, '--lambda='])).toThrow('--lambda');
       expect(() => runTelemetryCli(['eval', '--db', dbPath, '--min-samples', '0'])).toThrow('--min-samples');
+      expect(() => runTelemetryCli(['eval', '--db', dbPath, '--min-samples=0.4'])).toThrow('--min-samples');
+      expect(() => runTelemetryCli(['eval', '--db', dbPath, '--min-samples=1.5'])).toThrow('--min-samples');
 
       const statsText = runTelemetryCli(['stats', '--db', dbPath, '--days', '7']);
       expect(statsText).toContain('Subagent Router Stats (4 runs, 4 evaluated)');
