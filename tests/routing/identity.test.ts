@@ -354,20 +354,29 @@ describe('preservesCapabilities', () => {
     ).toBeFalse();
   });
 
-  test('accepts a smaller context down to a 200k floor', () => {
-    const wide = enabled('acme', 'wide', { capabilities: capabilities(), limits: limits({ context: 628_000 }) });
-    const at = (context: number) =>
+  test('accepts a smaller context down to a 200k floor and smaller output down to a 32k floor', () => {
+    const wide = enabled('acme', 'wide', {
+      capabilities: capabilities(),
+      limits: limits({ context: 628_000, output: 128_000 }),
+    });
+    const atContext = (context: number) =>
       preservesCapabilities(
         wide,
-        enabled('acme', 'small', { capabilities: capabilities(), limits: limits({ context }) }),
+        enabled('acme', 'small', { capabilities: capabilities(), limits: limits({ context, output: 64_000 }) }),
+      );
+    const atOutput = (output: number) =>
+      preservesCapabilities(
+        wide,
+        enabled('acme', 'small', { capabilities: capabilities(), limits: limits({ context: 200_000, output }) }),
       );
 
-    expect([400_000, 200_000, 199_999].map(at)).toEqual([true, true, false]);
+    expect([400_000, 200_000, 199_999].map(atContext)).toEqual([true, true, false]);
+    expect([128_000, 64_000, 32_768, 32_767].map(atOutput)).toEqual([true, true, true, false]);
   });
 
-  test('rejects a missing parent image modality under the strict policy', () => {
+  test('preserves text, image, and pdf input modalities while allowing audio/video-only parent extras to drop', () => {
     const imageParent = enabled('acme', 'vision', {
-      capabilities: capabilities({ input: new Set(['text', 'image']) }),
+      capabilities: capabilities({ input: new Set(['text', 'image', 'pdf']) }),
       limits: limits(),
     });
     expect(
@@ -376,6 +385,29 @@ describe('preservesCapabilities', () => {
         enabled('acme', 'text-only', { capabilities: capabilities(), limits: limits() }),
       ),
     ).toBeFalse();
+    expect(
+      preservesCapabilities(
+        imageParent,
+        enabled('acme', 'no-pdf', {
+          capabilities: capabilities({ input: new Set(['text', 'image']) }),
+          limits: limits(),
+        }),
+      ),
+    ).toBeFalse();
+
+    const multimodalParent = enabled('openai', 'gpt-6.3-astra', {
+      capabilities: capabilities({ input: new Set(['text', 'image', 'pdf', 'audio', 'video']) }),
+      limits: limits({ context: 400_000, output: 128_000 }),
+    });
+    expect(
+      preservesCapabilities(
+        multimodalParent,
+        enabled('openai', 'gpt-6-luna', {
+          capabilities: capabilities({ input: new Set(['text', 'image', 'pdf']) }),
+          limits: limits({ context: 400_000, output: 128_000 }),
+        }),
+      ),
+    ).toBeTrue();
   });
 
   test('does not require equal reasoning support', () => {

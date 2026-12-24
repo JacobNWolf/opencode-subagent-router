@@ -132,10 +132,10 @@ Cross-model selection stays on the same enabled OpenCode provider. The router in
 A candidate model must meet all of these requirements:
 
 - Input and output prices are no higher than the parent at every compared context tier, with at least one price strictly lower.
-- The model preserves the parent's tool-calling support, modalities, and output token limit.
-- The context window is at least `min(parent.context, 200_000)` tokens.
+- The model preserves the parent's tool-calling support, output modalities, and coding-relevant input modalities (`text`, `image`, `pdf`), allowing parent-only `audio`/`video` extras to drop.
+- The context window is at least `min(parent.context, 200_000)` tokens and the output limit is at least `min(parent.output, 32_768)` tokens.
 
-The router excludes service-tier variants (`-fast`, `-flex`, `-ultrafast`) and collapses same-price aliases into one candidate. Subscription or non-list prices fall back to Models.dev list prices. If identity or cost metadata is ambiguous, the router skips only the cross-model step.
+The router excludes service-tier variants (`-fast`, `-flex`, `-ultrafast`) and collapses same-price aliases into one candidate. Subscription or zero-priced providers fall back to upstream Models.dev list prices. If identity or cost metadata is ambiguous, the router skips only the cross-model step.
 
 The fallback evaluator runs only when the parent omits `model` and a fast target exists. Search, read-only research, mechanical edits, review, and bounded implementation can downgrade to a matching rung. Architecture, diagnosis, low-confidence results, and tasks that need deep reasoning stay on the parent model.
 

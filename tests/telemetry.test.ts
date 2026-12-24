@@ -11,6 +11,7 @@ import { defaultTelemetryDbPath, makeTelemetryLayer, makeTelemetryRepo } from '.
 import {
   applyChildEventInStore,
   bindChildSessionInStore,
+  ChildExecutionTerminal,
   classifyOutcome,
   emptyTrackerStore,
   forgetChildSessionInStore,
@@ -18,6 +19,7 @@ import {
   makeTelemetryTracker,
   noopTelemetryTracker,
   promptsOverlap,
+  recordChildEventInStore,
   settleRunInStore,
   startRunInStore,
   tokenizePrompt,
@@ -535,7 +537,9 @@ describe('telemetry tracker reducer', () => {
       childSession: 'ses_child',
       reason: 'inactivity',
     });
-    expect(interrupted.childCounters.get('ses_child')?.interruptReason).toBe('inactivity');
+    expect(interrupted.childCounters.get('ses_child')?.terminal).toEqual(
+      ChildExecutionTerminal.Interrupted({ reason: 'inactivity', endedAt: 0 }),
+    );
 
     const forgotten = forgetChildSessionInStore(interrupted, 'ses_child');
     expect(forgotten.childCounters.has('ses_child')).toBe(false);
@@ -916,5 +920,208 @@ describe('plugin telemetry integration', () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  test('defers settlement for async background subagents until child execution finishes', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'subagent-router-async-'));
+    const dbPath = join(dir, 'runs.db');
+    const eventQueue = Effect.runSync(Queue.unbounded<unknown>());
+    const offer = (event: unknown) => Effect.runPromise(Queue.offer(eventQueue, event));
+
+    try {
+      const fixture = await setupPlugin({
+        models: [opus, sonnet],
+        events: Stream.fromQueue(eventQueue),
+        options: { telemetry: true, telemetryPath: dbPath },
+      });
+
+      // 1. Async subagent launches and returns status="running" before child steps execute.
+      await fixture.run(
+        'subagent',
+        { agent: 'explore', prompt: 'search async telemetry handlers' },
+        'ses_root',
+        'call_async_thrash',
+      );
+      await offer({ type: 'session.created', data: { sessionID: 'ses_async_1', parentID: 'ses_root' } });
+      await fixture.after({
+        id: 'call_async_thrash',
+        tool: 'subagent',
+        sessionID: 'ses_root',
+        status: 'completed',
+        result: { metadata: { sessionID: 'ses_async_1', status: 'running' } },
+      });
+
+      // Child runs asynchronously AFTER execute.after has returned.
+      await offer({ type: 'session.step.ended', data: { sessionID: 'ses_async_1' } });
+      await offer({ type: 'session.step.ended', data: { sessionID: 'ses_async_1' } });
+      await offer({ type: 'session.tool.failed', data: { sessionID: 'ses_async_1' } });
+      await offer({ type: 'session.tool.failed', data: { sessionID: 'ses_async_1' } });
+      await offer({ type: 'session.tool.failed', data: { sessionID: 'ses_async_1' } });
+      await offer({ type: 'session.execution.succeeded', data: { sessionID: 'ses_async_1' } });
+      await Bun.sleep(15);
+
+      // 2. Async subagent fails after execute.after.
+      await fixture.run(
+        'subagent',
+        { agent: 'explore', prompt: 'inspect broken provider route' },
+        'ses_root',
+        'call_async_fail',
+      );
+      await fixture.after({
+        id: 'call_async_fail',
+        tool: 'subagent',
+        sessionID: 'ses_root',
+        status: 'completed',
+        result: { metadata: { sessionID: 'ses_async_2', status: 'running' } },
+      });
+      await offer({ type: 'session.step.ended', data: { sessionID: 'ses_async_2' } });
+      await offer({ type: 'session.execution.failed', data: { sessionID: 'ses_async_2' } });
+      await Bun.sleep(15);
+
+      // 3. Async subagent finishes fast (execution.succeeded arrives BEFORE execute.after).
+      await fixture.run(
+        'subagent',
+        { agent: 'explore', prompt: 'quick cached file lookup' },
+        'ses_root',
+        'call_async_race',
+      );
+      await offer({ type: 'session.created', data: { sessionID: 'ses_async_3', parentID: 'ses_root' } });
+      await offer({ type: 'session.step.ended', data: { sessionID: 'ses_async_3' } });
+      await offer({ type: 'session.execution.succeeded', data: { sessionID: 'ses_async_3' } });
+      await Bun.sleep(15);
+      await fixture.after({
+        id: 'call_async_race',
+        tool: 'subagent',
+        sessionID: 'ses_root',
+        status: 'completed',
+        result: { metadata: { sessionID: 'ses_async_3', status: 'running' } },
+      });
+
+      // 4. Async subagent interrupted after execute.after and re-asked within 120s.
+      await fixture.run(
+        'subagent',
+        { agent: 'explore', prompt: 'trace websocket reconnect loop' },
+        'ses_root',
+        'call_async_interrupt',
+      );
+      await fixture.after({
+        id: 'call_async_interrupt',
+        tool: 'subagent',
+        sessionID: 'ses_root',
+        status: 'completed',
+        result: { metadata: { sessionID: 'ses_async_4', status: 'running' } },
+      });
+      await offer({
+        type: 'session.execution.interrupted',
+        data: { sessionID: 'ses_async_4', reason: 'user' },
+      });
+      await Bun.sleep(15);
+      await fixture.run(
+        'subagent',
+        { agent: 'explore', prompt: 'trace websocket reconnect loop carefully' },
+        'ses_root',
+        'call_async_reask',
+      );
+
+      await fixture.close();
+
+      const rows = Object.fromEntries(readRuns(dbPath).map((row) => [row.id, row]));
+      expect(rows.call_async_thrash).toMatchObject({
+        child_session: 'ses_async_1',
+        status: 'completed',
+        child_steps: 2,
+        tool_errors: 3,
+        outcome: 'thrash',
+      });
+      expect(rows.call_async_fail).toMatchObject({
+        child_session: 'ses_async_2',
+        status: 'error',
+        child_steps: 1,
+        outcome: 'error',
+      });
+      expect(rows.call_async_race).toMatchObject({
+        child_session: 'ses_async_3',
+        status: 'completed',
+        child_steps: 1,
+        outcome: 'ok',
+      });
+      expect(rows.call_async_interrupt).toMatchObject({
+        child_session: 'ses_async_4',
+        status: 'interrupted',
+        parent_retried: 1,
+        outcome: 'interrupted',
+      });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('tracks concurrent async children independently and cleans up deleted async sessions', () => {
+    const [, s1] = startRunInStore(
+      emptyTrackerStore,
+      {
+        id: 'call_a',
+        parentSession: 'ses_root',
+        transport: 'native',
+        agent: 'explore',
+        parentModel: 'openai/gpt-6.3-astra#high',
+        chosenModel: 'openai/gpt-6-luna#low',
+        chosenTier: 'lookup',
+        decisionSource: 'parent',
+        prompt: 'first async task',
+      },
+      1000,
+    );
+    const [, s2] = startRunInStore(
+      s1,
+      {
+        id: 'call_b',
+        parentSession: 'ses_root',
+        transport: 'native',
+        agent: 'explore',
+        parentModel: 'openai/gpt-6.3-astra#high',
+        chosenModel: 'openai/gpt-6-luna#low',
+        chosenTier: 'lookup',
+        decisionSource: 'parent',
+        prompt: 'second async task',
+      },
+      1010,
+    );
+
+    const [afterA, s3] = settleRunInStore(
+      s2,
+      { id: 'call_a', status: 'completed', childSession: 'ses_a', childRunning: true },
+      1020,
+    );
+    expect(afterA).toBeUndefined();
+    const [afterB, s4] = settleRunInStore(
+      s3,
+      { id: 'call_b', status: 'completed', childSession: 'ses_b', childRunning: true },
+      1025,
+    );
+    expect(afterB).toBeUndefined();
+
+    const [, s5] = recordChildEventInStore(s4, { type: 'session.step.ended', childSession: 'ses_b' }, 1500);
+    const [settleB, s6] = recordChildEventInStore(
+      s5,
+      { type: 'session.execution.succeeded', childSession: 'ses_b' },
+      2510,
+    );
+    expect(settleB?._tag).toBe('Settle');
+    if (settleB?._tag === 'Settle') {
+      expect(settleB.settled).toMatchObject({
+        id: 'call_b',
+        childSession: 'ses_b',
+        durationMs: 1500,
+        childSteps: 1,
+        outcome: 'ok',
+      });
+    }
+    expect(s6.active.has('call_a')).toBeTrue();
+    expect(s6.active.has('call_b')).toBeFalse();
+
+    const s7 = forgetChildSessionInStore(s6, 'ses_a');
+    expect(s7.active.has('call_a')).toBeFalse();
+    expect(s7.childCounters.has('ses_a')).toBeFalse();
   });
 });

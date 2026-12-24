@@ -1164,7 +1164,7 @@ describe('resolveFast', () => {
         },
       ],
       reason: 'same_generation_cheaper',
-      details: { superseded: 1 },
+      details: { superseded: 2 },
     });
 
     const mediumDecision = resolveFastDecision(
@@ -1233,7 +1233,7 @@ describe('resolveFast', () => {
         },
       ],
       reason: 'same_generation_cheaper',
-      details: { superseded: 1 },
+      details: { superseded: 2 },
     });
   });
 
@@ -1291,5 +1291,134 @@ describe('resolveFast', () => {
         label: 'openai/gpt-6.1-terra',
       },
     ]);
+  });
+
+  test('resolves upstream lab list prices for subscription providers beyond claude-agent', () => {
+    const modelsDev = syntheticCatalog([
+      {
+        canonicalID: 'google/gemini-4-neon',
+        family: 'gemini',
+        cost: { input: 3, output: 15 },
+        releaseDate: '2026-11-18',
+      },
+      {
+        canonicalID: 'google/gemini-4-hydrogen',
+        family: 'gemini',
+        cost: { input: 1.5, output: 7.5 },
+        releaseDate: '2026-11-12',
+      },
+    ]);
+    for (const [id, name] of [
+      ['google/gemini-4-neon', 'Gemini 4 Neon'],
+      ['google/gemini-4-hydrogen', 'Gemini 4 Hydrogen'],
+    ] as const) {
+      modelsDev.models[id] = { ...modelsDev.models[id]!, name, limit: { context: 1_048_576 } };
+    }
+
+    const enabled = [
+      omit(
+        enabledModel('google-ai-plan', 'gemini-4-neon', baseSchedule(0, 0), {
+          name: 'Gemini 4 Neon',
+          family: 'gemini',
+          releaseDate: '2026-11-18',
+          limits: { context: 1_048_576, output: 65_536 },
+        }),
+        ['cost'],
+      ),
+      omit(
+        enabledModel('google-ai-plan', 'gemini-4-hydrogen', baseSchedule(0, 0), {
+          name: 'Gemini 4 Hydrogen',
+          family: 'gemini',
+          releaseDate: '2026-11-12',
+          limits: { context: 1_048_576, output: 65_536 },
+        }),
+        ['cost'],
+      ),
+    ];
+
+    expect(
+      resolveFastDecision({ providerID: 'google-ai-plan', modelID: 'gemini-4-neon', variant: 'high' }, enabled, {
+        modelsDev,
+      }),
+    ).toMatchObject({
+      reason: 'same_generation_cheaper',
+      rungs: [
+        { providerID: 'google-ai-plan', modelID: 'gemini-4-hydrogen', variant: 'low' },
+        { providerID: 'google-ai-plan', modelID: 'gemini-4-neon', variant: 'low' },
+      ],
+    });
+  });
+
+  test('preserves non-zero gateway prices when falling back to upstream lab metadata', () => {
+    const modelsDev = syntheticCatalog([
+      { canonicalID: 'acme/nebula-9-grand', family: 'nebula-grand', cost: { input: 12, output: 48 } },
+      { canonicalID: 'acme/nebula-9-small', family: 'nebula-small', cost: { input: 1, output: 4 } },
+    ]);
+    const enabled = [
+      enabledModel('custom-gateway', 'acme/nebula-9-grand', baseSchedule(10, 40), { family: 'nebula-grand' }),
+      // Custom gateway prices the small model higher than parent; must not be overridden by acme's cheaper list price.
+      enabledModel('custom-gateway', 'acme/nebula-9-small', baseSchedule(15, 60), { family: 'nebula-small' }),
+    ];
+
+    expect(
+      resolveFastDecision({ providerID: 'custom-gateway', modelID: 'acme/nebula-9-grand', variant: 'high' }, enabled, {
+        modelsDev,
+      }),
+    ).toMatchObject({
+      reason: 'same_model_low',
+      rungs: [{ providerID: 'custom-gateway', modelID: 'acme/nebula-9-grand', variant: 'low' }],
+      details: { crossModel: 'no_eligible_candidate' },
+    });
+  });
+
+  test('downgrades audio-capable flagships and 128k-output parents to compatible coding siblings', () => {
+    const modelsDev = syntheticCatalog([
+      { canonicalID: 'openai/gpt-6.3-astra', family: 'gpt-astra', cost: { input: 8, output: 40 } },
+      { canonicalID: 'openai/gpt-6.2-sol', family: 'gpt-sol', cost: { input: 2, output: 10 } },
+      { canonicalID: 'openai/gpt-6-luna', family: 'gpt-luna', cost: { input: 0.1, output: 0.5 } },
+      { canonicalID: 'anthropic/claude-opus-4-6', family: 'claude-opus', cost: { input: 5, output: 25 } },
+      { canonicalID: 'anthropic/claude-haiku-4-5', family: 'claude-haiku', cost: { input: 1, output: 5 } },
+    ]);
+
+    const openaiEnabled = [
+      enabledModel('openai', 'gpt-6.3-astra', baseSchedule(8, 40), {
+        family: 'gpt-astra',
+        capabilities: { ...capabilities, input: new Set(['text', 'image', 'pdf', 'audio'] as const) },
+        limits: { context: 400_000, output: 128_000 },
+      }),
+      enabledModel('openai', 'gpt-6.2-sol', baseSchedule(2, 10), {
+        family: 'gpt-sol',
+        capabilities: { ...capabilities, input: new Set(['text', 'image', 'pdf'] as const) },
+        limits: { context: 628_000, output: 128_000 },
+      }),
+      enabledModel('openai', 'gpt-6-luna', baseSchedule(0.1, 0.5), {
+        family: 'gpt-luna',
+        capabilities: { ...capabilities, input: new Set(['text', 'image', 'pdf'] as const) },
+        limits: { context: 400_000, output: 128_000 },
+      }),
+    ];
+
+    expect(
+      resolveFastDecision({ providerID: 'openai', modelID: 'gpt-6.3-astra', variant: 'high' }, openaiEnabled, {
+        modelsDev,
+      }).rungs.map((rung) => rung.modelID),
+    ).toEqual(['gpt-6-luna', 'gpt-6.2-sol', 'gpt-6.3-astra']);
+
+    const anthropicEnabled = [
+      enabledModel('anthropic', 'claude-opus-4-6', baseSchedule(5, 25), {
+        family: 'claude-opus',
+        limits: { context: 1_000_000, output: 128_000 },
+      }),
+      enabledModel('anthropic', 'claude-haiku-4-5', baseSchedule(1, 5), {
+        family: 'claude-haiku',
+        limits: { context: 200_000, output: 64_000 },
+      }),
+    ];
+
+    expect(
+      resolveFastDecision({ providerID: 'anthropic', modelID: 'claude-opus-4-6', variant: 'high' }, anthropicEnabled, {
+        modelsDev,
+      }).rungs.map((rung) => rung.modelID),
+    ).toEqual(['claude-haiku-4-5', 'claude-opus-4-6']);
   });
 });

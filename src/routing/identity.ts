@@ -1,4 +1,4 @@
-import type { Catalog, ModelMetadata } from '@opencode-ai/models';
+import type { Catalog, Modality, ModelMetadata } from '@opencode-ai/models';
 import { regex } from 'arkregex';
 import { Match } from 'effect';
 import { compact, uniq } from 'es-toolkit';
@@ -280,6 +280,17 @@ function isSubset<T>(required: ReadonlySet<T>, available: ReadonlySet<T>): boole
 }
 
 const MIN_SUBAGENT_CONTEXT = 200_000;
+const MIN_SUBAGENT_OUTPUT = 32_768;
+const SUBAGENT_INPUT_MODALITIES: ReadonlySet<Modality> = new Set(['text', 'image', 'pdf']);
+
+function preservesSubagentInput(required: ReadonlySet<Modality>, available: ReadonlySet<Modality>): boolean {
+  for (const item of required) {
+    if (SUBAGENT_INPUT_MODALITIES.has(item) && !available.has(item)) {
+      return false;
+    }
+  }
+  return true;
+}
 
 export function preservesCapabilities(parent: EnabledModel, candidate: EnabledModel): boolean {
   const parentCapabilities = parent.capabilities;
@@ -301,7 +312,7 @@ export function preservesCapabilities(parent: EnabledModel, candidate: EnabledMo
     return false;
   }
 
-  if (!isSubset(parentCapabilities.input, candidateCapabilities.input)) {
+  if (!preservesSubagentInput(parentCapabilities.input, candidateCapabilities.input)) {
     return false;
   }
   if (!isSubset(parentCapabilities.output, candidateCapabilities.output)) {
@@ -315,11 +326,11 @@ export function preservesCapabilities(parent: EnabledModel, candidate: EnabledMo
     return false;
   }
 
-  // A subagent starts with an empty context, so it needs working room rather than the parent's full window.
+  // A subagent starts with an empty context, so it needs working room rather than the parent's full window or max output.
   if (candidateLimits.context < Math.min(parentLimits.context, MIN_SUBAGENT_CONTEXT)) {
     return false;
   }
-  if (candidateLimits.output < parentLimits.output) {
+  if (candidateLimits.output < Math.min(parentLimits.output, MIN_SUBAGENT_OUTPUT)) {
     return false;
   }
 

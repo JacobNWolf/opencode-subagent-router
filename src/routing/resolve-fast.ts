@@ -3,13 +3,7 @@ import { regex } from 'arkregex';
 import { compact as compactArray, isEqual, minBy, sortBy, uniqBy, uniqWith } from 'es-toolkit';
 
 import { compact } from '../compact';
-import {
-  canonicalIdentityOf,
-  preservesCapabilities,
-  resolveCanonicalID,
-  sameGeneration,
-  upstreamProviderOf,
-} from './identity';
+import { canonicalIdentityOf, labOf, preservesCapabilities, resolveCanonicalID, sameGeneration } from './identity';
 import {
   cheapestChain,
   marketCost,
@@ -144,17 +138,13 @@ function uniqueSourceModel(enabled: EnabledModel, catalog: Catalog): ModelsDevMo
   return hits[0];
 }
 
-/** Harness providers have no Models.dev offering of their own; read the upstream lab's listing instead. */
-function upstreamSourceModel(
-  enabled: EnabledModel,
-  canonicalID: string | undefined,
-  catalog: Catalog,
-): ModelsDevModel | undefined {
-  const upstream = upstreamProviderOf(enabled.providerID);
-  if (!upstream || !canonicalID) {
+/** Harness and subscription providers have no Models.dev offering of their own; read the upstream lab's listing instead. */
+function upstreamSourceModel(canonicalID: string | undefined, catalog: Catalog): ModelsDevModel | undefined {
+  const lab = canonicalID ? labOf(canonicalID) : undefined;
+  if (!lab || !canonicalID) {
     return undefined;
   }
-  return catalog.providers[upstream]?.models[canonicalID.slice(upstream.length + 1)];
+  return catalog.providers[lab]?.models[canonicalID.slice(lab.length + 1)];
 }
 
 function listedCostAgrees(openCode: PriceSchedule, listed: PriceSchedule): boolean {
@@ -168,14 +158,30 @@ function listedCostAgrees(openCode: PriceSchedule, listed: PriceSchedule): boole
   );
 }
 
+function isZeroPriced(schedule: PriceSchedule): boolean {
+  return schedule.bands.every((band) => band.price.input === 0 && band.price.output === 0);
+}
+
 /** Prefer Models.dev list prices when OpenCode omits cost or reports subscription/non-list rates. */
-function actualCost(enabled: EnabledModel, source: ModelsDevModel | undefined): PriceSchedule | undefined {
+function actualCost(
+  enabled: EnabledModel,
+  providerSource: ModelsDevModel | undefined,
+  upstreamSource: ModelsDevModel | undefined,
+): PriceSchedule | undefined {
   const openCode = enabled.cost;
-  const listed = source ? priceScheduleOf(source.cost) : undefined;
-  if (openCode && listed && listedCostAgrees(openCode, listed)) {
-    return listed;
+  if (providerSource) {
+    const listed = priceScheduleOf(providerSource.cost);
+    if (openCode && listed && listedCostAgrees(openCode, listed)) {
+      return listed;
+    }
+    return listed ?? openCode;
   }
-  return listed ?? openCode;
+
+  const upstreamListed = upstreamSource ? priceScheduleOf(upstreamSource.cost) : undefined;
+  if (!openCode || isZeroPriced(openCode)) {
+    return upstreamListed ?? openCode;
+  }
+  return openCode;
 }
 
 function withActualCost(enabled: EnabledModel, cost: PriceSchedule | undefined): EnabledModel {
@@ -256,10 +262,12 @@ function buildProfiles(enabledModels: ReadonlyArray<EnabledModel>, catalog: Cata
 
   return enabledModels.map((enabled) => {
     const canonicalID = resolveCanonicalID(enabled, catalog);
-    const source = uniqueSourceModel(enabled, catalog) ?? upstreamSourceModel(enabled, canonicalID, catalog);
+    const providerSource = uniqueSourceModel(enabled, catalog);
+    const upstreamSource = providerSource ? undefined : upstreamSourceModel(canonicalID, catalog);
+    const source = providerSource ?? upstreamSource;
     const family = familyOf(enabled, source, canonicalID, catalog);
     const canonical = canonicalID ? canonicalIdentityOf(canonicalID, family) : undefined;
-    const cost = actualCost(enabled, source);
+    const cost = actualCost(enabled, providerSource, upstreamSource);
     const marketEstimate = canonical ? market.get(canonical.id) : undefined;
 
     return compact({
