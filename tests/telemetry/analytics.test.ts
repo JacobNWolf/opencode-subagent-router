@@ -247,7 +247,8 @@ describe('telemetry analytics, offline eval replay, and CLI', () => {
     expect(costReport.steppedUp).toBe(1);
     expect(costReport.projectedCostUnits).toBe(11);
 
-    // 4. Retroactive outcome transitions (rework/retried/abandoned->interrupted) only take effect at outcomeUpdatedAt, not earlier.
+    // 4. Retroactive outcome transitions (rework/retried/abandoned->interrupted) only take effect strictly AFTER outcomeUpdatedAt,
+    //    so the triggering retry run at t=500 does not see its own retry transition, while t=501 escalates.
     const retroRuns: ReadonlyArray<AnalyticsRunRow> = [
       ...Array.from({ length: 5 }, (_, i) =>
         sampleRow({
@@ -259,10 +260,11 @@ describe('telemetry analytics, offline eval replay, and CLI', () => {
         }),
       ),
       sampleRow({ id: 'retro_mid_kept', createdAt: 200, durationMs: 10, outcome: 'ok' }),
-      sampleRow({ id: 'retro_after_escalated', createdAt: 500, durationMs: 10, outcome: 'error' }),
+      sampleRow({ id: 'retro_same_ts_kept', createdAt: 500, durationMs: 10, outcome: 'ok' }),
+      sampleRow({ id: 'retro_after_escalated', createdAt: 501, durationMs: 10, outcome: 'error' }),
     ];
     const retroReport = replayUtilityEval(retroRuns, { minSamples: 5 });
-    expect(retroReport.kept).toBe(6);
+    expect(retroReport.kept).toBe(7);
     expect(retroReport.steppedUp).toBe(1);
     expect(retroReport.avoidedFailures).toBe(1);
 
@@ -333,6 +335,15 @@ describe('telemetry analytics, offline eval replay, and CLI', () => {
     expect(aliasReport.actualCostUnits).toBe(12);
     expect(aliasReport.steppedUp).toBe(1);
     expect(aliasReport.projectedCostUnits).toBe(11);
+
+    // 7. Pre-transition abandoned rows (future interrupted) do not consume maxHistory capacity.
+    const abandonedCapRuns: ReadonlyArray<AnalyticsRunRow> = [
+      ...Array.from({ length: 5 }, (_, i) => sampleRow({ id: `ab_f_${i}`, createdAt: 10 + i, outcome: 'error' })),
+      sampleRow({ id: 'ab_future_int', createdAt: 50, durationMs: 10, outcome: 'interrupted', outcomeUpdatedAt: 9999 }),
+      sampleRow({ id: 'ab_next', createdAt: 100, outcome: 'error' }),
+    ];
+    const abandonedCapReport = replayUtilityEval(abandonedCapRuns, { minSamples: 5, maxHistory: 5 });
+    expect(abandonedCapReport.steppedUp).toBe(2); // ab_future_int (at 50) + ab_next (at 100) both see all 5 failures!
   });
 
   test('reads current and legacy SQLite DBs read-only and executes stats/eval CLI subcommands', async () => {

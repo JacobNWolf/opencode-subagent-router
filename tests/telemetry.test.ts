@@ -531,6 +531,7 @@ describe('telemetry tracker reducer', () => {
         toolErrors: 1,
         parentRetried: 0,
         outcome: 'ok',
+        outcomeUpdatedAt: null,
         ...emptyStepMetrics,
       });
     }
@@ -2393,7 +2394,7 @@ describe('plugin telemetry integration', () => {
       { parentSession: 'ses_ts', files: ['src/ts.ts'], at: 120_009 },
       120_011,
     );
-    expect(lateProcessedWrites).toEqual([TelemetryWrite.MarkRework({ id: 'ts_lookup', updatedAt: 120_009 })]);
+    expect(lateProcessedWrites).toEqual([TelemetryWrite.MarkRework({ id: 'ts_lookup', updatedAt: 120_011 })]);
 
     // 6. Out-of-order finalization: lookup succeeds at t=3, bounded edits same file at t=4 and settles at t=5,
     //    then lookup's execute.after arrives at t=6 -> lookup settles directly as 'rework'!
@@ -2456,5 +2457,108 @@ describe('plugin telemetry integration', () => {
       6,
     );
     expect(oooLookupSettle?._tag === 'Settle' && oooLookupSettle.settled.outcome).toBe('rework');
+    expect(oooLookupSettle?._tag === 'Settle' && oooLookupSettle.settled.outcomeUpdatedAt).toBe(6);
+
+    // 7. Long-running higher-tier task retains qualifying edits while lower-tier runs remain active:
+    //    lookup succeeds at 10, bounded edits at 23 and finalizes at 120_024, then lookup finalizes at 120_025 -> 'rework'!
+    let longStore = emptyTrackerStore;
+    [, longStore] = startRunInStore(
+      longStore,
+      {
+        id: 'long_lookup',
+        parentSession: 'ses_long',
+        transport: 'native',
+        agent: 'explore',
+        parentModel: 'p',
+        chosenModel: 'l',
+        chosenTier: 'lookup',
+        decisionSource: 'parent',
+        prompt: 'first lookup edit',
+      },
+      0,
+    );
+    longStore = trackChildSessionInStore(longStore, { childSession: 'ses_long_l', parentSession: 'ses_long' });
+    longStore = bindChildSessionInStore(longStore, { id: 'long_lookup', childSession: 'ses_long_l' });
+    [, longStore] = recordChildEventInStore(
+      longStore,
+      { type: 'session.step.ended', childSession: 'ses_long_l', files: ['src/long.ts'], at: 8 },
+      8,
+    );
+    [, longStore] = recordChildEventInStore(
+      longStore,
+      { type: 'session.execution.succeeded', childSession: 'ses_long_l', at: 10 },
+      10,
+    );
+    // Also add an unbound pending lookup run + a same-tier bounded run to exercise retainRecentEdit filters.
+    [, longStore] = startRunInStore(
+      longStore,
+      {
+        id: 'long_pending',
+        parentSession: 'ses_long',
+        transport: 'native',
+        agent: 'explore',
+        parentModel: 'p',
+        chosenModel: 'l',
+        chosenTier: 'lookup',
+        decisionSource: 'parent',
+        prompt: 'unrelated pending run',
+      },
+      5,
+    );
+    [, longStore] = startRunInStore(
+      longStore,
+      {
+        id: 'long_bounded_peer',
+        parentSession: 'ses_long',
+        transport: 'native',
+        agent: 'general',
+        parentModel: 'p',
+        chosenModel: 'b',
+        chosenTier: 'bounded',
+        decisionSource: 'parent',
+        prompt: 'peer bounded run',
+      },
+      11,
+    );
+    [, longStore] = startRunInStore(
+      longStore,
+      {
+        id: 'long_bounded',
+        parentSession: 'ses_long',
+        transport: 'native',
+        agent: 'general',
+        parentModel: 'p',
+        chosenModel: 'b',
+        chosenTier: 'bounded',
+        decisionSource: 'parent',
+        prompt: 'long running bounded edit',
+      },
+      12,
+    );
+    longStore = trackChildSessionInStore(longStore, { childSession: 'ses_long_b', parentSession: 'ses_long' });
+    longStore = bindChildSessionInStore(longStore, { id: 'long_bounded', childSession: 'ses_long_b' });
+    [, longStore] = recordChildEventInStore(
+      longStore,
+      { type: 'session.step.ended', childSession: 'ses_long_b', files: ['src/long.ts'], at: 23 },
+      23,
+    );
+    [, longStore] = settleRunInStore(
+      longStore,
+      { id: 'long_bounded', status: 'completed', childSession: 'ses_long_b' },
+      120_024,
+    );
+    // Finalize pending run so only bound `long_lookup` keeps the edit alive, then finalize `long_lookup`.
+    [, longStore] = settleRunInStore(
+      longStore,
+      { id: 'long_pending', status: 'completed', childSession: undefined },
+      120_024,
+    );
+    const [[longLookupSettle]] = settleRunInStore(
+      longStore,
+      { id: 'long_lookup', status: 'completed', childSession: 'ses_long_l' },
+      120_025,
+    );
+    expect(longLookupSettle?._tag === 'Settle' && longLookupSettle.settled.outcome).toBe('rework');
+    expect(longLookupSettle?._tag === 'Settle' && longLookupSettle.settled.outcomeUpdatedAt).toBe(120_025);
   });
 });

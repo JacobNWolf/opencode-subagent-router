@@ -563,7 +563,7 @@ export function startRunInStore(
       active: nextActive,
       childCounters: store.childCounters,
       recent: nextRecent,
-      recentEdits: pruneRecentEdits(store.recentEdits, cutoff),
+      recentEdits: pruneRecentEdits(store.recentEdits, cutoff, nextActive, store.childCounters),
     },
   ];
 }
@@ -749,8 +749,38 @@ function retainRecentEntry(
   );
 }
 
-function pruneRecentEdits(edits: ReadonlyArray<RecentFileEdit>, cutoff: number): ReadonlyArray<RecentFileEdit> {
-  return edits.filter((edit) => edit.editedAt >= cutoff);
+function retainRecentEdit(
+  edit: RecentFileEdit,
+  cutoff: number,
+  active: ReadonlyMap<string, RunState>,
+  childCounters: ReadonlyMap<string, ChildSessionCounters>,
+): boolean {
+  if (edit.editedAt >= cutoff) {
+    return true;
+  }
+  return Iterable.some(active.values(), (run) => {
+    if (
+      run.parentSession !== edit.parentSession ||
+      run.chosenTier === 'parent' ||
+      (edit.tierLevel !== undefined && edit.tierLevel <= TIER_LEVEL[run.chosenTier])
+    ) {
+      return false;
+    }
+    if (run.phase === 'pending') {
+      return run.startedAt <= edit.editedAt;
+    }
+    const counters = childCounters.get(run.childSession);
+    return counters !== undefined && counters.filesTouched.includes(edit.file);
+  });
+}
+
+function pruneRecentEdits(
+  edits: ReadonlyArray<RecentFileEdit>,
+  cutoff: number,
+  active: ReadonlyMap<string, RunState>,
+  childCounters: ReadonlyMap<string, ChildSessionCounters>,
+): ReadonlyArray<RecentFileEdit> {
+  return edits.filter((edit) => retainRecentEdit(edit, cutoff, active, childCounters));
 }
 
 function wasReworkedByRecentEdits(
@@ -826,6 +856,7 @@ export function recordParentStepFilesInStore(
     return [[], store];
   }
   const editedAt = input.at ?? now;
+  const updatedAt = Math.max(editedAt, now);
   const fileEdits = new Map<string, ReadonlyArray<number>>(files.map((file) => [file, [editedAt]]));
   const [writes, nextRecent] = collectReworkWrites(
     store.recent,
@@ -833,10 +864,10 @@ export function recordParentStepFilesInStore(
     fileEdits,
     editedAt,
     store.childCounters,
-    editedAt,
+    updatedAt,
   );
   const nextRecentEdits = [
-    ...pruneRecentEdits(store.recentEdits, editedAt - RETRY_WINDOW_MS),
+    ...pruneRecentEdits(store.recentEdits, editedAt - RETRY_WINDOW_MS, store.active, store.childCounters),
     ...files.map((file) => ({
       parentSession: input.parentSession,
       tierLevel: undefined,
@@ -871,7 +902,7 @@ function finalizeRun(
     parentRetried: false,
   });
   const tierLevel = TIER_LEVEL[current.chosenTier];
-  const outcome: Outcome =
+  const reworkedRetroactively =
     baseOutcome === 'ok' &&
     current.chosenTier !== 'parent' &&
     wasReworkedByRecentEdits(
@@ -880,9 +911,8 @@ function finalizeRun(
       tierLevel,
       counters.filesTouched,
       resolved.endedAt,
-    )
-      ? 'rework'
-      : baseOutcome;
+    );
+  const outcome: Outcome = reworkedRetroactively ? 'rework' : baseOutcome;
 
   const nextActive = new Map(store.active);
   nextActive.delete(current.id);
@@ -926,7 +956,12 @@ function finalizeRun(
           })),
         )
       : [];
-  const nextRecentEdits = pruneRecentEdits([...store.recentEdits, ...newEdits], resolved.endedAt - RETRY_WINDOW_MS);
+  const nextRecentEdits = pruneRecentEdits(
+    [...store.recentEdits, ...newEdits],
+    resolved.endedAt - RETRY_WINDOW_MS,
+    nextActive,
+    prunedCounters,
+  );
 
   const write = TelemetryWrite.Settle({
     settled: {
@@ -938,6 +973,7 @@ function finalizeRun(
       toolErrors,
       parentRetried: 0,
       outcome,
+      outcomeUpdatedAt: reworkedRetroactively ? Math.trunc(Math.max(resolved.endedAt, now)) : null,
       inputTokens: counters.hasTokenUsage ? Math.round(counters.inputTokens) : null,
       outputTokens: counters.hasTokenUsage ? Math.round(counters.outputTokens) : null,
       reasoningTokens: counters.hasTokenUsage ? Math.round(counters.reasoningTokens) : null,

@@ -417,7 +417,7 @@ export function replayUtilityEval(runs: ReadonlyArray<AnalyticsRunRow>, options:
 
     const [readyTransitions, stillPendingTransitions] = partition(
       pendingTransitions,
-      (transition) => transition.at <= run.createdAt,
+      (transition) => transition.at < run.createdAt,
     );
     if (readyTransitions.length > 0) {
       for (const transition of readyTransitions) {
@@ -438,10 +438,13 @@ export function replayUtilityEval(runs: ReadonlyArray<AnalyticsRunRow>, options:
     const pastSamples = recentMatchingRuns(
       settledRuns,
       maxHistory,
-      (past) => past.agent === run.agent && matchesReplayIdentity(past, candidateIdentity),
+      (past) =>
+        isEvaluatedOutcome(past.outcome) && past.agent === run.agent && matchesReplayIdentity(past, candidateIdentity),
     );
-    const parentSamples = recentMatchingRuns(settledParents, maxHistory, (past) =>
-      matchesReplayIdentity(past, parentIdentity),
+    const parentSamples = recentMatchingRuns(
+      settledParents,
+      maxHistory,
+      (past) => isEvaluatedOutcome(past.outcome) && matchesReplayIdentity(past, parentIdentity),
     );
 
     const parentBaseline = estimateParentBaseline(parentSamples, minSamples);
