@@ -28,9 +28,10 @@ import type {
 
 export type { EnabledModel, LadderRung, ModelRef, ResolveContext, Route, RungTier } from './types';
 
-const EFFORT = ['none', 'low', 'medium', 'high', 'xhigh', 'max'] as const;
+const EFFORT = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'] as const;
 const EFFORT_RANK = new Map<string, number>(EFFORT.map((level, index) => [level, index]));
 const DEFAULT_EFFORT_RANK = EFFORT.indexOf('medium');
+const LOOKUP_EFFORT_PREFERENCE = ['none', 'minimal', 'low'] as const;
 const SERVICE_TIER_SUFFIX = regex('-(?:fast|flex|ultrafast)$');
 const LOOKUP_COST_RATIO_MAX = 0.15;
 
@@ -114,11 +115,16 @@ function withinParentPriceCeiling(parent: ModelRef, override: ModelRef, models: 
   );
 }
 
-function targetRef(enabled: EnabledModel): ModelRef {
-  if (enabled.variants.has('low')) {
-    return { providerID: enabled.providerID, modelID: enabled.modelID, variant: 'low' };
-  }
-  return { providerID: enabled.providerID, modelID: enabled.modelID };
+function targetRef(enabled: EnabledModel, tier: RungTier = 'bounded'): ModelRef {
+  const variant =
+    tier === 'lookup'
+      ? LOOKUP_EFFORT_PREFERENCE.find((level) => enabled.variants.has(level))
+      : enabled.variants.has('low')
+        ? 'low'
+        : undefined;
+  return variant === undefined
+    ? { providerID: enabled.providerID, modelID: enabled.modelID }
+    : { providerID: enabled.providerID, modelID: enabled.modelID, variant };
 }
 
 function uniqueSourceModel(enabled: EnabledModel, catalog: Catalog): ModelsDevModel | undefined {
@@ -352,7 +358,7 @@ type ResolvedProfile = ModelProfile & {
 };
 
 type CrossModelResolution = {
-  readonly rungs: ReadonlyArray<ModelRef>;
+  readonly candidates: ReadonlyArray<EnabledModel>;
   readonly costModels?: ReadonlyArray<EnabledModel>;
   readonly legacyModels?: ReadonlyArray<EnabledModel>;
   readonly details?: ResolutionDetails;
@@ -490,7 +496,7 @@ function resolveCrossModel(
   const parent = profiles.find((profile) => sameSelectableModel(profile.enabled, parentRef));
   const unresolved = parentUnresolved(parent);
   if (unresolved || !parent || !isResolvedProfile(parent)) {
-    return { rungs: [], costModels, details: unresolved ?? { crossModel: 'parent_not_in_catalog' } };
+    return { candidates: [], costModels, details: unresolved ?? { crossModel: 'parent_not_in_catalog' } };
   }
 
   const eligible = profiles.filter(
@@ -520,7 +526,7 @@ function resolveCrossModel(
     );
 
     return {
-      rungs: [],
+      candidates: [],
       costModels,
       legacyModels,
       details: { crossModel: candidates.length === 0 ? 'no_eligible_candidate' : 'no_unique_cheapest' },
@@ -529,9 +535,9 @@ function resolveCrossModel(
 
   const superseded = baseEligible.length - current.length;
   const dropped = candidates.length - chain.length;
-  const rungs = chain.map((candidate) => targetRef(candidate.enabled));
+  const selected = chain.map((candidate) => candidate.enabled);
   if (superseded === 0 && dropped === 0) {
-    return { rungs, costModels };
+    return { candidates: selected, costModels };
   }
 
   const details: ResolutionDetails =
@@ -541,7 +547,7 @@ function resolveCrossModel(
         ? { superseded }
         : { crossModel: 'incomparable_candidates', dropped };
 
-  return { rungs, costModels, details };
+  return { candidates: selected, costModels, details };
 }
 
 function resolveLowEffort(parent: ModelRef, enabledModels: ReadonlyArray<EnabledModel>): ModelRef | undefined {
@@ -551,15 +557,6 @@ function resolveLowEffort(parent: ModelRef, enabledModels: ReadonlyArray<Enabled
   }
 
   return { ...parent, variant: 'low' };
-}
-
-function appendLowEffortRung(
-  parent: ModelRef,
-  rungs: ReadonlyArray<ModelRef>,
-  enabledModels: ReadonlyArray<EnabledModel>,
-): ReadonlyArray<ModelRef> {
-  const lowEffort = resolveLowEffort(parent, enabledModels);
-  return lowEffort ? [...rungs, lowEffort] : rungs;
 }
 
 function legacyInputCost(model: EnabledModel): number {
@@ -603,7 +600,7 @@ function resolveLegacySibling(
   if (!cheap) {
     return undefined;
   }
-  return targetRef(cheap);
+  return targetRef(cheap, 'lookup');
 }
 
 function baseOutputCost(model: EnabledModel): number | undefined {
@@ -688,13 +685,20 @@ export function resolveFastDecision(
 
   const crossModel: CrossModelResolution = context.modelsDev
     ? resolveCrossModel(parent, enabledModels, context.modelsDev)
-    : { rungs: [], legacyModels: enabledModels, details: { crossModel: 'models_dev_unavailable' } };
+    : { candidates: [], legacyModels: enabledModels, details: { crossModel: 'models_dev_unavailable' } };
   const costModels = crossModel.costModels ?? enabledModels;
   const costRatios = buildCostRatios(parent, costModels);
   const details = crossModel.details === undefined ? {} : { details: crossModel.details };
 
-  if (crossModel.rungs.length > 0) {
-    const rungs = appendLowEffortRung(parent, crossModel.rungs, enabledModels);
+  if (crossModel.candidates.length > 0) {
+    const lowEffort = resolveLowEffort(parent, enabledModels);
+    const total = crossModel.candidates.length + (lowEffort ? 1 : 0);
+    const candidateRungs = crossModel.candidates.map((candidate, index) => {
+      const ratio = costRatios.get(`${candidate.providerID}/${candidate.modelID}`);
+      const tier = rungTierOf(false, ratio, index, total);
+      return targetRef(candidate, tier);
+    });
+    const rungs = lowEffort ? [...candidateRungs, lowEffort] : candidateRungs;
     return {
       rungs,
       ladder: labelLadder(parent, rungs, costRatios),

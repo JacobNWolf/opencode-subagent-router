@@ -46,7 +46,28 @@ type RunRow = {
   tool_errors: number;
   parent_retried: number;
   outcome: string | null;
+  input_tokens: number | null;
+  output_tokens: number | null;
+  reasoning_tokens: number | null;
+  cache_read_tokens: number | null;
+  cache_write_tokens: number | null;
+  cost_usd: number | null;
+  ttft_ms: number | null;
+  finish_reason: string | null;
+  files_touched: string | null;
 };
+
+const emptyStepMetrics = {
+  inputTokens: null,
+  outputTokens: null,
+  reasoningTokens: null,
+  cacheReadTokens: null,
+  cacheWriteTokens: null,
+  costUsd: null,
+  ttftMs: null,
+  finishReason: null,
+  filesTouched: null,
+} as const;
 
 type SubagentTaskInput = {
   agent: string;
@@ -109,6 +130,15 @@ describe('telemetry db', () => {
           toolErrors: 1,
           parentRetried: 0,
           outcome: 'ok',
+          inputTokens: 2100,
+          outputTokens: 90,
+          reasoningTokens: 15,
+          cacheReadTokens: 1800,
+          cacheWriteTokens: 200,
+          costUsd: 0.0042,
+          ttftMs: 140,
+          finishReason: 'stop',
+          filesTouched: '["src/index.ts"]',
         });
 
         yield* repo.markRetried({ id: 'run_1' });
@@ -138,11 +168,20 @@ describe('telemetry db', () => {
         tool_errors: 1,
         parent_retried: 1,
         outcome: 'retried',
+        input_tokens: 2100,
+        output_tokens: 90,
+        reasoning_tokens: 15,
+        cache_read_tokens: 1800,
+        cache_write_tokens: 200,
+        cost_usd: 0.0042,
+        ttft_ms: 140,
+        finish_reason: 'stop',
+        files_touched: '["src/index.ts"]',
       },
     ]);
   });
 
-  test('markRetried preserves failure and cancelled outcomes and confirms abandoned runs as interrupted', async () => {
+  test('markRetried preserves failure, provider_error, and cancelled outcomes and confirms abandoned runs as interrupted', async () => {
     const rows = await Effect.runPromise(
       Effect.gen(function* () {
         const repo = yield* makeTelemetryRepo;
@@ -150,6 +189,7 @@ describe('telemetry db', () => {
 
         for (const [id, status, outcome] of [
           ['run_err', 'error', 'error'],
+          ['run_provider_err', 'error', 'provider_error'],
           ['run_int', 'interrupted', 'interrupted'],
           ['run_thrash', 'completed', 'thrash'],
           ['run_ok', 'completed', 'ok'],
@@ -179,6 +219,7 @@ describe('telemetry db', () => {
             toolErrors: 0,
             parentRetried: 0,
             outcome,
+            ...emptyStepMetrics,
           });
           yield* repo.markRetried({ id });
         }
@@ -197,42 +238,65 @@ describe('telemetry db', () => {
       { id: 'run_err', parent_retried: 1, outcome: 'error' },
       { id: 'run_int', parent_retried: 1, outcome: 'interrupted' },
       { id: 'run_ok', parent_retried: 1, outcome: 'retried' },
+      { id: 'run_provider_err', parent_retried: 1, outcome: 'provider_error' },
       { id: 'run_thrash', parent_retried: 1, outcome: 'thrash' },
     ]);
   });
 
-  test('migration 0003 reclassifies unretried legacy interrupts as abandoned', async () => {
+  test('migrations 0003 and 0004 upgrade a pre-0003 database cleanly and reclassify unretried legacy interrupts', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'subagent-router-migrate-'));
     const dbPath = join(dir, 'runs.db');
     try {
-      await Effect.runPromise(Effect.void.pipe(Effect.provide(makeTelemetryLayer(dbPath))));
       const db = new Database(dbPath);
+      db.run(`CREATE TABLE effect_sql_migrations (
+        migration_id INTEGER PRIMARY KEY NOT NULL,
+        created_at DATETIME NOT NULL DEFAULT current_timestamp,
+        name VARCHAR(255) NOT NULL
+      )`);
+      db.run(`INSERT INTO effect_sql_migrations (migration_id, name) VALUES
+        (1, 'create_routing_runs'),
+        (2, 'create_prompt_vectors')`);
+      db.run(`CREATE TABLE routing_runs (
+        id TEXT PRIMARY KEY, created_at INTEGER NOT NULL, parent_session TEXT NOT NULL, child_session TEXT,
+        transport TEXT NOT NULL, agent TEXT, parent_model TEXT NOT NULL, chosen_model TEXT NOT NULL,
+        chosen_tier TEXT NOT NULL, decision_source TEXT NOT NULL, prompt_hash TEXT NOT NULL,
+        prompt_preview TEXT NOT NULL, prompt_chars INTEGER NOT NULL, status TEXT, duration_ms INTEGER,
+        child_steps INTEGER NOT NULL DEFAULT 0, tool_errors INTEGER NOT NULL DEFAULT 0,
+        parent_retried INTEGER NOT NULL DEFAULT 0, outcome TEXT
+      )`);
       db.run(`INSERT INTO routing_runs (
         id, created_at, parent_session, transport, parent_model, chosen_model, chosen_tier,
         decision_source, prompt_hash, prompt_preview, prompt_chars, status, parent_retried, outcome
       ) VALUES
         ('legacy_unretried', 1, 'ses', 'native', 'p', 'c', 'lookup', 'parent', 'h', 'x', 1, 'interrupted', 0, 'interrupted'),
         ('legacy_retried', 1, 'ses', 'native', 'p', 'c', 'lookup', 'parent', 'h', 'x', 1, 'interrupted', 1, 'interrupted')`);
-      db.run('DELETE FROM effect_sql_migrations WHERE migration_id = 3');
       db.close();
 
       await Effect.runPromise(Effect.void.pipe(Effect.provide(makeTelemetryLayer(dbPath))));
 
-      expect(readRuns(dbPath).map(({ id, outcome }) => ({ id, outcome }))).toEqual([
-        { id: 'legacy_retried', outcome: 'interrupted' },
-        { id: 'legacy_unretried', outcome: 'abandoned' },
+      expect(
+        readRuns(dbPath).map(({ id, outcome, input_tokens, files_touched }) => ({
+          id,
+          outcome,
+          input_tokens,
+          files_touched,
+        })),
+      ).toEqual([
+        { id: 'legacy_retried', outcome: 'interrupted', input_tokens: null, files_touched: null },
+        { id: 'legacy_unretried', outcome: 'abandoned', input_tokens: null, files_touched: null },
       ]);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
   });
 
-  test('findSettledVectors excludes cancelled and abandoned runs from escalation history', async () => {
+  test('findSettledVectors excludes cancelled, abandoned, and provider_error runs from escalation history', async () => {
     const outcomes = await Effect.runPromise(
       Effect.gen(function* () {
         const repo = yield* makeTelemetryRepo;
         for (const [outcome, status] of [
           ['error', 'error'],
+          ['provider_error', 'error'],
           ['cancelled', 'interrupted'],
           ['abandoned', 'interrupted'],
           ['ok', 'completed'],
@@ -260,6 +324,7 @@ describe('telemetry db', () => {
             toolErrors: 0,
             parentRetried: 0,
             outcome,
+            ...emptyStepMetrics,
           });
           yield* repo.insertVector({
             runId: outcome,
@@ -336,6 +401,26 @@ describe('telemetry tracker reducer', () => {
     ).toBe('thrash');
     expect(
       classifyOutcome({
+        status: 'error',
+        transientError: true,
+        chosenTier: 'lookup',
+        childSteps: 0,
+        toolErrors: 0,
+        parentRetried: false,
+      }),
+    ).toBe('provider_error');
+    expect(
+      classifyOutcome({
+        status: 'completed',
+        finishReason: 'length',
+        chosenTier: 'bounded',
+        childSteps: 1,
+        toolErrors: 0,
+        parentRetried: false,
+      }),
+    ).toBe('thrash');
+    expect(
+      classifyOutcome({
         status: 'completed',
         chosenTier: 'bounded',
         childSteps: 12,
@@ -397,6 +482,7 @@ describe('telemetry tracker reducer', () => {
         toolErrors: 1,
         parentRetried: 0,
         outcome: 'ok',
+        ...emptyStepMetrics,
       });
     }
 
@@ -974,9 +1060,31 @@ describe('plugin telemetry integration', () => {
         result: { metadata: { sessionID: 'ses_async_1', status: 'running' } },
       });
 
-      // Child runs asynchronously AFTER execute.after has returned.
-      await emit({ type: 'session.step.ended', data: { sessionID: 'ses_async_1' } });
-      await emit({ type: 'session.step.ended', data: { sessionID: 'ses_async_1' } });
+      // Child runs asynchronously AFTER execute.after has returned, with rich step usage and TTFT events.
+      await emit({ type: 'session.step.started', data: { sessionID: 'ses_async_1' } });
+      await emit({ type: 'session.step.started', data: { sessionID: 'ses_async_1' } });
+      await emit({ type: 'session.step.first-token', data: { sessionID: 'ses_async_1' } });
+      await emit({ type: 'session.step.first-token', data: { sessionID: 'ses_async_1' } });
+      await emit({
+        type: 'session.step.ended',
+        data: {
+          sessionID: 'ses_async_1',
+          finish: 'tool-calls',
+          cost: 0.002,
+          tokens: { input: 2000, output: 50, reasoning: 10, cache: { read: 0, write: 100 } },
+          files: ['src/index.ts'],
+        },
+      });
+      await emit({
+        type: 'session.step.ended',
+        data: {
+          sessionID: 'ses_async_1',
+          finish: 'stop',
+          cost: 0.001,
+          tokens: { input: 500, output: 20, reasoning: 5, cache: { read: 1900, write: 0 } },
+          files: ['src/index.ts', 'src/telemetry/tracker.ts'],
+        },
+      });
       await emit({ type: 'session.tool.failed', data: { sessionID: 'ses_async_1' } });
       await emit({ type: 'session.tool.failed', data: { sessionID: 'ses_async_1' } });
       await emit({ type: 'session.tool.failed', data: { sessionID: 'ses_async_1' } });
@@ -1111,7 +1219,16 @@ describe('plugin telemetry integration', () => {
         child_steps: 2,
         tool_errors: 3,
         outcome: 'thrash',
+        input_tokens: 2500,
+        output_tokens: 70,
+        reasoning_tokens: 15,
+        cache_read_tokens: 1900,
+        cache_write_tokens: 100,
+        cost_usd: 0.003,
+        finish_reason: 'stop',
+        files_touched: '["src/index.ts","src/telemetry/tracker.ts"]',
       });
+      expect(rows.call_async_thrash?.ttft_ms).toBeGreaterThanOrEqual(0);
       expect(rows.call_async_fail).toMatchObject({
         child_session: 'ses_async_2',
         status: 'error',

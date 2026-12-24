@@ -448,4 +448,155 @@ describe('subagent routing', () => {
     await failingRemove.prompt();
     expect(failingRemove.logs).toContain('instruction_sync_failed');
   });
+
+  test('pins session routing instructions across background catalog refreshes until the parent model changes', async () => {
+    const queue = Effect.runSync(
+      Queue.unbounded<{ readonly event?: unknown; readonly barrier?: Deferred.Deferred<void> }>(),
+    );
+    const events = Stream.fromQueue(queue).pipe(
+      Stream.mapEffect(({ event, barrier }) =>
+        barrier ? Deferred.succeed(barrier, undefined).pipe(Effect.as(undefined)) : Effect.succeed(event),
+      ),
+      Stream.filter((event): event is NonNullable<typeof event> => event !== undefined),
+    );
+    const emit = (event: unknown) =>
+      Effect.runPromise(
+        Effect.gen(function* () {
+          const barrier = yield* Deferred.make<void>();
+          yield* Queue.offer(queue, { event });
+          yield* Queue.offer(queue, { barrier });
+          yield* Deferred.await(barrier);
+        }),
+      );
+
+    let currentModels: ReadonlyArray<CatalogModel> = [opus];
+    let currentCaller: CallerSession = parentCaller;
+    const haikuEntry = anthropicModel('claude-haiku-5-5', 'Claude Haiku 5.5', 'claude-haiku', 0.1, 0.5);
+    const opusEntry = anthropicModel('claude-opus-5-5', 'Claude Opus 5.5', 'claude-opus', 4, 20);
+    const haiku: CatalogModel = { ...opus, id: 'haiku', modelID: 'haiku', name: 'Haiku 5.5' };
+
+    const fixture = await setupPlugin({
+      events,
+      getCaller: () => currentCaller,
+      loadModels: () => Effect.succeed({ data: currentModels }),
+      loadMetadata: () => Effect.succeed(anthropicCatalog([opusEntry, haikuEntry])),
+    });
+
+    try {
+      await fixture.prompt('ses_pinned');
+      expect(fixture.instructionPuts).toHaveLength(1);
+      expect(fixture.instructionPuts[0]?.value).not.toContain('claude-agent/haiku');
+
+      // Background refresh introduces a new cheaper model, but the parent stays on opus#high so instructions remain pinned.
+      currentModels = [opus, haiku];
+      await emit({ type: 'model.updated' });
+      await fixture.prompt('ses_pinned');
+      expect(fixture.instructionPuts).toHaveLength(1);
+
+      // Switching parent model explicitly re-syncs instructions with the refreshed catalog.
+      currentCaller = { model: { providerID: 'claude-agent', id: 'opus', variant: 'max' } };
+      await fixture.prompt('ses_pinned');
+      expect(fixture.instructionPuts).toHaveLength(2);
+      expect(fixture.instructionPuts[1]?.value).toContain('claude-agent/haiku#low');
+    } finally {
+      await fixture.close();
+    }
+  });
+
+  test('trips circuit breaker on transient provider errors, steps up native/evaluator/T3 calls, and recovers on expiry or success', async () => {
+    const queue = Effect.runSync(
+      Queue.unbounded<{ readonly event?: unknown; readonly barrier?: Deferred.Deferred<void> }>(),
+    );
+    const events = Stream.fromQueue(queue).pipe(
+      Stream.mapEffect(({ event, barrier }) =>
+        barrier ? Deferred.succeed(barrier, undefined).pipe(Effect.as(undefined)) : Effect.succeed(event),
+      ),
+      Stream.filter((event): event is NonNullable<typeof event> => event !== undefined),
+    );
+    const emit = (event: unknown) =>
+      Effect.runPromise(
+        Effect.gen(function* () {
+          const barrier = yield* Deferred.make<void>();
+          yield* Queue.offer(queue, { event });
+          yield* Queue.offer(queue, { barrier });
+          yield* Deferred.await(barrier);
+        }),
+      );
+
+    let now = 50_000;
+    const haikuEntry = anthropicModel('claude-haiku-5-5', 'Claude Haiku 5.5', 'claude-haiku', 0.1, 0.5);
+    const sonnetEntry = anthropicModel('claude-sonnet-5-5', 'Claude Sonnet 5.5', 'claude-sonnet', 2, 10);
+    const opusEntry = anthropicModel('claude-opus-5-5', 'Claude Opus 5.5', 'claude-opus', 4, 20);
+    const haiku: CatalogModel = { ...opus, id: 'haiku', modelID: 'haiku', name: 'Haiku 5.5' };
+
+    const fixture = await setupPlugin({
+      models: [opus, sonnet, haiku],
+      events,
+      now: () => now,
+      loadMetadata: () => Effect.succeed(anthropicCatalog([opusEntry, sonnetEntry, haikuEntry])),
+    });
+
+    try {
+      // 1. Run on haiku#low hits HTTP 429 with 60s Retry-After -> trips circuit breaker for haiku.
+      await fixture.run('subagent', task({ model: 'claude-agent/haiku#low' }), 'ses_root', 'call_429');
+      await fixture.after({
+        id: 'call_429',
+        tool: 'subagent',
+        sessionID: 'ses_root',
+        status: 'completed',
+        result: { metadata: { sessionID: 'ses_429', status: 'running' } },
+      });
+      await emit({
+        type: 'session.execution.failed',
+        data: { sessionID: 'ses_429', error: { status: 429, retryAfterMs: 60_000 } },
+      });
+
+      // 2. Parent-chosen haiku#low now steps up to healthy sonnet#low.
+      const parentChoice = await fixture.run(
+        'subagent',
+        task({ model: 'claude-agent/haiku#low' }),
+        'ses_root',
+        'call_stepped_parent',
+      );
+      expect(parentChoice.model).toBe('claude-agent/sonnet#low');
+      expect(fixture.logs.at(-1)).toBe('circuit_breaker_step_up');
+
+      // 3. Fallback evaluator skips open haiku#low (runs on sonnet#low) and steps up evaluator choice 0 (haiku) -> sonnet#low.
+      const evalChoice = await fixture.run('subagent', task(), 'ses_root', 'call_stepped_eval');
+      expect(evalChoice.model).toBe('claude-agent/sonnet#low');
+      expect(fixture.generated.at(-1)?.model).toEqual(Model.Ref.parse('claude-agent/sonnet#low'));
+      expect(fixture.logs.at(-1)).toBe('circuit_breaker_step_up');
+
+      // 4. T3 delegate_task also steps up cleanly when haiku is in cooldown.
+      const t3Input = {
+        task: 'find files',
+        role: 'research',
+        target: { model: 'claude-agent/haiku', options: [{ id: 'variant', value: 'low' }] },
+      };
+      await fixture.run('mcp__t3_code__delegate_task', t3Input, 'ses_root', 'call_t3_step');
+      expect(t3Input.target.model).toBe('claude-agent/sonnet');
+      expect(fixture.logs.at(-1)).toBe('circuit_breaker_step_up');
+
+      // 5. After Retry-After expires, haiku#low is admitted again; a successful run clears cooldown cleanly.
+      now += 60_000;
+      const recovered = await fixture.run(
+        'subagent',
+        task({ model: 'claude-agent/haiku#low' }),
+        'ses_root',
+        'call_recovered',
+      );
+      expect(recovered.model).toBe('claude-agent/haiku#low');
+      expect(fixture.logs.at(-1)).toBe('parent_downgraded');
+      await fixture.after({
+        id: 'call_recovered',
+        tool: 'subagent',
+        sessionID: 'ses_root',
+        status: 'completed',
+        result: { metadata: { sessionID: 'ses_recovered', status: 'running' } },
+      });
+      await emit({ type: 'session.execution.succeeded', data: { sessionID: 'ses_recovered' } });
+    } finally {
+      await fixture.close();
+    }
+  });
 });
