@@ -28,6 +28,6 @@
     "noUnusedParameters": true,
     "noPropertyAccessFromIndexSignature": false
   },
-  "include": ["*.ts", "src/**/*.ts", "tests/**/*.ts"],
+  "include": ["*.ts", "bin/**/*.ts", "src/**/*.ts", "tests/**/*.ts"],
   "exclude": ["node_modules", "dist", "out", "coverage"]
 }

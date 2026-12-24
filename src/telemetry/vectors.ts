@@ -1,21 +1,30 @@
 import { regex } from 'arkregex';
 import { Cause, Data, Deferred, Effect, Exit, Function as Fn, Iterable, Match, Option } from 'effect';
 import type { Scope } from 'effect';
-import { meanBy, orderBy } from 'es-toolkit';
+import { orderBy } from 'es-toolkit';
 
 import { compact } from '../compact';
 import type { OperationTimeoutError } from '../errors';
 import type { LadderRung, ModelRef } from '../routing/types';
+import { DEFAULT_COST_WEIGHT } from '../runtime';
 import type { VectorsConfig } from '../runtime';
 import type { Outcome, SettledVectorRow } from './db';
 import { embedModel2Vec, loadModel2Vec } from './model2vec';
 import type { LoadModel2VecOptions, Model2VecError, Model2VecWeights } from './model2vec';
+import {
+  DEFAULT_AGGREGATE_MIN_SAMPLES,
+  DEFAULT_PARENT_SUCCESS_PRIOR,
+  DEFAULT_VECTOR_MIN_SAMPLES,
+  effectiveCostRatio,
+  evaluateCandidateUtility,
+  summarizeOutcomes,
+} from './utility';
+import type { ParentBaseline } from './utility';
 
 export const NGRAM_DIMS = 256;
 export const NGRAM_MODEL_NAME = 'ngram-256';
 const EMBED_TEXT_LIMIT = 2000;
 const TOKEN_PATTERN = regex.as<string, { flags: 'g' }>(String.raw`[a-z0-9_]+`, 'g');
-const CONFIRMED_FAILURE_OUTCOMES: ReadonlySet<Outcome> = new Set(['thrash', 'error', 'interrupted']);
 
 export function encodeVector(vec: Float32Array): Uint8Array {
   return new Uint8Array(vec.buffer, vec.byteOffset, vec.byteLength);
@@ -159,27 +168,36 @@ export type NeighborOutcome = {
   readonly qualifiedModel?: string | undefined;
   readonly canonicalResolved?: boolean | undefined;
   readonly outcome: Outcome;
+  readonly costUsd?: number | null | undefined;
   readonly similarity: number;
 };
 
 export type EscalationConfig = {
   readonly minSimilarity: number;
   readonly minSamples: number;
-  readonly maxFailureRate: number;
+  readonly minAggregateSamples: number;
+  readonly costWeight: number;
   readonly maxCandidates: number;
 };
 
 export const DEFAULT_ESCALATION_CONFIG: EscalationConfig = {
   minSimilarity: 0.85,
-  minSamples: 2,
-  maxFailureRate: 0.5,
+  minSamples: DEFAULT_VECTOR_MIN_SAMPLES,
+  minAggregateSamples: DEFAULT_AGGREGATE_MIN_SAMPLES,
+  costWeight: DEFAULT_COST_WEIGHT,
   maxCandidates: 1000,
 };
 
 export type EscalationAnalysis = {
   readonly escalate: boolean;
+  readonly coldStart: boolean;
   readonly matches: ReadonlyArray<NeighborOutcome>;
   readonly failureRate: number;
+  readonly wilsonLower: number;
+  readonly wilsonUpper: number;
+  readonly utility: number;
+  readonly parentUtility: number;
+  readonly effectiveCostRatio: number;
 };
 
 export function rankNeighbors(
@@ -199,6 +217,7 @@ export function rankNeighbors(
         qualifiedModel: row.qualifiedModel,
         canonicalResolved: row.canonicalResolved !== 0,
         outcome: row.outcome,
+        costUsd: row.costUsd,
         similarity,
       });
     }
@@ -210,9 +229,11 @@ export function analyzeEscalation(
   chosenModel: string,
   agent: string | undefined,
   neighbors: ReadonlyArray<NeighborOutcome>,
-  config: Pick<EscalationConfig, 'minSimilarity' | 'minSamples' | 'maxFailureRate'> = DEFAULT_ESCALATION_CONFIG,
+  config: Pick<EscalationConfig, 'minSimilarity' | 'minSamples' | 'costWeight'> = DEFAULT_ESCALATION_CONFIG,
   qualifiedModel?: string,
   canonicalResolved = false,
+  costRatio?: number,
+  parentBaseline: ParentBaseline = { successProb: DEFAULT_PARENT_SUCCESS_PRIOR, avgCostUsd: undefined },
 ): EscalationAnalysis {
   const expectedAgent = agent ?? null;
   const relevant = neighbors.filter(
@@ -225,15 +246,32 @@ export function analyzeEscalation(
       neighbor.similarity >= config.minSimilarity,
   );
 
-  if (relevant.length < config.minSamples) {
-    return { escalate: false, matches: relevant, failureRate: 0 };
-  }
+  const summary = summarizeOutcomes(
+    relevant.map((neighbor) => ({
+      outcome: neighbor.outcome,
+      costUsd: neighbor.costUsd,
+      weight: neighbor.similarity,
+    })),
+  );
+  const ratio = effectiveCostRatio(summary.avgCostUsd, parentBaseline.avgCostUsd, costRatio);
+  const decision = evaluateCandidateUtility({
+    summary,
+    minSamples: config.minSamples,
+    costRatio: ratio,
+    costWeight: config.costWeight,
+    parentSuccessProb: parentBaseline.successProb,
+  });
 
-  const failureRate = meanBy(relevant, (neighbor) => (CONFIRMED_FAILURE_OUTCOMES.has(neighbor.outcome) ? 1 : 0));
   return {
-    escalate: failureRate >= config.maxFailureRate,
+    escalate: decision.escalate,
+    coldStart: decision.coldStart,
     matches: relevant,
-    failureRate,
+    failureRate: decision.failureRate,
+    wilsonLower: decision.wilsonLower,
+    wilsonUpper: decision.wilsonUpper,
+    utility: decision.utility,
+    parentUtility: decision.parentUtility,
+    effectiveCostRatio: decision.effectiveCostRatio,
   };
 }
 
@@ -241,11 +279,22 @@ export function shouldEscalate(
   chosenModel: string,
   agent: string | undefined,
   neighbors: ReadonlyArray<NeighborOutcome>,
-  config: Pick<EscalationConfig, 'minSimilarity' | 'minSamples' | 'maxFailureRate'> = DEFAULT_ESCALATION_CONFIG,
+  config: Pick<EscalationConfig, 'minSimilarity' | 'minSamples' | 'costWeight'> = DEFAULT_ESCALATION_CONFIG,
   qualifiedModel?: string,
   canonicalResolved = false,
+  costRatio?: number,
+  parentBaseline?: ParentBaseline,
 ): boolean {
-  return analyzeEscalation(chosenModel, agent, neighbors, config, qualifiedModel, canonicalResolved).escalate;
+  return analyzeEscalation(
+    chosenModel,
+    agent,
+    neighbors,
+    config,
+    qualifiedModel,
+    canonicalResolved,
+    costRatio,
+    parentBaseline,
+  ).escalate;
 }
 
 export type EscalatedTarget = Data.TaggedEnum<{

@@ -870,6 +870,7 @@ describe('vectors, ngram embedder, deferred handle, and escalation policy', () =
           qualifiedModel: 'openai/luna#low',
           canonicalResolved: 1,
           outcome: 'thrash',
+          costUsd: null,
           dims: 2,
           vec: encodeVector(new Float32Array([0.5, Math.sqrt(0.75)])),
         },
@@ -880,6 +881,7 @@ describe('vectors, ngram embedder, deferred handle, and escalation policy', () =
           qualifiedModel: 'openai/luna#low',
           canonicalResolved: 1,
           outcome: 'error',
+          costUsd: null,
           dims: 2,
           vec: encodeVector(new Float32Array([0.9, Math.sqrt(0.19)])),
         },
@@ -890,6 +892,7 @@ describe('vectors, ngram embedder, deferred handle, and escalation policy', () =
           qualifiedModel: 'openai/luna#low',
           canonicalResolved: 0,
           outcome: 'ok',
+          costUsd: null,
           dims: 2,
           vec: encodeVector(new Float32Array([1, 0])),
         },
@@ -898,9 +901,11 @@ describe('vectors, ngram embedder, deferred handle, and escalation policy', () =
     );
     expect(ranked.map((r) => r.runId)).toEqual(['r_top', 'r_mid']);
 
+    // Wilson + retry-adjusted utility requires >= 3 vector samples by default and escalates on confident degradation.
     const neighbors: ReadonlyArray<NeighborOutcome> = [
       { runId: 'r1', agent: 'explore', chosenModel: 'openai/luna#low', outcome: 'thrash', similarity: 0.95 },
-      { runId: 'r2', agent: 'explore', chosenModel: 'openai/luna#low', outcome: 'ok', similarity: 0.9 },
+      { runId: 'r2', agent: 'explore', chosenModel: 'openai/luna#low', outcome: 'error', similarity: 0.92 },
+      { runId: 'r2b', agent: 'explore', chosenModel: 'openai/luna#low', outcome: 'ok', similarity: 0.9 },
       { runId: 'r3', agent: 'general', chosenModel: 'openai/luna#low', outcome: 'error', similarity: 0.99 },
       { runId: 'r4', agent: 'explore', chosenModel: 'openai/terra#low', outcome: 'error', similarity: 0.99 },
     ];
@@ -908,27 +913,31 @@ describe('vectors, ngram embedder, deferred handle, and escalation policy', () =
     expect(shouldEscalate('openai/luna#low', 'general', neighbors)).toBe(false);
     expect(shouldEscalate('openai/luna#low', undefined, neighbors)).toBe(false);
     expect(
-      analyzeEscalation('openai/luna#low', 'explore', [
-        ...neighbors,
-        { runId: 'r5', agent: 'explore', chosenModel: 'openai/luna#low', outcome: 'ok', similarity: 0.92 },
-      ]),
-    ).toMatchObject({ escalate: false, failureRate: 1 / 3 });
+      analyzeEscalation(
+        'openai/luna#low',
+        'explore',
+        [
+          { runId: 'ok1', agent: 'explore', chosenModel: 'openai/luna#low', outcome: 'ok', similarity: 0.95 },
+          { runId: 'ok2', agent: 'explore', chosenModel: 'openai/luna#low', outcome: 'ok', similarity: 0.93 },
+          { runId: 'ok3', agent: 'explore', chosenModel: 'openai/luna#low', outcome: 'ok', similarity: 0.92 },
+        ],
+        undefined,
+        undefined,
+        false,
+        0.05,
+      ),
+    ).toMatchObject({ escalate: false, failureRate: 0 });
 
-    // A retry is inferred from prompt overlap, not a confirmed failure.
-    const retriedNeighbors: ReadonlyArray<NeighborOutcome> = [
+    // Retried and rework outcomes count as failures in Wilson + utility scoring.
+    const reworkNeighbors: ReadonlyArray<NeighborOutcome> = [
       { runId: 'rt1', agent: 'explore', chosenModel: 'openai/luna#low', outcome: 'retried', similarity: 0.95 },
-      { runId: 'rt2', agent: 'explore', chosenModel: 'openai/luna#low', outcome: 'retried', similarity: 0.94 },
+      { runId: 'rt2', agent: 'explore', chosenModel: 'openai/luna#low', outcome: 'rework', similarity: 0.94 },
+      { runId: 'rt3', agent: 'explore', chosenModel: 'openai/luna#low', outcome: 'rework', similarity: 0.93 },
     ];
-    expect(analyzeEscalation('openai/luna#low', 'explore', retriedNeighbors)).toMatchObject({
-      escalate: false,
-      failureRate: 0,
+    expect(analyzeEscalation('openai/luna#low', 'explore', reworkNeighbors)).toMatchObject({
+      escalate: true,
+      failureRate: 1,
     });
-    expect(
-      analyzeEscalation('openai/luna#low', 'explore', [
-        ...retriedNeighbors,
-        { runId: 'err1', agent: 'explore', chosenModel: 'openai/luna#low', outcome: 'error', similarity: 0.96 },
-      ]),
-    ).toMatchObject({ escalate: false, failureRate: 1 / 3 });
 
     // Qualified fallback matches unresolved <-> resolved, but never matches two different resolved canonical models.
     const driftedNeighbors: ReadonlyArray<NeighborOutcome> = [
@@ -949,6 +958,15 @@ describe('vectors, ngram embedder, deferred handle, and escalation policy', () =
         canonicalResolved: true,
         outcome: 'interrupted',
         similarity: 0.94,
+      },
+      {
+        runId: 'd3',
+        agent: 'explore',
+        chosenModel: 'anthropic/claude-haiku-4-5#low',
+        qualifiedModel: 'openrouter/anthropic/claude-haiku-4.5#low',
+        canonicalResolved: true,
+        outcome: 'thrash',
+        similarity: 0.93,
       },
     ];
     expect(
@@ -980,6 +998,15 @@ describe('vectors, ngram embedder, deferred handle, and escalation policy', () =
         canonicalResolved: true,
         outcome: 'error',
         similarity: 0.95,
+      },
+      {
+        runId: 'h45_3',
+        agent: 'explore',
+        chosenModel: 'anthropic/claude-haiku-4-5#low',
+        qualifiedModel: 'claude-agent/haiku#low',
+        canonicalResolved: true,
+        outcome: 'error',
+        similarity: 0.94,
       },
     ];
     expect(
@@ -1065,6 +1092,10 @@ describe('vector persistence, tracker escalation, and plugin integration', () =>
           agent: null,
           parentModel: 'claude-agent/opus#high',
           chosenModel: 'claude-agent/haiku#low',
+          canonicalModel: 'anthropic/claude-haiku-5-5#low',
+          qualifiedModel: 'claude-agent/haiku#low',
+          canonicalResolved: 1,
+          costRatio: 0.1,
           chosenTier: 'lookup',
           decisionSource: 'evaluator',
           promptHash: hashPrompt('debug race'),
@@ -1198,17 +1229,24 @@ describe('vector persistence, tracker escalation, and plugin integration', () =>
         ),
       ).toHaveLength(1);
 
-      // checkEscalation fails open when repo.findSettledVectors fails
+      // checkEscalation fails open when SQLite history queries fail
       const brokenRepo: typeof repo = {
         ...repo,
         findSettledVectors: () => Effect.die(new Error('sqlite busy')),
+        findModelOutcomes: () => Effect.die(new Error('sqlite busy')),
+        findParentOutcomes: () => Effect.die(new Error('sqlite busy')),
       };
       const tracker = await Effect.runPromise(
         makeTelemetryTracker(brokenRepo, Date.now, { embedder: readyHandle }).pipe(Scope.provide(scope)),
       );
       expect(
         await Effect.runPromise(
-          tracker.checkEscalation({ chosenModel: 'claude-agent/haiku#low', agent: undefined, prompt: 'debug race' }),
+          tracker.checkEscalation({
+            chosenModel: 'claude-agent/haiku#low',
+            parentCanonicalModel: 'claude-agent/opus#high',
+            agent: undefined,
+            prompt: 'debug race',
+          }),
         ),
       ).toBeUndefined();
     } finally {
@@ -1353,11 +1391,11 @@ describe('vector persistence, tracker escalation, and plugin integration', () =>
           routes,
           vectors: { enabled: true, backend: 'ngram', model: 'ngram-256' },
         },
-        evaluation: { choice: 0, confidence: 0.95, kind: 'research' },
+        evaluation: { kind: 'search', scope: 'single_file', reasoning: 'mechanical', edits: false, confidence: 0.95 },
       });
 
-      // Seed 2 failed runs on haiku#low for agent 'explore'
-      for (const callId of ['seed_1', 'seed_2']) {
+      // Seed 3 failed runs on haiku#low for agent 'explore' (meets Wilson minSamples=3)
+      for (const callId of ['seed_1', 'seed_2', 'seed_3']) {
         expect(
           await fixture.run('subagent', subagentTask({ agent: 'explore', prompt: failingPrompt }), 'ses_root', callId),
         ).toEqual({
@@ -1367,7 +1405,7 @@ describe('vector persistence, tracker escalation, and plugin integration', () =>
         });
         await fixture.after({ id: callId, tool: 'subagent', sessionID: 'ses_root', status: 'error' });
       }
-      await waitForSettledVectors(dbPath, ['seed_1', 'seed_2'], 'error');
+      await waitForSettledVectors(dbPath, ['seed_1', 'seed_2', 'seed_3'], 'error');
 
       // 1. Evaluator downgrade now escalates from haiku#low (rung 0) -> sonnet#low (rung 1)
       expect(
@@ -1414,22 +1452,30 @@ describe('vector persistence, tracker escalation, and plugin integration', () =>
       });
       expect(fixture.logs.at(-1)).toBe('cheap_task');
 
-      // 4. Unrelated prompt does NOT escalate
+      // 4. Unrelated prompt with 3 ok vector neighbors trusts the vector signal and does NOT escalate
+      const okPrompt = 'list markdown files in docs';
+      for (const [index, callId] of ['ok_seed_1', 'ok_seed_2', 'ok_seed_3'].entries()) {
+        const sessionID = `ses_ok_${index}`;
+        expect(
+          await fixture.run('subagent', subagentTask({ agent: 'explore', prompt: okPrompt }), sessionID, callId),
+        ).toEqual({
+          agent: 'explore',
+          prompt: okPrompt,
+          model: 'claude-agent/haiku#low',
+        });
+        await fixture.after({ id: callId, tool: 'subagent', sessionID, status: 'completed' });
+      }
+      await waitForSettledVectors(dbPath, ['ok_seed_1', 'ok_seed_2', 'ok_seed_3'], 'ok');
       expect(
-        await fixture.run(
-          'subagent',
-          subagentTask({ agent: 'explore', prompt: 'list markdown files in docs' }),
-          'ses_root',
-          'other',
-        ),
+        await fixture.run('subagent', subagentTask({ agent: 'explore', prompt: okPrompt }), 'ses_root', 'other'),
       ).toEqual({
         agent: 'explore',
-        prompt: 'list markdown files in docs',
+        prompt: okPrompt,
         model: 'claude-agent/haiku#low',
       });
 
-      // 5. Seed 2 failed runs on top rung (sonnet#low) so escalation steps all the way up to parent!
-      for (const callId of ['seed_top_1', 'seed_top_2']) {
+      // 5. Seed 3 failed runs on top rung (sonnet#low) so escalation steps all the way up to parent!
+      for (const callId of ['seed_top_1', 'seed_top_2', 'seed_top_3']) {
         await fixture.run(
           'subagent',
           subagentTask({ agent: 'explore', prompt: failingPrompt, model: 'claude-agent/sonnet#low' }),
@@ -1438,7 +1484,7 @@ describe('vector persistence, tracker escalation, and plugin integration', () =>
         );
         await fixture.after({ id: callId, tool: 'subagent', sessionID: 'ses_root', status: 'error' });
       }
-      await waitForSettledVectors(dbPath, ['seed_top_1', 'seed_top_2'], 'error');
+      await waitForSettledVectors(dbPath, ['seed_top_1', 'seed_top_2', 'seed_top_3'], 'error');
 
       // Parent-chosen top rung -> steps up to parent model
       expect(
@@ -1455,7 +1501,7 @@ describe('vector persistence, tracker escalation, and plugin integration', () =>
       });
       expect(fixture.logs.at(-1)).toBe('history_escalated');
 
-      // T3 parent-chosen rung 0 -> steps up to rung 1 and replaces variant cleanly (no duplicate variant!)
+      // Multi-rung utility step-up: T3 parent-chosen rung 0 (haiku) skips ALSO-failing rung 1 (sonnet) -> strips to parent!
       expect(
         await fixture.run(
           t3Tool,
@@ -1470,7 +1516,6 @@ describe('vector persistence, tracker escalation, and plugin integration', () =>
       ).toEqual({
         role: 'explore',
         task: failingPrompt,
-        target: { model: 'claude-agent/sonnet', options: [{ id: 'variant', value: 'low' }] },
       });
       expect(fixture.logs.at(-1)).toBe('history_escalated');
 
@@ -1489,6 +1534,40 @@ describe('vector persistence, tracker escalation, and plugin integration', () =>
       ).toEqual({
         role: 'explore',
         task: failingPrompt,
+      });
+      expect(fixture.logs.at(-1)).toBe('history_escalated');
+
+      // T3 parent-chosen rung 0 on a separate role where sonnet is healthy -> steps up cleanly to sonnet!
+      const t3OnlyPrompt = 'refactor single config parser helper cleanly';
+      for (const callId of ['seed_t3_1', 'seed_t3_2', 'seed_t3_3']) {
+        await fixture.run(
+          t3Tool,
+          t3Task({
+            role: 'review',
+            task: t3OnlyPrompt,
+            target: { model: 'claude-agent/haiku', options: [{ id: 'variant', value: 'low' }] },
+          }),
+          'ses_root',
+          callId,
+        );
+        await fixture.after({ id: callId, tool: t3Tool, sessionID: 'ses_root', status: 'error' });
+      }
+      await waitForSettledVectors(dbPath, ['seed_t3_1', 'seed_t3_2', 'seed_t3_3'], 'error');
+      expect(
+        await fixture.run(
+          t3Tool,
+          t3Task({
+            role: 'review',
+            task: t3OnlyPrompt,
+            target: { model: 'claude-agent/haiku', options: [{ id: 'variant', value: 'low' }] },
+          }),
+          'ses_root',
+          'esc_t3_step_sonnet',
+        ),
+      ).toEqual({
+        role: 'review',
+        task: t3OnlyPrompt,
+        target: { model: 'claude-agent/sonnet', options: [{ id: 'variant', value: 'low' }] },
       });
       expect(fixture.logs.at(-1)).toBe('history_escalated');
 
@@ -1537,13 +1616,13 @@ describe('vector persistence, tracker escalation, and plugin integration', () =>
         },
       });
 
-      for (const id of ['s1', 's2']) {
+      for (const id of ['s1', 's2', 's3_seed']) {
         await singleRung.run('subagent', { agent: 'explore', prompt }, 'ses_root', id);
         await singleRung.after({ id, tool: 'subagent', sessionID: 'ses_root', status: 'error' });
       }
-      await waitForSettledVectors(dbPath, ['s1', 's2'], 'error');
+      await waitForSettledVectors(dbPath, ['s1', 's2', 's3_seed'], 'error');
 
-      expect(await singleRung.run('subagent', { agent: 'explore', prompt }, 'ses_root', 's3')).toEqual({
+      expect(await singleRung.run('subagent', { agent: 'explore', prompt }, 'ses_root', 's4')).toEqual({
         agent: 'explore',
         prompt,
       });
@@ -1566,14 +1645,14 @@ describe('vector persistence, tracker escalation, and plugin integration', () =>
           ],
           vectors: { enabled: true, backend: 'ngram', model: 'ngram-256' },
         },
-        evaluation: { choice: 0, confidence: 0.95, kind: 'research' },
+        evaluation: { kind: 'search', scope: 'single_file', reasoning: 'mechanical', edits: false, confidence: 0.95 },
       });
 
-      for (const id of ['t1', 't2']) {
+      for (const id of ['t1', 't2', 't3']) {
         await t3Skip.run(t3Tool, { role: 'explore', task: prompt }, 'ses_root', id);
         await t3Skip.after({ id, tool: t3Tool, sessionID: 'ses_root', status: 'error' });
       }
-      await waitForSettledVectors(t3SkipDb, ['t1', 't2'], 'error');
+      await waitForSettledVectors(t3SkipDb, ['t1', 't2', 't3'], 'error');
 
       // Evaluator downgrade -> steps up to claude-agent/opus (no variant) -> T3 skips with inherited_variant
       expect(await t3Skip.run(t3Tool, { role: 'explore', task: prompt }, 'ses_root', 't3_eval_skip')).toEqual({
@@ -1708,7 +1787,7 @@ describe('vector persistence, tracker escalation, and plugin integration', () =>
           vectors: { enabled: true, backend: 'ngram', model: 'ngram-256' },
         },
       });
-      for (const id of ['or_oai_1', 'or_oai_2']) {
+      for (const id of ['or_oai_1', 'or_oai_2', 'or_oai_3']) {
         expect(
           await openRouterOpenAI.run('subagent', subagentTask({ agent: 'explore', prompt }), 'ses_or', id),
         ).toEqual({
@@ -1769,7 +1848,7 @@ describe('vector persistence, tracker escalation, and plugin integration', () =>
           vectors: { enabled: true, backend: 'ngram', model: 'ngram-256' },
         },
       });
-      for (const id of ['ca_1', 'ca_2']) {
+      for (const id of ['ca_1', 'ca_2', 'ca_3']) {
         expect(await claudeSession.run('subagent', subagentTask({ agent: 'explore', prompt }), 'ses_ca', id)).toEqual({
           agent: 'explore',
           prompt,

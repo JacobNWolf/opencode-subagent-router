@@ -26,7 +26,13 @@ type TaskInput = {
   sessionID?: string;
 };
 
-const hardEval: EvalResult = { ...cheapEval, choice: 'keep', kind: 'diagnosis' };
+const hardEval: EvalResult = {
+  kind: 'diagnosis',
+  scope: 'cross_system',
+  reasoning: 'deep',
+  edits: false,
+  confidence: 1,
+};
 const task = (overrides: TaskInput = {}): TaskInput => ({ agent: 'explore', prompt: 'find files', ...overrides });
 
 const createEventEmitter = () => {
@@ -271,7 +277,13 @@ describe('subagent routing', () => {
     ];
     const { run, generated } = await setupPlugin({
       options: { routes },
-      evaluation: { choice: 1, confidence: 0.9, kind: 'implementation' },
+      evaluation: {
+        kind: 'implementation',
+        scope: 'single_file',
+        reasoning: 'moderate',
+        edits: true,
+        confidence: 0.9,
+      },
     });
     expect((await run('subagent', task())).model).toBe('claude-agent/sonnet#low');
     expect(generated[0]?.model).toEqual(Model.Ref.parse('claude-agent/haiku#low'));

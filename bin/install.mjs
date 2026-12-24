@@ -25,8 +25,14 @@ import { parseStrict } from 'jsonc-morph';
 const PACKAGE = '@jacobwolf/opencode-subagent-router';
 const opencodeVersion = regex(String.raw`^(?:opencode\s+)?v?(\d+)[.]\d+[.]\d+(?:[-+][\w.-]+)?$`, 'i');
 const V1_UPGRADE_MESSAGE = 'OpenCode V1 is unsupported. Upgrade to OpenCode v0.5.0 or later.';
-const HELP = `Usage: npx ${PACKAGE} [install] [options]
+const HELP = `Usage: npx ${PACKAGE} [install|stats|eval] [options]
 
+Commands:
+  install                   Install the plugin into opencode.json(c) (default)
+  stats                     Show telemetry summary, Wilson CIs, TTFT, cache hits, and cost
+  eval                      Replay settled runs offline through Wilson + utility routing
+
+Install options:
   --project                 Install in the current project's opencode.json(c)
   --config <path>           Use a specific config file
   --opencode-version <2>    Override version detection (opencode --version)
@@ -212,8 +218,34 @@ function install() {
   console.log('Run /reload if needed.');
 }
 
+function runTelemetrySubcommand(args) {
+  const cliPath = resolve(import.meta.dirname, './telemetry.ts');
+  try {
+    execFileSync('bun', [cliPath, ...args], { stdio: 'inherit' });
+  } catch (error) {
+    if (error && typeof error === 'object' && 'code' in error && error.code === 'ENOENT') {
+      throw new Error(
+        'The stats/eval subcommands require Bun (https://bun.sh) to read the SQLite telemetry database.',
+        {
+          cause: error,
+        },
+      );
+    }
+    if (error && typeof error === 'object' && 'status' in error && typeof error.status === 'number') {
+      process.exitCode = error.status;
+      return;
+    }
+    throw error;
+  }
+}
+
 try {
-  install();
+  const firstArg = process.argv[2];
+  if (firstArg === 'stats' || firstArg === 'eval') {
+    runTelemetrySubcommand(process.argv.slice(2));
+  } else {
+    install();
+  }
 } catch (error) {
   console.error(error instanceof Error ? error.message : String(error));
   process.exitCode = 1;

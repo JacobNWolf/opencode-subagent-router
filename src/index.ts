@@ -379,8 +379,6 @@ function makeRouter(
       const evaluation = yield* dependencies
         .evaluate(generateText, {
           evaluator,
-          parent,
-          ladder,
           task,
           timeoutMs: options.timeoutMs,
         })
@@ -579,6 +577,7 @@ export function attachRouter(
 
     const trackerOptions = {
       onSettled,
+      escalation: { costWeight: options.costWeight },
       ...Match.value(options.vectors.enabled).pipe(
         Match.when(true, () => ({
           createEmbedder: () =>
@@ -727,7 +726,8 @@ export function attachRouter(
                 ),
               'session.step.ended': ({ data }) => {
                 const tokens = Option.getOrUndefined(decodeStepTokens(data.tokens));
-                return tracker.recordChildEvent(
+                const files = Option.getOrUndefined(decodeFiles(data.files));
+                const childStep = tracker.recordChildEvent(
                   compact({
                     type: 'session.step.ended' as const,
                     childSession: data.sessionID,
@@ -743,9 +743,14 @@ export function attachRouter(
                       : undefined,
                     costUsd: Option.getOrUndefined(decodeCost(data.cost)),
                     finish: Option.getOrUndefined(decodeFinish(data.finish)),
-                    files: Option.getOrUndefined(decodeFiles(data.files)),
+                    files,
                   }),
                 );
+                return files && files.length > 0
+                  ? childStep.pipe(
+                      Effect.andThen(tracker.recordParentStepFiles({ parentSession: data.sessionID, files })),
+                    )
+                  : childStep;
               },
               'session.tool.failed': ({ data }) =>
                 tracker.recordChildEvent({ type: 'session.tool.failed', childSession: data.sessionID }),
@@ -835,22 +840,54 @@ export function attachRouter(
         const choice = classifyParentModel(rawModel, parent, resolution.ladder, catalog, advertisedLadder);
         const task = target.kind === 't3' ? target.t3.task : { agent: target.input.agent, prompt: target.input.prompt };
         const identityOf = (ref: ModelRef) => resolveModelIdentity(ref, catalog, modelsDev);
-        const checkStepUp = Effect.fnUntraced(function* (ref: ModelRef) {
+        const parentIdentity = identityOf(parent);
+        const checkUtility = Effect.fnUntraced(function* (ref: ModelRef, costRatio?: number) {
+          const identity = identityOf(ref);
+          return yield* tracker.checkEscalation({
+            chosenModel: identity.canonical,
+            qualifiedModel: identity.qualified,
+            canonicalResolved: identity.resolved,
+            costRatio,
+            costWeight: options.costWeight,
+            parentCanonicalModel: parentIdentity.canonical,
+            parentQualifiedModel: parentIdentity.qualified,
+            parentCanonicalResolved: parentIdentity.resolved,
+            agent: task.agent,
+            prompt: task.prompt,
+          });
+        });
+        const checkStepUp = Effect.fnUntraced(function* (ref: ModelRef, costRatio?: number) {
           const cooldownUntil = breaker.cooldownUntil(ref);
           if (cooldownUntil !== undefined) {
             return StepUpReason.CircuitBreaker({ cooldownUntil });
           }
-          const identity = identityOf(ref);
-          const escalation = yield* tracker.checkEscalation({
-            chosenModel: identity.canonical,
-            qualifiedModel: identity.qualified,
-            canonicalResolved: identity.resolved,
-            agent: task.agent,
-            prompt: task.prompt,
-          });
+          const escalation = yield* checkUtility(ref, costRatio);
           return escalation ? StepUpReason.History({ escalation }) : undefined;
         });
-        const recordRun = (chosenRef: ModelRef, chosenTier: ChosenTier, decisionSource: DecisionSource) => {
+        const selectHealthyUtilityTarget = Effect.fnUntraced(function* (startIndex: number) {
+          let cursor = startIndex;
+          while (true) {
+            const candidate = breaker.selectHealthyStepUp(parent, resolution.ladder, cursor);
+            const nextRung = Match.value(candidate).pipe(
+              Match.tag('Rung', (matched) => matched),
+              Match.orElse(() => undefined),
+            );
+            if (!nextRung) {
+              return candidate;
+            }
+            const escalation = yield* checkUtility(nextRung.rung.ref, nextRung.rung.costRatio);
+            if (!escalation) {
+              return candidate;
+            }
+            cursor = nextRung.index;
+          }
+        });
+        const recordRun = (
+          chosenRef: ModelRef,
+          chosenTier: ChosenTier,
+          decisionSource: DecisionSource,
+          costRatio?: number,
+        ) => {
           const identity = identityOf(chosenRef);
           return tracker.recordStart({
             id: event.id,
@@ -862,18 +899,19 @@ export function attachRouter(
             canonicalModel: identity.canonical,
             qualifiedModel: identity.qualified,
             canonicalResolved: identity.resolved,
+            costRatio: costRatio ?? (chosenTier === 'parent' ? 1 : undefined),
             chosenTier,
             decisionSource,
             prompt: task.prompt,
           });
         };
 
-        const applyStepUp = (
+        const applyStepUp = Effect.fnUntraced(function* (
           chosenIndex: number,
           chosenModel: string,
           fromParentChoice: boolean,
           stepUp: StepUpReason,
-        ) => {
+        ) {
           const decisionSource: DecisionSource = Match.value(stepUp).pipe(
             Match.tagsExhaustive({
               History: () => 'escalated' as const,
@@ -898,7 +936,8 @@ export function attachRouter(
               }),
             );
 
-          return Match.value(breaker.selectHealthyStepUp(parent, resolution.ladder, chosenIndex)).pipe(
+          const selected = yield* selectHealthyUtilityTarget(chosenIndex);
+          yield* Match.value(selected).pipe(
             Match.tagsExhaustive({
               Rung: ({ rung }) =>
                 Effect.gen(function* () {
@@ -906,7 +945,7 @@ export function attachRouter(
                   if (target.kind === 'native') {
                     target.input.model = steppedModel;
                     yield* logStepUp(steppedModel, rung.ref);
-                    yield* recordRun(rung.ref, rung.tier, decisionSource);
+                    yield* recordRun(rung.ref, rung.tier, decisionSource, rung.costRatio);
                     return;
                   }
 
@@ -916,12 +955,12 @@ export function attachRouter(
                       target.t3.stripModel();
                     }
                     yield* hostLog(skipped.level, skipped.skip);
-                    yield* recordRun(parent, 'parent', 'fallback_keep');
+                    yield* recordRun(parent, 'parent', 'fallback_keep', 1);
                     return;
                   }
 
                   yield* logStepUp(steppedModel, rung.ref);
-                  yield* recordRun(rung.ref, rung.tier, decisionSource);
+                  yield* recordRun(rung.ref, rung.tier, decisionSource, rung.costRatio);
                 }),
               Parent: ({ ref }) =>
                 Effect.gen(function* () {
@@ -934,11 +973,11 @@ export function attachRouter(
                     }
                   }
                   yield* logStepUp(steppedModel);
-                  yield* recordRun(ref, 'parent', decisionSource);
+                  yield* recordRun(ref, 'parent', decisionSource, 1);
                 }),
             }),
           );
-        };
+        });
 
         switch (choice.kind) {
           case ParentChoiceKind.keptParent:
@@ -957,7 +996,7 @@ export function attachRouter(
                       rung.ref.modelID === choice.rung.ref.modelID,
                   );
             const chosenIndex = sameModelIndex >= 0 ? sameModelIndex : resolution.ladder.length;
-            const stepUp = yield* checkStepUp(choice.rung.ref);
+            const stepUp = yield* checkStepUp(choice.rung.ref, choice.rung.costRatio);
             if (stepUp) {
               yield* applyStepUp(chosenIndex, chosenModel, true, stepUp);
               return;
@@ -979,7 +1018,7 @@ export function attachRouter(
                 target.t3.stripModel();
               }
               yield* hostLog('info', 'advertised_rung_ineligible', { parent, incoming: rawModel });
-              yield* recordRun(parent, 'parent', 'fallback_keep');
+              yield* recordRun(parent, 'parent', 'fallback_keep', 1);
               return;
             }
             yield* hostLog('info', 'parent_downgraded', {
@@ -993,7 +1032,7 @@ export function attachRouter(
                 ...resolution.details,
               },
             });
-            yield* recordRun(choice.rung.ref, choice.rung.tier, 'parent');
+            yield* recordRun(choice.rung.ref, choice.rung.tier, 'parent', choice.rung.costRatio);
             return;
           }
           case ParentChoiceKind.pinned:
@@ -1037,7 +1076,7 @@ export function attachRouter(
 
         const { fast } = routed;
         const fastModel = formatModelRef(fast);
-        const stepUp = yield* checkStepUp(fast);
+        const stepUp = yield* checkStepUp(fast, routed.verdict.rung.costRatio);
         if (stepUp) {
           yield* applyStepUp(routed.verdict.index, fastModel, false, stepUp);
           return;
@@ -1045,18 +1084,18 @@ export function attachRouter(
 
         if (target.kind === 'native') {
           target.input.model = fastModel;
-          yield* recordRun(fast, routed.verdict.rung.tier, 'evaluator');
+          yield* recordRun(fast, routed.verdict.rung.tier, 'evaluator', routed.verdict.rung.costRatio);
           return;
         }
 
         const skipped = target.t3.apply(fast, parent);
         if (skipped) {
           yield* hostLog(skipped.level, skipped.skip);
-          yield* recordRun(parent, 'parent', 'fallback_keep');
+          yield* recordRun(parent, 'parent', 'fallback_keep', 1);
           return;
         }
 
-        yield* recordRun(fast, routed.verdict.rung.tier, 'evaluator');
+        yield* recordRun(fast, routed.verdict.rung.tier, 'evaluator', routed.verdict.rung.costRatio);
       }).pipe(
         Effect.catchCause((cause) => hostLog('warn', 'routing_failed', { error: Cause.pretty(cause) })),
         Effect.annotateLogs({ transport: isT3 ? 't3' : 'native' }),

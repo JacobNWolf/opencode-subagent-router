@@ -634,13 +634,19 @@ function rungTierOf(isSameModel: boolean, ratio: number | undefined, index: numb
   if (isSameModel) {
     return 'focused';
   }
-  if (ratio !== undefined && ratio <= LOOKUP_COST_RATIO_MAX) {
-    return 'lookup';
-  }
-  if (index === 0 && total === 1) {
+  if (index === 0 && (ratio === undefined || ratio <= LOOKUP_COST_RATIO_MAX || total === 1)) {
     return 'lookup';
   }
   return 'bounded';
+}
+
+function collapseCrossModelCandidates(candidates: ReadonlyArray<EnabledModel>): ReadonlyArray<EnabledModel> {
+  const first = candidates[0];
+  const last = candidates.at(-1);
+  if (candidates.length <= 2 || !first || !last) {
+    return candidates;
+  }
+  return [first, last];
 }
 
 export function labelLadder(
@@ -699,9 +705,10 @@ export function resolveFastDecision(
   const details = crossModel.details === undefined ? {} : { details: crossModel.details };
 
   if (crossModel.candidates.length > 0) {
+    const selected = collapseCrossModelCandidates(crossModel.candidates);
     const lowEffort = resolveLowEffort(parent, enabledModels);
-    const total = crossModel.candidates.length + (lowEffort ? 1 : 0);
-    const candidateEntries = crossModel.candidates.map((candidate, index): LadderRung => {
+    const total = selected.length + (lowEffort ? 1 : 0);
+    const candidateEntries = selected.map((candidate, index): LadderRung => {
       const costRatio = costRatios.get(`${candidate.providerID}/${candidate.modelID}`);
       const tier = rungTierOf(false, costRatio, index, total);
       const ref = targetRef(candidate, tier);

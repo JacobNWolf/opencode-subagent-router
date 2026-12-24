@@ -64,6 +64,7 @@ export const OutcomeSchema = Schema.Literals([
   'provider_error',
   'interrupted',
   'retried',
+  'rework',
   'cancelled',
   'abandoned',
 ]);
@@ -77,6 +78,10 @@ export const RoutingRunInsertSchema = Schema.Struct({
   agent: Schema.NullOr(Schema.String),
   parentModel: Schema.String,
   chosenModel: Schema.String,
+  canonicalModel: Schema.NullOr(Schema.String),
+  qualifiedModel: Schema.NullOr(Schema.String),
+  canonicalResolved: Schema.Int,
+  costRatio: Schema.NullOr(Schema.Finite),
   chosenTier: ChosenTierSchema,
   decisionSource: DecisionSourceSchema,
   promptHash: Schema.String,
@@ -135,10 +140,34 @@ export const SettledVectorRowSchema = Schema.Struct({
   qualifiedModel: Schema.String,
   canonicalResolved: Schema.Int,
   outcome: OutcomeSchema,
+  costUsd: Schema.NullOr(Schema.Finite),
   dims: Schema.Int,
   vec: Schema.Uint8Array,
 });
 export type SettledVectorRow = typeof SettledVectorRowSchema.Type;
+
+export const ModelOutcomeQuerySchema = Schema.Struct({
+  canonicalModel: Schema.String,
+  qualifiedModel: Schema.NullOr(Schema.String),
+  canonicalResolved: Schema.Int,
+  agent: Schema.NullOr(Schema.String),
+  limit: Schema.Int,
+});
+export type ModelOutcomeQuery = typeof ModelOutcomeQuerySchema.Type;
+
+export const ParentOutcomeQuerySchema = Schema.Struct({
+  canonicalModel: Schema.String,
+  qualifiedModel: Schema.NullOr(Schema.String),
+  canonicalResolved: Schema.Int,
+  limit: Schema.Int,
+});
+export type ParentOutcomeQuery = typeof ParentOutcomeQuerySchema.Type;
+
+export const SettledOutcomeRowSchema = Schema.Struct({
+  outcome: OutcomeSchema,
+  costUsd: Schema.NullOr(Schema.Finite),
+});
+export type SettledOutcomeRow = typeof SettledOutcomeRowSchema.Type;
 
 export const telemetryRepo = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
@@ -148,10 +177,12 @@ export const telemetryRepo = Effect.gen(function* () {
     execute: (run) => sql`
       INSERT OR REPLACE INTO routing_runs (
         id, created_at, parent_session, transport, agent, parent_model, chosen_model,
+        canonical_model, qualified_model, canonical_resolved, cost_ratio,
         chosen_tier, decision_source, prompt_hash, prompt_preview, prompt_chars
       ) VALUES (
         ${run.id}, ${run.createdAt}, ${run.parentSession}, ${run.transport}, ${run.agent},
-        ${run.parentModel}, ${run.chosenModel}, ${run.chosenTier}, ${run.decisionSource},
+        ${run.parentModel}, ${run.chosenModel}, ${run.canonicalModel}, ${run.qualifiedModel},
+        ${run.canonicalResolved}, ${run.costRatio}, ${run.chosenTier}, ${run.decisionSource},
         ${run.promptHash}, ${run.promptPreview}, ${run.promptChars}
       )
     `,
@@ -179,10 +210,19 @@ export const telemetryRepo = Effect.gen(function* () {
       SET parent_retried = 1,
           outcome = CASE
             WHEN outcome = 'abandoned' THEN 'interrupted'
-            WHEN outcome IN ('error', 'provider_error', 'interrupted', 'thrash', 'cancelled') THEN outcome
+            WHEN outcome IN ('error', 'provider_error', 'interrupted', 'thrash', 'cancelled', 'rework') THEN outcome
             ELSE 'retried'
           END
       WHERE id = ${id}
+    `,
+  });
+
+  const markRework = SqlSchema.void({
+    Request: Schema.Struct({ id: Schema.String }),
+    execute: ({ id }) => sql`
+      UPDATE routing_runs
+      SET outcome = 'rework'
+      WHERE id = ${id} AND outcome = 'ok'
     `,
   });
 
@@ -210,6 +250,7 @@ export const telemetryRepo = Effect.gen(function* () {
         pv.qualified_model AS qualifiedModel,
         pv.canonical_resolved AS canonicalResolved,
         rr.outcome AS outcome,
+        rr.cost_usd AS costUsd,
         pv.dims AS dims,
         pv.vec AS vec
       FROM prompt_vectors pv
@@ -231,7 +272,74 @@ export const telemetryRepo = Effect.gen(function* () {
     `,
   });
 
-  return { insertRun, settleRun, markRetried, insertVector, findSettledVectors };
+  const findModelOutcomes = SqlSchema.findAll({
+    Request: ModelOutcomeQuerySchema,
+    Result: SettledOutcomeRowSchema,
+    execute: (req) => sql`
+      SELECT rr.outcome AS outcome, rr.cost_usd AS costUsd
+      FROM routing_runs rr
+      WHERE rr.agent IS ${req.agent}
+        AND rr.outcome IS NOT NULL
+        AND rr.outcome NOT IN ('cancelled', 'abandoned', 'provider_error')
+        AND (
+          rr.canonical_model = ${req.canonicalModel}
+          OR (
+            ${req.qualifiedModel} IS NOT NULL
+            AND rr.qualified_model = ${req.qualifiedModel}
+            AND (rr.canonical_resolved = 0 OR ${req.canonicalResolved} = 0)
+          )
+          OR (
+            rr.canonical_model IS NULL
+            AND (
+              LOWER(rr.chosen_model) = LOWER(${req.canonicalModel})
+              OR (${req.qualifiedModel} IS NOT NULL AND LOWER(rr.chosen_model) = LOWER(${req.qualifiedModel}))
+            )
+          )
+        )
+      ORDER BY rr.created_at DESC
+      LIMIT ${req.limit}
+    `,
+  });
+
+  const findParentOutcomes = SqlSchema.findAll({
+    Request: ParentOutcomeQuerySchema,
+    Result: SettledOutcomeRowSchema,
+    execute: (req) => sql`
+      SELECT rr.outcome AS outcome, rr.cost_usd AS costUsd
+      FROM routing_runs rr
+      WHERE rr.chosen_tier = 'parent'
+        AND rr.outcome IS NOT NULL
+        AND rr.outcome NOT IN ('cancelled', 'abandoned', 'provider_error')
+        AND (
+          rr.canonical_model = ${req.canonicalModel}
+          OR (
+            ${req.qualifiedModel} IS NOT NULL
+            AND rr.qualified_model = ${req.qualifiedModel}
+            AND (rr.canonical_resolved = 0 OR ${req.canonicalResolved} = 0)
+          )
+          OR (
+            rr.canonical_model IS NULL
+            AND (
+              LOWER(rr.chosen_model) = LOWER(${req.canonicalModel})
+              OR (${req.qualifiedModel} IS NOT NULL AND LOWER(rr.chosen_model) = LOWER(${req.qualifiedModel}))
+            )
+          )
+        )
+      ORDER BY rr.created_at DESC
+      LIMIT ${req.limit}
+    `,
+  });
+
+  return {
+    insertRun,
+    settleRun,
+    markRetried,
+    markRework,
+    insertVector,
+    findSettledVectors,
+    findModelOutcomes,
+    findParentOutcomes,
+  };
 });
 
 export const makeTelemetryRepo = telemetryRepo;

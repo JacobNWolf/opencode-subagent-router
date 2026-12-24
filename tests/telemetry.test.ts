@@ -20,8 +20,10 @@ import {
   noopTelemetryTracker,
   promptsOverlap,
   recordChildEventInStore,
+  recordParentStepFilesInStore,
   settleRunInStore,
   startRunInStore,
+  TelemetryWrite,
   tokenizePrompt,
   trackChildSessionInStore,
 } from '../src/telemetry/tracker';
@@ -37,6 +39,10 @@ type RunRow = {
   agent: string | null;
   parent_model: string;
   chosen_model: string;
+  canonical_model: string | null;
+  qualified_model: string | null;
+  canonical_resolved: number;
+  cost_ratio: number | null;
   chosen_tier: string;
   decision_source: string;
   prompt_hash: string;
@@ -133,6 +139,10 @@ describe('telemetry db', () => {
           agent: 'explore',
           parentModel: 'claude-agent/opus#high',
           chosenModel: 'claude-agent/opus#low',
+          canonicalModel: 'anthropic/claude-opus-5-5#low',
+          qualifiedModel: 'claude-agent/opus#low',
+          canonicalResolved: 1,
+          costRatio: 1,
           chosenTier: 'focused',
           decisionSource: 'evaluator',
           promptHash: hashPrompt('find all routes'),
@@ -176,6 +186,10 @@ describe('telemetry db', () => {
         agent: 'explore',
         parent_model: 'claude-agent/opus#high',
         chosen_model: 'claude-agent/opus#low',
+        canonical_model: 'anthropic/claude-opus-5-5#low',
+        qualified_model: 'claude-agent/opus#low',
+        canonical_resolved: 1,
+        cost_ratio: 1,
         chosen_tier: 'focused',
         decision_source: 'evaluator',
         prompt_hash: hashPrompt('find all routes'),
@@ -211,6 +225,7 @@ describe('telemetry db', () => {
           ['run_provider_err', 'error', 'provider_error'],
           ['run_int', 'interrupted', 'interrupted'],
           ['run_thrash', 'completed', 'thrash'],
+          ['run_rework', 'completed', 'rework'],
           ['run_ok', 'completed', 'ok'],
           ['run_abandoned', 'interrupted', 'abandoned'],
           ['run_cancelled', 'interrupted', 'cancelled'],
@@ -223,6 +238,10 @@ describe('telemetry db', () => {
             agent: 'explore',
             parentModel: 'claude-agent/opus#high',
             chosenModel: 'claude-agent/opus#low',
+            canonicalModel: null,
+            qualifiedModel: null,
+            canonicalResolved: 0,
+            costRatio: null,
             chosenTier: 'focused',
             decisionSource: 'evaluator',
             promptHash: hashPrompt(id),
@@ -258,6 +277,7 @@ describe('telemetry db', () => {
       { id: 'run_int', parent_retried: 1, outcome: 'interrupted' },
       { id: 'run_ok', parent_retried: 1, outcome: 'retried' },
       { id: 'run_provider_err', parent_retried: 1, outcome: 'provider_error' },
+      { id: 'run_rework', parent_retried: 1, outcome: 'rework' },
       { id: 'run_thrash', parent_retried: 1, outcome: 'thrash' },
     ]);
   });
@@ -328,6 +348,10 @@ describe('telemetry db', () => {
             agent: 'explore',
             parentModel: 'p',
             chosenModel: 'c',
+            canonicalModel: null,
+            qualifiedModel: null,
+            canonicalResolved: 0,
+            costRatio: null,
             chosenTier: 'lookup',
             decisionSource: 'parent',
             promptHash: hashPrompt(outcome),
@@ -485,7 +509,7 @@ describe('telemetry tracker reducer', () => {
     [, s3] = recordChildEventInStore(s3, { type: 'session.step.ended', childSession: 'ses_child_1' }, 2000);
     [, s3] = recordChildEventInStore(s3, { type: 'session.tool.failed', childSession: 'ses_child_1' }, 2200);
 
-    const [settleWrite, s4] = settleRunInStore(
+    const [[settleWrite], s4] = settleRunInStore(
       s3,
       { id: 'call_1', status: 'completed', childSession: 'ses_child_1' },
       2500,
@@ -571,7 +595,7 @@ describe('telemetry tracker reducer', () => {
     [, s] = recordChildEventInStore(s, { type: 'session.step.ended', childSession: 'ses_child_a' }, 1600);
 
     // call_b fails without execute.after metadata, using its unambiguous tool.progress binding.
-    const [settleB, afterB] = settleRunInStore(s, { id: 'call_b', status: 'error', childSession: undefined }, 2005);
+    const [[settleB], afterB] = settleRunInStore(s, { id: 'call_b', status: 'error', childSession: undefined }, 2005);
     expect(settleB?._tag).toBe('Settle');
     if (settleB?._tag === 'Settle') {
       expect(settleB.settled).toMatchObject({
@@ -585,7 +609,7 @@ describe('telemetry tracker reducer', () => {
     }
 
     // call_a completes with its own metadata and counters.
-    const [settleA] = settleRunInStore(
+    const [[settleA]] = settleRunInStore(
       afterB,
       { id: 'call_a', status: 'completed', childSession: 'ses_child_a' },
       2500,
@@ -616,7 +640,7 @@ describe('telemetry tracker reducer', () => {
     expect(forgetChildSessionInStore(emptyTrackerStore, 'ses_unknown', 100)[1]).toBe(emptyTrackerStore);
     expect(
       settleRunInStore(emptyTrackerStore, { id: 'call_missing', status: 'completed', childSession: undefined }, 100)[0],
-    ).toBeUndefined();
+    ).toEqual([]);
 
     const [, started] = startRunInStore(
       emptyTrackerStore,
@@ -673,6 +697,7 @@ describe('telemetry tracker reducer', () => {
         noopTelemetryTracker.trackChildSession({ childSession: 'c', parentSession: 'p' }),
         noopTelemetryTracker.bindChildSession({ id: 'call_noop', childSession: 'c' }),
         noopTelemetryTracker.recordChildEvent({ type: 'session.step.ended', childSession: 'c' }),
+        noopTelemetryTracker.recordParentStepFiles({ parentSession: 'p', files: ['a.ts'] }),
         noopTelemetryTracker.forgetChildSession('c'),
         noopTelemetryTracker.recordEnd({ id: 'call_noop', status: 'completed', childSession: undefined }),
         noopTelemetryTracker.checkEscalation({ chosenModel: 'c', agent: 'explore', prompt: 'noop' }),
@@ -703,6 +728,10 @@ describe('telemetry tracker reducer', () => {
           agent: 'research',
           parentModel: 'claude-agent/opus#high',
           chosenModel: 'claude-agent/opus#low',
+          canonicalModel: 'anthropic/claude-opus-5-5#low',
+          qualifiedModel: 'claude-agent/opus#low',
+          canonicalResolved: true,
+          costRatio: 1,
           chosenTier: 'focused',
           decisionSource: 'evaluator',
           prompt: 'inspect config files',
@@ -853,6 +882,10 @@ describe('plugin telemetry integration', () => {
         agent: 'explore',
         parent_model: 'claude-agent/opus#high',
         chosen_model: 'claude-agent/opus#low',
+        canonical_model: 'claude-agent/opus#low',
+        qualified_model: 'claude-agent/opus#low',
+        canonical_resolved: 0,
+        cost_ratio: 1,
         chosen_tier: 'focused',
         decision_source: 'evaluator',
         status: 'completed',
@@ -1368,12 +1401,12 @@ describe('plugin telemetry integration', () => {
       { id: 'call_a', status: 'completed', childSession: 'ses_a', childRunning: true },
       1020,
     );
-    expect(afterA).toBeUndefined();
+    expect(afterA).toEqual([]);
     expect(bindChildSessionInStore(s2, { id: 'call_a', childSession: 'ses_a' })).toBe(s2);
     expect(trackChildSessionInStore(s2, { childSession: 'ses_unrelated', parentSession: 'ses_root' })).toBe(s2);
 
     const [, s3] = recordChildEventInStore(s2, { type: 'session.step.ended', childSession: 'ses_a' }, 1500);
-    const [settleA, s4] = recordChildEventInStore(
+    const [[settleA], s4] = recordChildEventInStore(
       s3,
       { type: 'session.execution.succeeded', childSession: 'ses_a' },
       2500,
@@ -1407,7 +1440,7 @@ describe('plugin telemetry integration', () => {
     expect(f5).toBe(f4);
     expect(f6).toBe(f4);
 
-    const [settleFreeze, f7] = settleRunInStore(
+    const [[settleFreeze], f7] = settleRunInStore(
       f6,
       { id: 'call_freeze', status: 'completed', childSession: 'ses_freeze', childRunning: true },
       12_500,
@@ -1432,7 +1465,7 @@ describe('plugin telemetry integration', () => {
     const d2 = bindChildSessionInStore(d1, { id: 'call_del_running', childSession: 'ses_del_run' });
     const [delRunWrites, d3] = forgetChildSessionInStore(d2, 'ses_del_run', 5500);
     expect(delRunWrites).toEqual([]);
-    const [delRunAfterWrite, d3Settled] = settleRunInStore(
+    const [[delRunAfterWrite], d3Settled] = settleRunInStore(
       d3,
       { id: 'call_del_running', status: 'completed', childSession: 'ses_del_run', childRunning: true },
       5600,
@@ -1452,7 +1485,11 @@ describe('plugin telemetry integration', () => {
     const [, de1] = start(emptyTrackerStore, 'call_del_err', 'delete before error after', 5000);
     const de2 = bindChildSessionInStore(de1, { id: 'call_del_err', childSession: 'ses_del_err' });
     const [, de3] = forgetChildSessionInStore(de2, 'ses_del_err', 5400);
-    const [delErrWrite] = settleRunInStore(de3, { id: 'call_del_err', status: 'error', childSession: undefined }, 5500);
+    const [[delErrWrite]] = settleRunInStore(
+      de3,
+      { id: 'call_del_err', status: 'error', childSession: undefined },
+      5500,
+    );
     expect(delErrWrite?._tag).toBe('Settle');
     if (delErrWrite?._tag === 'Settle') {
       expect(delErrWrite.settled).toMatchObject({
@@ -1529,7 +1566,7 @@ describe('plugin telemetry integration', () => {
     const u2 = trackChildSessionInStore(u1, { childSession: 'ses_del_unbound', parentSession });
     const [uDelWrites, u3] = forgetChildSessionInStore(u2, 'ses_del_unbound', 8300);
     expect(uDelWrites).toEqual([]);
-    const [uAfterWrite, u4] = settleRunInStore(
+    const [[uAfterWrite], u4] = settleRunInStore(
       u3,
       { id: 'call_del_unbound', status: 'completed', childSession: 'ses_del_unbound', childRunning: true },
       8400,
@@ -1555,7 +1592,7 @@ describe('plugin telemetry integration', () => {
       9200,
     );
     const [, uf4] = forgetChildSessionInStore(uf3, 'ses_fail_del', 9300);
-    const [ufAfterWrite, uf5] = settleRunInStore(
+    const [[ufAfterWrite], uf5] = settleRunInStore(
       uf4,
       { id: 'call_fail_del', status: 'completed', childSession: 'ses_fail_del', childRunning: true },
       9400,
@@ -1596,7 +1633,7 @@ describe('plugin telemetry integration', () => {
       { type: 'session.execution.failed', childSession: 'ses_sync_429', transient: true, retryAfterMs: 60_000 },
       1400,
     );
-    const [sync429Write] = settleRunInStore(
+    const [[sync429Write]] = settleRunInStore(
       t3,
       { id: 'call_sync_429', status: 'error', childSession: 'ses_sync_429' },
       1500,
@@ -1625,7 +1662,7 @@ describe('plugin telemetry integration', () => {
       { type: 'session.execution.failed', childSession: 'ses_sync_err', transient: false },
       2200,
     );
-    const [syncErrWrite] = settleRunInStore(
+    const [[syncErrWrite]] = settleRunInStore(
       n3,
       { id: 'call_sync_err', status: 'error', childSession: 'ses_sync_err' },
       2500,
@@ -1648,7 +1685,7 @@ describe('plugin telemetry integration', () => {
       { type: 'session.step.first-token', childSession: 'ses_ttft_host', stepId: 'msg_1', at: 240 },
       5500,
     );
-    const [ttftHostWrite] = settleRunInStore(
+    const [[ttftHostWrite]] = settleRunInStore(
       m4,
       { id: 'call_ttft_host', status: 'completed', childSession: 'ses_ttft_host' },
       5600,
@@ -1681,7 +1718,7 @@ describe('plugin telemetry integration', () => {
       { type: 'session.step.first-token', childSession: 'ses_cross_step', stepId: 'msg_2', at: 900 },
       900,
     );
-    const [crossStepWrite] = settleRunInStore(
+    const [[crossStepWrite]] = settleRunInStore(
       c6,
       { id: 'call_cross_step', status: 'completed', childSession: 'ses_cross_step' },
       950,
@@ -1739,7 +1776,7 @@ describe('plugin telemetry integration', () => {
       },
       800,
     );
-    const [stepSwitchWrite] = settleRunInStore(
+    const [[stepSwitchWrite]] = settleRunInStore(
       b7,
       { id: 'call_step_switch', status: 'completed', childSession: 'ses_step_switch' },
       850,
@@ -1771,7 +1808,11 @@ describe('plugin telemetry integration', () => {
       200,
     );
     expect(ns4).toBe(ns3);
-    const [t3Write] = settleRunInStore(ns4, { id: 'call_no_start', status: 'completed', childSession: undefined }, 250);
+    const [[t3Write]] = settleRunInStore(
+      ns4,
+      { id: 'call_no_start', status: 'completed', childSession: undefined },
+      250,
+    );
     expect(t3Write?._tag).toBe('Settle');
     if (t3Write?._tag === 'Settle') {
       expect(t3Write.notice?.confirmedSuccess).toBeFalse();
@@ -1783,7 +1824,7 @@ describe('plugin telemetry integration', () => {
       id: 'call_unconfirmed_native',
       childSession: 'ses_unconfirmed_native',
     });
-    const [unconfWrite] = settleRunInStore(
+    const [[unconfWrite]] = settleRunInStore(
       unconf2,
       { id: 'call_unconfirmed_native', status: 'completed', childSession: 'ses_unconfirmed_native' },
       350,
@@ -1825,6 +1866,7 @@ describe('plugin telemetry integration', () => {
           transient: true,
           retryAfterMs: 15_000,
         });
+        yield* mem.recordParentStepFiles({ parentSession: 'ses_root', files: ['src/index.ts'] });
         yield* mem.recordStart({
           id: 'mem_2',
           parentSession: 'ses_root',
@@ -1853,5 +1895,276 @@ describe('plugin telemetry integration', () => {
       },
       { chosenModel: 'anthropic/claude-sonnet#low', outcome: 'cancelled', confirmedSuccess: false, settledAt: 1500 },
     ]);
+  });
+
+  test('detects loop-thrash (same file >= 4 steps or bounded >= 20 steps) and file-rework (parent or strictly higher-tier follow-up, ignoring peers)', async () => {
+    // 1. Loop-thrash: same file edited across 4 steps -> thrash; bounded >= 20 steps -> thrash.
+    expect(
+      classifyOutcome({
+        status: 'completed',
+        chosenTier: 'bounded',
+        childSteps: 20,
+        toolErrors: 0,
+        parentRetried: false,
+      }),
+    ).toBe('thrash');
+    expect(
+      classifyOutcome({
+        status: 'completed',
+        chosenTier: 'focused',
+        childSteps: 4,
+        toolErrors: 0,
+        maxFileEdits: 4,
+        parentRetried: false,
+      }),
+    ).toBe('thrash');
+
+    let [, loopStore] = startStepRun(emptyTrackerStore, 'call_loop', 'native', 1000);
+    loopStore = bindChildSessionInStore(loopStore, { id: 'call_loop', childSession: 'ses_loop' });
+    for (let i = 0; i < 4; i += 1) {
+      [, loopStore] = recordChildEventInStore(
+        loopStore,
+        { type: 'session.step.ended', childSession: 'ses_loop', files: ['src/churn.ts', 'src/churn.ts'] },
+        1100 + i * 100,
+      );
+    }
+    const [[loopWrite]] = settleRunInStore(
+      loopStore,
+      { id: 'call_loop', status: 'completed', childSession: 'ses_loop' },
+      1600,
+    );
+    expect(loopWrite?._tag).toBe('Settle');
+    if (loopWrite?._tag === 'Settle') {
+      expect(loopWrite.settled.outcome).toBe('thrash');
+    }
+
+    // 2. File-rework via parent step files (and ignored when called for a child session or with empty files).
+    let [, rwStore] = startStepRun(emptyTrackerStore, 'call_rw_parent', 'native', 2000);
+    rwStore = bindChildSessionInStore(rwStore, { id: 'call_rw_parent', childSession: 'ses_rw_1' });
+    [, rwStore] = recordChildEventInStore(
+      rwStore,
+      { type: 'session.step.ended', childSession: 'ses_rw_1', files: ['src/auth.ts'] },
+      2100,
+    );
+    expect(
+      recordParentStepFilesInStore(rwStore, { parentSession: 'ses_rw_1', files: ['src/auth.ts'] }, 2150)[0],
+    ).toEqual([]);
+    [, rwStore] = settleRunInStore(
+      rwStore,
+      { id: 'call_rw_parent', status: 'completed', childSession: 'ses_rw_1' },
+      2200,
+    );
+    expect(recordParentStepFilesInStore(rwStore, { parentSession: 'ses_root', files: [] }, 2250)[0]).toEqual([]);
+    expect(
+      recordParentStepFilesInStore(rwStore, { parentSession: 'ses_root', files: ['src/other.ts'] }, 2260)[0],
+    ).toEqual([]);
+
+    const [parentReworkWrites, afterParentRework] = recordParentStepFilesInStore(
+      rwStore,
+      { parentSession: 'ses_root', files: ['src/auth.ts'] },
+      5000,
+    );
+    expect(parentReworkWrites).toEqual([TelemetryWrite.MarkRework({ id: 'call_rw_parent' })]);
+    // Second overlapping parent step does not re-emit MarkRework.
+    expect(
+      recordParentStepFilesInStore(afterParentRework, { parentSession: 'ses_root', files: ['src/auth.ts'] }, 6000)[0],
+    ).toEqual([]);
+
+    // 3. Peer lookup subagent touching same file does NOT mark rework, while strictly higher-tier bounded subagent DOES.
+    let [, peerStore] = startRunInStore(
+      emptyTrackerStore,
+      {
+        id: 'call_lookup_1',
+        parentSession: 'ses_root',
+        transport: 'native',
+        agent: 'explore',
+        parentModel: 'anthropic/claude-opus#high',
+        chosenModel: 'anthropic/claude-sonnet#low',
+        chosenTier: 'lookup',
+        decisionSource: 'parent',
+        prompt: 'scan authentication routes',
+      },
+      10_000,
+    );
+    peerStore = bindChildSessionInStore(peerStore, { id: 'call_lookup_1', childSession: 'ses_l1' });
+    [, peerStore] = recordChildEventInStore(
+      peerStore,
+      { type: 'session.step.ended', childSession: 'ses_l1', files: ['src/shared.ts'] },
+      10_100,
+    );
+    [, peerStore] = settleRunInStore(
+      peerStore,
+      { id: 'call_lookup_1', status: 'completed', childSession: 'ses_l1' },
+      10_200,
+    );
+
+    // Same-tier peer lookup with distinct prompt
+    [, peerStore] = startRunInStore(
+      peerStore,
+      {
+        id: 'call_lookup_peer',
+        parentSession: 'ses_root',
+        transport: 'native',
+        agent: 'explore',
+        parentModel: 'anthropic/claude-opus#high',
+        chosenModel: 'anthropic/claude-sonnet#low',
+        chosenTier: 'lookup',
+        decisionSource: 'parent',
+        prompt: 'inspect database migrations',
+      },
+      10_300,
+    );
+    peerStore = bindChildSessionInStore(peerStore, { id: 'call_lookup_peer', childSession: 'ses_l2' });
+    [, peerStore] = recordChildEventInStore(
+      peerStore,
+      { type: 'session.step.ended', childSession: 'ses_l2', files: ['src/shared.ts'] },
+      10_400,
+    );
+    const [peerWrites, afterPeer] = settleRunInStore(
+      peerStore,
+      { id: 'call_lookup_peer', status: 'completed', childSession: 'ses_l2' },
+      10_500,
+    );
+    expect(peerWrites.map((w) => w._tag)).toEqual(['Settle']);
+
+    // Strictly higher-tier bounded follow-up touching same file marks both earlier lookup runs as rework!
+    let [, higherStore] = startRunInStore(
+      afterPeer,
+      {
+        id: 'call_bounded_fix',
+        parentSession: 'ses_root',
+        transport: 'native',
+        agent: 'general',
+        parentModel: 'anthropic/claude-opus#high',
+        chosenModel: 'anthropic/claude-sonnet#low',
+        chosenTier: 'bounded',
+        decisionSource: 'parent',
+        prompt: 'fix bug in shared.ts',
+      },
+      11_000,
+    );
+    higherStore = bindChildSessionInStore(higherStore, { id: 'call_bounded_fix', childSession: 'ses_b1' });
+    [, higherStore] = recordChildEventInStore(
+      higherStore,
+      { type: 'session.step.ended', childSession: 'ses_b1', files: ['src/shared.ts'] },
+      11_100,
+    );
+    const [higherWrites] = settleRunInStore(
+      higherStore,
+      { id: 'call_bounded_fix', status: 'completed', childSession: 'ses_b1' },
+      11_200,
+    );
+    expect(higherWrites.map((w) => w._tag)).toEqual(['MarkRework', 'MarkRework', 'Settle']);
+
+    // 4. End-to-end SQLite persistence: parent step touching subagent file updates SQLite outcome to 'rework',
+    // and aggregate Wilson+utility routing escalates even with vectors.enabled: false!
+    const dir = mkdtempSync(join(tmpdir(), 'subagent-router-rework-agg-'));
+    const dbPath = join(dir, 'runs.db');
+    const queue = Effect.runSync(
+      Queue.unbounded<{ readonly event?: unknown; readonly barrier?: Deferred.Deferred<void> }>(),
+    );
+    const events = Stream.fromQueue(queue).pipe(
+      Stream.mapEffect(({ event, barrier }) =>
+        barrier ? Deferred.succeed(barrier, undefined).pipe(Effect.as(undefined)) : Effect.succeed(event),
+      ),
+      Stream.filter((event): event is NonNullable<typeof event> => event !== undefined),
+    );
+    const emit = (event: unknown) =>
+      Effect.runPromise(
+        Effect.gen(function* () {
+          const barrier = yield* Deferred.make<void>();
+          yield* Queue.offer(queue, { event });
+          yield* Queue.offer(queue, { barrier });
+          yield* Deferred.await(barrier);
+        }),
+      );
+
+    try {
+      const fixture = await setupPlugin({
+        models: [opus, sonnet],
+        events,
+        options: {
+          telemetry: true,
+          telemetryPath: dbPath,
+          vectors: { enabled: false },
+          routes: [
+            {
+              parent: { model: 'claude-agent/opus' },
+              fast: [
+                { model: 'claude-agent/sonnet', variant: 'low' },
+                { model: 'claude-agent/opus', variant: 'low' },
+              ],
+            },
+          ],
+        },
+      });
+
+      // Seed a parent baseline run + 5 reworked runs on sonnet#low (vectors disabled!) -> parent edits same file after each run.
+      await fixture.run(
+        'subagent',
+        { agent: 'explore', prompt: 'parent baseline work', model: 'claude-agent/opus#high' },
+        'ses_root',
+        'agg_parent_1',
+      );
+      await emit({
+        type: 'session.tool.progress',
+        data: { id: 'agg_parent_1', metadata: { sessionID: 'ses_agg_p1' } },
+      });
+      await emit({ type: 'session.step.ended', data: { sessionID: 'ses_agg_p1', cost: 0.2 } });
+      await emit({ type: 'session.execution.succeeded', data: { sessionID: 'ses_agg_p1' } });
+      await fixture.after({
+        id: 'agg_parent_1',
+        tool: 'subagent',
+        sessionID: 'ses_root',
+        status: 'completed',
+        result: { metadata: { sessionID: 'ses_agg_p1' } },
+      });
+
+      for (let i = 1; i <= 5; i += 1) {
+        const callId = `agg_rw_${i}`;
+        const childId = `ses_agg_${i}`;
+        const file = `src/mod_${i}.ts`;
+        await fixture.run(
+          'subagent',
+          { agent: 'explore', prompt: `edit ${file}`, model: 'claude-agent/sonnet#low' },
+          'ses_root',
+          callId,
+        );
+        await emit({ type: 'session.tool.progress', data: { id: callId, metadata: { sessionID: childId } } });
+        await emit({ type: 'session.step.ended', data: { sessionID: childId, files: [file], cost: 0.01 } });
+        await emit({ type: 'session.execution.succeeded', data: { sessionID: childId } });
+        await fixture.after({
+          id: callId,
+          tool: 'subagent',
+          sessionID: 'ses_root',
+          status: 'completed',
+          result: { metadata: { sessionID: childId } },
+        });
+        await emit({ type: 'session.step.ended', data: { sessionID: 'ses_root', files: [file] } });
+      }
+
+      // Wait for SQLite writer to commit all 5 rework outcomes.
+      const deadline = Date.now() + 5000;
+      while (Date.now() < deadline) {
+        if (readRuns(dbPath).filter((row) => row.outcome === 'rework').length >= 5) {
+          break;
+        }
+        await Bun.sleep(10);
+      }
+      expect(readRuns(dbPath).filter((row) => row.outcome === 'rework')).toHaveLength(5);
+
+      // 6th call on sonnet#low escalates via SQLite aggregate Wilson+utility (even with vectors disabled)!
+      const escalated = await fixture.run(
+        'subagent',
+        { agent: 'explore', prompt: 'completely new unrelated task', model: 'claude-agent/sonnet#low' },
+        'ses_root',
+        'agg_esc_6',
+      );
+      expect(escalated.model).toBe('claude-agent/opus#low');
+      expect(fixture.logs.at(-1)).toBe('history_escalated');
+      await fixture.close();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

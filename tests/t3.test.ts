@@ -188,7 +188,7 @@ describe('V2 T3 delegation routing', () => {
 
   test('keeps the parent for architecture work', async () => {
     const fixture = await setupT3({
-      evaluation: { ...cheapEval, choice: 'keep', kind: 'architecture' },
+      evaluation: { ...cheapEval, kind: 'architecture', reasoning: 'deep', scope: 'cross_system' },
     });
     await expectUnchanged(fixture, t3Task());
     expect(fixture.logs.at(-1)).toBe('hard_task');
