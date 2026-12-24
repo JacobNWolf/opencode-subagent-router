@@ -394,6 +394,15 @@ describe('preservesCapabilities', () => {
         }),
       ),
     ).toBeFalse();
+    expect(
+      preservesCapabilities(
+        imageParent,
+        enabled('acme', 'no-image', {
+          capabilities: capabilities({ input: new Set(['text', 'pdf']) }),
+          limits: limits(),
+        }),
+      ),
+    ).toBeFalse();
 
     const multimodalParent = enabled('openai', 'gpt-6.3-astra', {
       capabilities: capabilities({ input: new Set(['text', 'image', 'pdf', 'audio', 'video']) }),

@@ -1,5 +1,5 @@
 import { regex } from 'arkregex';
-import { Data, Deferred, Effect, Fiber, Layer, Match, Queue, Ref, Stream } from 'effect';
+import { Data, Deferred, Effect, Fiber, Iterable, Layer, Match, Option, Queue, Ref, Stream } from 'effect';
 import type { Cause, Scope } from 'effect';
 import { partition } from 'es-toolkit';
 
@@ -55,26 +55,18 @@ export const emptyChildCounters: ChildSessionCounters = {
   terminal: undefined,
 };
 
+type RunBase = {
+  readonly id: string;
+  readonly parentSession: string;
+  readonly agent: string | undefined;
+  readonly chosenTier: ChosenTier;
+  readonly promptTokens: ReadonlySet<string>;
+  readonly startedAt: number;
+};
+
 export type RunState =
-  | {
-      readonly phase: 'pending';
-      readonly id: string;
-      readonly parentSession: string;
-      readonly agent: string | undefined;
-      readonly chosenTier: ChosenTier;
-      readonly promptTokens: ReadonlySet<string>;
-      readonly startedAt: number;
-    }
-  | {
-      readonly phase: 'running' | 'async';
-      readonly id: string;
-      readonly parentSession: string;
-      readonly childSession: string;
-      readonly agent: string | undefined;
-      readonly chosenTier: ChosenTier;
-      readonly promptTokens: ReadonlySet<string>;
-      readonly startedAt: number;
-    };
+  | (RunBase & { readonly phase: 'pending' })
+  | (RunBase & { readonly phase: 'running' | 'async'; readonly childSession: string });
 
 export type RecentSettled = {
   readonly id: string;
@@ -112,8 +104,13 @@ export const applyChildEvent = (
   counters: ChildSessionCounters,
   event: ChildSessionEvent,
   now = 0,
-): ChildSessionCounters =>
-  Match.value(event).pipe(
+): ChildSessionCounters => {
+  // Freeze counters on the first terminal event so trailing steps or duplicate terminals cannot rewrite the outcome.
+  if (counters.terminal !== undefined) {
+    return counters;
+  }
+
+  return Match.value(event).pipe(
     Match.discriminatorsExhaustive('type')({
       'session.step.ended': () => ({ ...counters, childSteps: counters.childSteps + 1 }),
       'session.tool.failed': () => ({ ...counters, toolErrors: counters.toolErrors + 1 }),
@@ -131,6 +128,7 @@ export const applyChildEvent = (
       }),
     }),
   );
+};
 
 export const classifyOutcome = Match.type<{
   readonly status: RunStatus;
@@ -345,8 +343,12 @@ export function trackChildSessionInStore(
     return store;
   }
 
-  const hasActiveParent = [...store.active.values()].some((run) => run.parentSession === input.parentSession);
-  if (!hasActiveParent) {
+  // Only admit speculative counters when the parent has an unbound pending run, not an already-bound async sibling.
+  const hasPendingParent = Iterable.some(
+    store.active.values(),
+    (run) => run.phase === 'pending' && run.parentSession === input.parentSession,
+  );
+  if (!hasPendingParent) {
     return store;
   }
 
@@ -360,21 +362,12 @@ export function bindChildSessionInStore(
   input: { readonly id: string; readonly childSession: string },
 ): TrackerStore {
   const current = store.active.get(input.id);
-  if (!current) {
+  if (!current || current.phase === 'async') {
     return store;
   }
 
   const nextActive = new Map(store.active);
-  nextActive.set(input.id, {
-    phase: 'running',
-    id: current.id,
-    parentSession: current.parentSession,
-    childSession: input.childSession,
-    agent: current.agent,
-    chosenTier: current.chosenTier,
-    promptTokens: current.promptTokens,
-    startedAt: current.startedAt,
-  });
+  nextActive.set(input.id, { ...current, phase: 'running', childSession: input.childSession });
 
   const nextCounters = store.childCounters.has(input.childSession)
     ? store.childCounters
@@ -466,13 +459,10 @@ function finalizeRun(
   return [write, { active: nextActive, childCounters: nextCounters, recent: nextRecent }];
 }
 
-function findAsyncRunByChild(store: TrackerStore, childSession: string): RunState | undefined {
-  for (const run of store.active.values()) {
-    if (run.phase === 'async' && run.childSession === childSession) {
-      return run;
-    }
-  }
-  return undefined;
+function findBoundRunByChild(store: TrackerStore, childSession: string): RunState | undefined {
+  return Option.getOrUndefined(
+    Iterable.findFirst(store.active.values(), (run) => run.phase !== 'pending' && run.childSession === childSession),
+  );
 }
 
 export function recordChildEventInStore(
@@ -486,9 +476,13 @@ export function recordChildEventInStore(
   }
 
   const updated = applyChildEvent(current, event, now);
-  const asyncRun = updated.terminal ? findAsyncRunByChild(store, event.childSession) : undefined;
-  if (asyncRun) {
-    return finalizeRun(store, asyncRun, event.childSession, updated, 'completed', now);
+  if (updated === current) {
+    return [undefined, store];
+  }
+
+  const bound = updated.terminal ? findBoundRunByChild(store, event.childSession) : undefined;
+  if (bound?.phase === 'async') {
+    return finalizeRun(store, bound, event.childSession, updated, 'completed', now);
   }
 
   const nextCounters = new Map(store.childCounters);
@@ -496,26 +490,27 @@ export function recordChildEventInStore(
   return [undefined, { active: store.active, childCounters: nextCounters, recent: store.recent }];
 }
 
-export function applyChildEventInStore(store: TrackerStore, event: ChildSessionEvent, now = 0): TrackerStore {
-  return recordChildEventInStore(store, event, now)[1];
-}
+export function forgetChildSessionInStore(
+  store: TrackerStore,
+  childSession: string,
+  now = 0,
+): readonly [write: TelemetryWrite | undefined, next: TrackerStore] {
+  const bound = findBoundRunByChild(store, childSession);
+  if (bound) {
+    const counters = store.childCounters.get(childSession) ?? emptyChildCounters;
+    const cancelled: ChildSessionCounters = counters.terminal
+      ? counters
+      : { ...counters, terminal: ChildExecutionTerminal.Interrupted({ reason: 'shutdown', endedAt: now }) };
+    return finalizeRun(store, bound, childSession, cancelled, 'completed', now);
+  }
 
-export function forgetChildSessionInStore(store: TrackerStore, childSession: string): TrackerStore {
-  const asyncRun = findAsyncRunByChild(store, childSession);
-  if (!store.childCounters.has(childSession) && !asyncRun) {
-    return store;
+  if (!store.childCounters.has(childSession)) {
+    return [undefined, store];
   }
 
   const nextCounters = new Map(store.childCounters);
   nextCounters.delete(childSession);
-
-  if (!asyncRun) {
-    return { active: store.active, childCounters: nextCounters, recent: store.recent };
-  }
-
-  const nextActive = new Map(store.active);
-  nextActive.delete(asyncRun.id);
-  return { active: nextActive, childCounters: nextCounters, recent: store.recent };
+  return [undefined, { active: store.active, childCounters: nextCounters, recent: store.recent }];
 }
 
 export function settleRunInStore(
@@ -533,22 +528,24 @@ export function settleRunInStore(
     childSession === null ? emptyChildCounters : (store.childCounters.get(childSession) ?? emptyChildCounters);
 
   // Async background subagents return from execute.after while the child is still running; wait for child execution to finish.
-  if (input.status === 'completed' && input.childRunning === true && childSession !== null && !counters.terminal) {
-    const nextActive = new Map(store.active);
-    nextActive.set(current.id, {
-      phase: 'async',
-      id: current.id,
-      parentSession: current.parentSession,
-      childSession,
-      agent: current.agent,
-      chosenTier: current.chosenTier,
-      promptTokens: current.promptTokens,
-      startedAt: current.startedAt,
-    });
-    const nextCounters = store.childCounters.has(childSession)
-      ? store.childCounters
-      : new Map(store.childCounters).set(childSession, emptyChildCounters);
-    return [undefined, { active: nextActive, childCounters: nextCounters, recent: store.recent }];
+  if (input.status === 'completed' && input.childRunning === true) {
+    if (childSession === null) {
+      // Uncorrelatable background launch: settle as cancelled rather than recording a false ok.
+      const cancelled: ChildSessionCounters = {
+        ...counters,
+        terminal: ChildExecutionTerminal.Interrupted({ reason: 'shutdown', endedAt: now }),
+      };
+      return finalizeRun(store, current, null, cancelled, 'completed', now);
+    }
+
+    if (!counters.terminal) {
+      const nextActive = new Map(store.active);
+      nextActive.set(current.id, { ...current, phase: 'async', childSession });
+      const nextCounters = store.childCounters.has(childSession)
+        ? store.childCounters
+        : new Map(store.childCounters).set(childSession, emptyChildCounters);
+      return [undefined, { active: nextActive, childCounters: nextCounters, recent: store.recent }];
+    }
   }
 
   return finalizeRun(store, current, childSession, counters, input.status, now);
@@ -641,6 +638,16 @@ export function makeTelemetryTracker(
 
     const enqueue = (job: RunWriteJob) => Queue.offer(writeQueue, job).pipe(Effect.asVoid);
 
+    const modifyAndEnqueue = (
+      update: (store: TrackerStore) => readonly [write: TelemetryWrite | undefined, next: TrackerStore],
+    ) =>
+      Effect.gen(function* () {
+        const write = yield* Ref.modify(storeRef, update);
+        if (write) {
+          yield* enqueue({ write });
+        }
+      });
+
     return {
       recordStart: (input) =>
         Effect.gen(function* () {
@@ -664,22 +671,10 @@ export function makeTelemetryTracker(
         }),
       trackChildSession: (input) => Ref.update(storeRef, (store) => trackChildSessionInStore(store, input)),
       bindChildSession: (input) => Ref.update(storeRef, (store) => bindChildSessionInStore(store, input)),
-      recordChildEvent: (event) =>
-        Effect.gen(function* () {
-          const write = yield* Ref.modify(storeRef, (store) => recordChildEventInStore(store, event, clock()));
-          if (write) {
-            yield* enqueue({ write });
-          }
-        }),
+      recordChildEvent: (event) => modifyAndEnqueue((store) => recordChildEventInStore(store, event, clock())),
       forgetChildSession: (childSession) =>
-        Ref.update(storeRef, (store) => forgetChildSessionInStore(store, childSession)),
-      recordEnd: (input) =>
-        Effect.gen(function* () {
-          const write = yield* Ref.modify(storeRef, (store) => settleRunInStore(store, input, clock()));
-          if (write) {
-            yield* enqueue({ write });
-          }
-        }),
+        modifyAndEnqueue((store) => forgetChildSessionInStore(store, childSession, clock())),
+      recordEnd: (input) => modifyAndEnqueue((store) => settleRunInStore(store, input, clock())),
       checkEscalation: (input) =>
         Effect.gen(function* () {
           const embedder = vectorOptions.embedder;

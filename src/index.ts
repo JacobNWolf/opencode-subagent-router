@@ -552,16 +552,18 @@ export function attachRouter(
 
           const childEvent = Option.getOrUndefined(decodeChildSessionEvent(event));
           if (childEvent) {
-            const parsedEvent: ChildSessionEvent = Match.value(childEvent.type).pipe(
-              Match.withReturnType<ChildSessionEvent>(),
-              Match.when('session.execution.interrupted', () => ({
-                type: 'session.execution.interrupted',
-                childSession: childEvent.data.sessionID,
-                reason: toInterruptReason(childEvent.data.reason),
-              })),
-              Match.orElse((type) => ({ type, childSession: childEvent.data.sessionID })),
+            const { sessionID, reason } = childEvent.data;
+            return tracker.recordChildEvent(
+              Match.value(childEvent.type).pipe(
+                Match.withReturnType<ChildSessionEvent>(),
+                Match.when('session.execution.interrupted', () => ({
+                  type: 'session.execution.interrupted',
+                  childSession: sessionID,
+                  reason: toInterruptReason(reason),
+                })),
+                Match.orElse((type) => ({ type, childSession: sessionID })),
+              ),
             );
-            return tracker.recordChildEvent(parsedEvent);
           }
 
           return invalidate;
@@ -811,15 +813,15 @@ export function attachRouter(
         return Effect.void;
       }
 
-      const { childSession, childRunning } =
+      const meta =
         event.status === 'completed'
           ? extractChildMetadata(event.result.metadata)
           : { childSession: undefined, childRunning: false };
       return tracker.recordEnd({
         id: event.id,
         status: event.status,
-        childSession,
-        childRunning,
+        childSession: meta.childSession,
+        childRunning: event.tool === 'subagent' && meta.childRunning,
       });
     });
   });

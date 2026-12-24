@@ -4,12 +4,11 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { Effect, Exit, Layer, Queue, Scope, Stream } from 'effect';
+import { Deferred, Effect, Exit, Layer, Queue, Scope, Stream } from 'effect';
 import { SqlClient } from 'effect/sql';
 
 import { defaultTelemetryDbPath, makeTelemetryLayer, makeTelemetryRepo } from '../src/telemetry/db';
 import {
-  applyChildEventInStore,
   bindChildSessionInStore,
   ChildExecutionTerminal,
   classifyOutcome,
@@ -378,9 +377,9 @@ describe('telemetry tracker reducer', () => {
       childSession: 'ses_child_1',
       parentSession: 'ses_root',
     });
-    let s3 = applyChildEventInStore(s2, { type: 'session.step.ended', childSession: 'ses_child_1' });
-    s3 = applyChildEventInStore(s3, { type: 'session.step.ended', childSession: 'ses_child_1' });
-    s3 = applyChildEventInStore(s3, { type: 'session.tool.failed', childSession: 'ses_child_1' });
+    let [, s3] = recordChildEventInStore(s2, { type: 'session.step.ended', childSession: 'ses_child_1' }, 1500);
+    [, s3] = recordChildEventInStore(s3, { type: 'session.step.ended', childSession: 'ses_child_1' }, 2000);
+    [, s3] = recordChildEventInStore(s3, { type: 'session.tool.failed', childSession: 'ses_child_1' }, 2200);
 
     const [settleWrite, s4] = settleRunInStore(
       s3,
@@ -458,13 +457,13 @@ describe('telemetry tracker reducer', () => {
     s = trackChildSessionInStore(s, { childSession: 'ses_child_a', parentSession: 'ses_root' });
     s = bindChildSessionInStore(s, { id: 'call_b', childSession: 'ses_child_b' });
 
-    s = applyChildEventInStore(s, { type: 'session.step.ended', childSession: 'ses_child_b' });
-    s = applyChildEventInStore(s, { type: 'session.tool.failed', childSession: 'ses_child_b' });
-    s = applyChildEventInStore(s, { type: 'session.tool.failed', childSession: 'ses_child_b' });
-    s = applyChildEventInStore(s, { type: 'session.tool.failed', childSession: 'ses_child_b' });
+    [, s] = recordChildEventInStore(s, { type: 'session.step.ended', childSession: 'ses_child_b' }, 1100);
+    [, s] = recordChildEventInStore(s, { type: 'session.tool.failed', childSession: 'ses_child_b' }, 1200);
+    [, s] = recordChildEventInStore(s, { type: 'session.tool.failed', childSession: 'ses_child_b' }, 1300);
+    [, s] = recordChildEventInStore(s, { type: 'session.tool.failed', childSession: 'ses_child_b' }, 1400);
 
-    s = applyChildEventInStore(s, { type: 'session.step.ended', childSession: 'ses_child_a' });
-    s = applyChildEventInStore(s, { type: 'session.step.ended', childSession: 'ses_child_a' });
+    [, s] = recordChildEventInStore(s, { type: 'session.step.ended', childSession: 'ses_child_a' }, 1500);
+    [, s] = recordChildEventInStore(s, { type: 'session.step.ended', childSession: 'ses_child_a' }, 1600);
 
     // call_b fails without execute.after metadata, using its unambiguous tool.progress binding.
     const [settleB, afterB] = settleRunInStore(s, { id: 'call_b', status: 'error', childSession: undefined }, 2005);
@@ -506,10 +505,10 @@ describe('telemetry tracker reducer', () => {
     expect(bindChildSessionInStore(emptyTrackerStore, { id: 'call_missing', childSession: 'ses_child' })).toBe(
       emptyTrackerStore,
     );
-    expect(applyChildEventInStore(emptyTrackerStore, { type: 'session.step.ended', childSession: 'ses_unknown' })).toBe(
-      emptyTrackerStore,
-    );
-    expect(forgetChildSessionInStore(emptyTrackerStore, 'ses_unknown')).toBe(emptyTrackerStore);
+    expect(
+      recordChildEventInStore(emptyTrackerStore, { type: 'session.step.ended', childSession: 'ses_unknown' }, 100)[1],
+    ).toBe(emptyTrackerStore);
+    expect(forgetChildSessionInStore(emptyTrackerStore, 'ses_unknown', 100)[1]).toBe(emptyTrackerStore);
     expect(
       settleRunInStore(emptyTrackerStore, { id: 'call_missing', status: 'completed', childSession: undefined }, 100)[0],
     ).toBeUndefined();
@@ -532,16 +531,21 @@ describe('telemetry tracker reducer', () => {
     const tracked = trackChildSessionInStore(started, { childSession: 'ses_child', parentSession: 'ses_root' });
     expect(trackChildSessionInStore(tracked, { childSession: 'ses_child', parentSession: 'ses_root' })).toBe(tracked);
 
-    const interrupted = applyChildEventInStore(tracked, {
-      type: 'session.execution.interrupted',
-      childSession: 'ses_child',
-      reason: 'inactivity',
-    });
+    const [, interrupted] = recordChildEventInStore(
+      tracked,
+      {
+        type: 'session.execution.interrupted',
+        childSession: 'ses_child',
+        reason: 'inactivity',
+      },
+      1500,
+    );
     expect(interrupted.childCounters.get('ses_child')?.terminal).toEqual(
-      ChildExecutionTerminal.Interrupted({ reason: 'inactivity', endedAt: 0 }),
+      ChildExecutionTerminal.Interrupted({ reason: 'inactivity', endedAt: 1500 }),
     );
 
-    const forgotten = forgetChildSessionInStore(interrupted, 'ses_child');
+    const [forgetWrite, forgotten] = forgetChildSessionInStore(interrupted, 'ses_child', 1600);
+    expect(forgetWrite).toBeUndefined();
     expect(forgotten.childCounters.has('ses_child')).toBe(false);
 
     // No-op tracker methods all resolve cleanly.
@@ -925,13 +929,29 @@ describe('plugin telemetry integration', () => {
   test('defers settlement for async background subagents until child execution finishes', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'subagent-router-async-'));
     const dbPath = join(dir, 'runs.db');
-    const eventQueue = Effect.runSync(Queue.unbounded<unknown>());
-    const offer = (event: unknown) => Effect.runPromise(Queue.offer(eventQueue, event));
+    const eventQueue = Effect.runSync(
+      Queue.unbounded<{ readonly event?: unknown; readonly barrier?: Deferred.Deferred<void> }>(),
+    );
+    const events = Stream.fromQueue(eventQueue).pipe(
+      Stream.mapEffect(({ event, barrier }) =>
+        barrier ? Deferred.succeed(barrier, undefined).pipe(Effect.as(undefined)) : Effect.succeed(event),
+      ),
+      Stream.filter((event): event is NonNullable<typeof event> => event !== undefined),
+    );
+    const emit = (event: unknown) =>
+      Effect.runPromise(
+        Effect.gen(function* () {
+          const barrier = yield* Deferred.make<void>();
+          yield* Queue.offer(eventQueue, { event });
+          yield* Queue.offer(eventQueue, { barrier });
+          yield* Deferred.await(barrier);
+        }),
+      );
 
     try {
       const fixture = await setupPlugin({
         models: [opus, sonnet],
-        events: Stream.fromQueue(eventQueue),
+        events,
         options: { telemetry: true, telemetryPath: dbPath },
       });
 
@@ -942,7 +962,7 @@ describe('plugin telemetry integration', () => {
         'ses_root',
         'call_async_thrash',
       );
-      await offer({ type: 'session.created', data: { sessionID: 'ses_async_1', parentID: 'ses_root' } });
+      await emit({ type: 'session.created', data: { sessionID: 'ses_async_1', parentID: 'ses_root' } });
       await fixture.after({
         id: 'call_async_thrash',
         tool: 'subagent',
@@ -952,13 +972,12 @@ describe('plugin telemetry integration', () => {
       });
 
       // Child runs asynchronously AFTER execute.after has returned.
-      await offer({ type: 'session.step.ended', data: { sessionID: 'ses_async_1' } });
-      await offer({ type: 'session.step.ended', data: { sessionID: 'ses_async_1' } });
-      await offer({ type: 'session.tool.failed', data: { sessionID: 'ses_async_1' } });
-      await offer({ type: 'session.tool.failed', data: { sessionID: 'ses_async_1' } });
-      await offer({ type: 'session.tool.failed', data: { sessionID: 'ses_async_1' } });
-      await offer({ type: 'session.execution.succeeded', data: { sessionID: 'ses_async_1' } });
-      await Bun.sleep(15);
+      await emit({ type: 'session.step.ended', data: { sessionID: 'ses_async_1' } });
+      await emit({ type: 'session.step.ended', data: { sessionID: 'ses_async_1' } });
+      await emit({ type: 'session.tool.failed', data: { sessionID: 'ses_async_1' } });
+      await emit({ type: 'session.tool.failed', data: { sessionID: 'ses_async_1' } });
+      await emit({ type: 'session.tool.failed', data: { sessionID: 'ses_async_1' } });
+      await emit({ type: 'session.execution.succeeded', data: { sessionID: 'ses_async_1' } });
 
       // 2. Async subagent fails after execute.after.
       await fixture.run(
@@ -974,9 +993,8 @@ describe('plugin telemetry integration', () => {
         status: 'completed',
         result: { metadata: { sessionID: 'ses_async_2', status: 'running' } },
       });
-      await offer({ type: 'session.step.ended', data: { sessionID: 'ses_async_2' } });
-      await offer({ type: 'session.execution.failed', data: { sessionID: 'ses_async_2' } });
-      await Bun.sleep(15);
+      await emit({ type: 'session.step.ended', data: { sessionID: 'ses_async_2' } });
+      await emit({ type: 'session.execution.failed', data: { sessionID: 'ses_async_2' } });
 
       // 3. Async subagent finishes fast (execution.succeeded arrives BEFORE execute.after).
       await fixture.run(
@@ -985,10 +1003,9 @@ describe('plugin telemetry integration', () => {
         'ses_root',
         'call_async_race',
       );
-      await offer({ type: 'session.created', data: { sessionID: 'ses_async_3', parentID: 'ses_root' } });
-      await offer({ type: 'session.step.ended', data: { sessionID: 'ses_async_3' } });
-      await offer({ type: 'session.execution.succeeded', data: { sessionID: 'ses_async_3' } });
-      await Bun.sleep(15);
+      await emit({ type: 'session.created', data: { sessionID: 'ses_async_3', parentID: 'ses_root' } });
+      await emit({ type: 'session.step.ended', data: { sessionID: 'ses_async_3' } });
+      await emit({ type: 'session.execution.succeeded', data: { sessionID: 'ses_async_3' } });
       await fixture.after({
         id: 'call_async_race',
         tool: 'subagent',
@@ -1011,17 +1028,46 @@ describe('plugin telemetry integration', () => {
         status: 'completed',
         result: { metadata: { sessionID: 'ses_async_4', status: 'running' } },
       });
-      await offer({
+      await emit({
         type: 'session.execution.interrupted',
         data: { sessionID: 'ses_async_4', reason: 'user' },
       });
-      await Bun.sleep(15);
       await fixture.run(
         'subagent',
         { agent: 'explore', prompt: 'trace websocket reconnect loop carefully' },
         'ses_root',
         'call_async_reask',
       );
+
+      // 5. T3 delegate_task with status="running" settles immediately (never deferred to native execution events).
+      await fixture.run(
+        'mcp__t3_code__delegate_task',
+        { role: 'research', task: 'check t3 delegate settlement' },
+        'ses_root',
+        'call_t3_running',
+      );
+      await fixture.after({
+        id: 'call_t3_running',
+        tool: 'mcp__t3_code__delegate_task',
+        sessionID: 'ses_root',
+        status: 'completed',
+        result: { metadata: { sessionID: 'ses_t3_1', status: 'running' } },
+      });
+
+      // 6. Native running launch with no correlatable childSession settles as cancelled rather than false ok.
+      await fixture.run(
+        'subagent',
+        { agent: 'explore', prompt: 'uncorrelatable background launch' },
+        'ses_root',
+        'call_uncorrelatable',
+      );
+      await fixture.after({
+        id: 'call_uncorrelatable',
+        tool: 'subagent',
+        sessionID: 'ses_root',
+        status: 'completed',
+        result: { metadata: { status: 'running' } },
+      });
 
       await fixture.close();
 
@@ -1051,77 +1097,147 @@ describe('plugin telemetry integration', () => {
         parent_retried: 1,
         outcome: 'interrupted',
       });
+      expect(rows.call_t3_running).toMatchObject({
+        child_session: 'ses_t3_1',
+        status: 'completed',
+        outcome: 'ok',
+      });
+      expect(rows.call_uncorrelatable).toMatchObject({
+        child_session: null,
+        status: 'interrupted',
+        outcome: 'cancelled',
+      });
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
   });
 
-  test('tracks concurrent async children independently and cleans up deleted async sessions', () => {
-    const [, s1] = startRunInStore(
-      emptyTrackerStore,
-      {
-        id: 'call_a',
-        parentSession: 'ses_root',
-        transport: 'native',
-        agent: 'explore',
-        parentModel: 'openai/gpt-6.3-astra#high',
-        chosenModel: 'openai/gpt-6-luna#low',
-        chosenTier: 'lookup',
-        decisionSource: 'parent',
-        prompt: 'first async task',
-      },
-      1000,
-    );
-    const [, s2] = startRunInStore(
-      s1,
-      {
-        id: 'call_b',
-        parentSession: 'ses_root',
-        transport: 'native',
-        agent: 'explore',
-        parentModel: 'openai/gpt-6.3-astra#high',
-        chosenModel: 'openai/gpt-6-luna#low',
-        chosenTier: 'lookup',
-        decisionSource: 'parent',
-        prompt: 'second async task',
-      },
-      1010,
-    );
+  test('enforces monotonic async phase, frozen terminals, sibling isolation, early-terminal timestamps, and deletion settlement', () => {
+    const parentSession = 'ses_root';
+    const start = (store: typeof emptyTrackerStore, id: string, prompt: string, now: number) =>
+      startRunInStore(
+        store,
+        {
+          id,
+          parentSession,
+          transport: 'native',
+          agent: 'explore',
+          parentModel: 'openai/gpt-6.3-astra#high',
+          chosenModel: 'openai/gpt-6-luna#low',
+          chosenTier: 'lookup',
+          decisionSource: 'parent',
+          prompt,
+        },
+        now,
+      );
 
-    const [afterA, s3] = settleRunInStore(
-      s2,
+    // 1. Delayed tool.progress after execute.after cannot demote async -> running; unrelated sibling session is ignored.
+    const [, s1] = start(emptyTrackerStore, 'call_a', 'first async task', 1000);
+    const [afterA, s2] = settleRunInStore(
+      s1,
       { id: 'call_a', status: 'completed', childSession: 'ses_a', childRunning: true },
       1020,
     );
     expect(afterA).toBeUndefined();
-    const [afterB, s4] = settleRunInStore(
-      s3,
-      { id: 'call_b', status: 'completed', childSession: 'ses_b', childRunning: true },
-      1025,
-    );
-    expect(afterB).toBeUndefined();
+    expect(bindChildSessionInStore(s2, { id: 'call_a', childSession: 'ses_a' })).toBe(s2);
+    expect(trackChildSessionInStore(s2, { childSession: 'ses_unrelated', parentSession: 'ses_root' })).toBe(s2);
 
-    const [, s5] = recordChildEventInStore(s4, { type: 'session.step.ended', childSession: 'ses_b' }, 1500);
-    const [settleB, s6] = recordChildEventInStore(
-      s5,
-      { type: 'session.execution.succeeded', childSession: 'ses_b' },
-      2510,
+    const [, s3] = recordChildEventInStore(s2, { type: 'session.step.ended', childSession: 'ses_a' }, 1500);
+    const [settleA, s4] = recordChildEventInStore(
+      s3,
+      { type: 'session.execution.succeeded', childSession: 'ses_a' },
+      2500,
     );
-    expect(settleB?._tag).toBe('Settle');
-    if (settleB?._tag === 'Settle') {
-      expect(settleB.settled).toMatchObject({
-        id: 'call_b',
-        childSession: 'ses_b',
+    expect(settleA?._tag).toBe('Settle');
+    if (settleA?._tag === 'Settle') {
+      expect(settleA.settled).toMatchObject({
+        id: 'call_a',
+        childSession: 'ses_a',
         durationMs: 1500,
         childSteps: 1,
         outcome: 'ok',
       });
     }
-    expect(s6.active.has('call_a')).toBeTrue();
-    expect(s6.active.has('call_b')).toBeFalse();
 
-    const s7 = forgetChildSessionInStore(s6, 'ses_a');
-    expect(s7.active.has('call_a')).toBeFalse();
-    expect(s7.childCounters.has('ses_a')).toBeFalse();
+    // 2. Duplicate terminal events and trailing steps before execute.after freeze on the first terminal event and timestamp.
+    const [, f1] = start(s4, 'call_freeze', 'verify frozen terminal state', 10_000);
+    const f2 = trackChildSessionInStore(f1, { childSession: 'ses_freeze', parentSession: 'ses_root' });
+    const [, f3] = recordChildEventInStore(f2, { type: 'session.step.ended', childSession: 'ses_freeze' }, 10_500);
+    const [, f4] = recordChildEventInStore(
+      f3,
+      { type: 'session.execution.failed', childSession: 'ses_freeze' },
+      11_200,
+    );
+    const [, f5] = recordChildEventInStore(
+      f4,
+      { type: 'session.execution.succeeded', childSession: 'ses_freeze' },
+      11_800,
+    );
+    const [, f6] = recordChildEventInStore(f5, { type: 'session.step.ended', childSession: 'ses_freeze' }, 11_900);
+    expect(f5).toBe(f4);
+    expect(f6).toBe(f4);
+
+    const [settleFreeze, f7] = settleRunInStore(
+      f6,
+      { id: 'call_freeze', status: 'completed', childSession: 'ses_freeze', childRunning: true },
+      12_500,
+    );
+    expect(settleFreeze?._tag).toBe('Settle');
+    if (settleFreeze?._tag === 'Settle') {
+      expect(settleFreeze.settled).toMatchObject({
+        id: 'call_freeze',
+        status: 'error',
+        durationMs: 1200,
+        childSteps: 1,
+        outcome: 'error',
+      });
+    }
+
+    // Early terminal timestamp (11_200) controls the 120s retry window (131_201 is past cutoff, even though after ran at 12_500).
+    const [retryAfterWindow] = start(f7, 'call_late_retry', 'verify frozen terminal state', 131_201);
+    expect(retryAfterWindow.map((write) => write._tag)).toEqual(['Insert']);
+
+    // 3. Deletion before execute.after (bound running) and after deferral (bound async) both settle as cancelled with zero leak.
+    const [, d1] = start(emptyTrackerStore, 'call_del_running', 'delete before after', 5000);
+    const d2 = bindChildSessionInStore(d1, { id: 'call_del_running', childSession: 'ses_del_run' });
+    const [delRunWrite, d3] = forgetChildSessionInStore(d2, 'ses_del_run', 5500);
+    expect(delRunWrite?._tag).toBe('Settle');
+    if (delRunWrite?._tag === 'Settle') {
+      expect(delRunWrite.settled).toMatchObject({
+        id: 'call_del_running',
+        childSession: 'ses_del_run',
+        status: 'interrupted',
+        durationMs: 500,
+        outcome: 'cancelled',
+      });
+    }
+    expect(d3.active.has('call_del_running')).toBeFalse();
+    expect(
+      settleRunInStore(
+        d3,
+        { id: 'call_del_running', status: 'completed', childSession: 'ses_del_run', childRunning: true },
+        5600,
+      )[0],
+    ).toBeUndefined();
+
+    const [, d4] = start(emptyTrackerStore, 'call_del_async', 'delete after deferral', 6000);
+    const [, d5] = settleRunInStore(
+      d4,
+      { id: 'call_del_async', status: 'completed', childSession: 'ses_del_async', childRunning: true },
+      6010,
+    );
+    const [delAsyncWrite, d6] = forgetChildSessionInStore(d5, 'ses_del_async', 7000);
+    expect(delAsyncWrite?._tag).toBe('Settle');
+    if (delAsyncWrite?._tag === 'Settle') {
+      expect(delAsyncWrite.settled).toMatchObject({
+        id: 'call_del_async',
+        childSession: 'ses_del_async',
+        status: 'interrupted',
+        durationMs: 1000,
+        outcome: 'cancelled',
+      });
+    }
+    expect(d6.active.has('call_del_async')).toBeFalse();
+    expect(d6.childCounters.has('ses_del_async')).toBeFalse();
   });
 });

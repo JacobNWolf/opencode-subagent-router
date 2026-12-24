@@ -1293,8 +1293,8 @@ describe('resolveFast', () => {
     ]);
   });
 
-  test('resolves upstream lab list prices for subscription providers beyond claude-agent', () => {
-    const modelsDev = syntheticCatalog([
+  test('resolves upstream lab list prices for subscription providers across omitted, zero, and zero-listed costs', () => {
+    const baseModelsDev = syntheticCatalog([
       {
         canonicalID: 'google/gemini-4-neon',
         family: 'gemini',
@@ -1312,58 +1312,105 @@ describe('resolveFast', () => {
       ['google/gemini-4-neon', 'Gemini 4 Neon'],
       ['google/gemini-4-hydrogen', 'Gemini 4 Hydrogen'],
     ] as const) {
-      modelsDev.models[id] = { ...modelsDev.models[id]!, name, limit: { context: 1_048_576 } };
+      baseModelsDev.models[id] = { ...baseModelsDev.models[id]!, name, limit: { context: 1_048_576 } };
     }
 
-    const enabled = [
-      omit(
-        enabledModel('google-ai-plan', 'gemini-4-neon', baseSchedule(0, 0), {
-          name: 'Gemini 4 Neon',
-          family: 'gemini',
-          releaseDate: '2026-11-18',
-          limits: { context: 1_048_576, output: 65_536 },
-        }),
-        ['cost'],
-      ),
-      omit(
-        enabledModel('google-ai-plan', 'gemini-4-hydrogen', baseSchedule(0, 0), {
-          name: 'Gemini 4 Hydrogen',
-          family: 'gemini',
-          releaseDate: '2026-11-12',
-          limits: { context: 1_048_576, output: 65_536 },
-        }),
-        ['cost'],
-      ),
-    ];
+    const withZeroProviderListing = structuredClone(baseModelsDev);
+    withZeroProviderListing.providers['google-ai-plan'] = {
+      id: 'google-ai-plan',
+      env: [],
+      npm: 'none',
+      name: 'Google AI Plan',
+      doc: 'https://example.test',
+      models: {
+        'gemini-4-neon': providerModel('gemini-4-neon', 'gemini', { input: 0, output: 0 }),
+        'gemini-4-hydrogen': providerModel('gemini-4-hydrogen', 'gemini', { input: 0, output: 0 }),
+      },
+    };
 
-    expect(
-      resolveFastDecision({ providerID: 'google-ai-plan', modelID: 'gemini-4-neon', variant: 'high' }, enabled, {
-        modelsDev,
-      }),
-    ).toMatchObject({
-      reason: 'same_generation_cheaper',
-      rungs: [
-        { providerID: 'google-ai-plan', modelID: 'gemini-4-hydrogen', variant: 'low' },
-        { providerID: 'google-ai-plan', modelID: 'gemini-4-neon', variant: 'low' },
-      ],
-    });
+    const geminiPlans = [
+      ['gemini-4-neon', 'Gemini 4 Neon', '2026-11-18'],
+      ['gemini-4-hydrogen', 'Gemini 4 Hydrogen', '2026-11-12'],
+    ] as const;
+
+    for (const [includeZeroCost, modelsDev] of [
+      [false, baseModelsDev],
+      [true, baseModelsDev],
+      [false, withZeroProviderListing],
+      [true, withZeroProviderListing],
+    ] as const) {
+      const enabled = geminiPlans.map(([id, name, releaseDate]) => {
+        const base = enabledModel('google-ai-plan', id, baseSchedule(0, 0), {
+          name,
+          family: 'gemini',
+          releaseDate,
+          limits: { context: 1_048_576, output: 65_536 },
+        });
+        return includeZeroCost ? base : omit(base, ['cost']);
+      });
+
+      expect(
+        resolveFastDecision({ providerID: 'google-ai-plan', modelID: 'gemini-4-neon', variant: 'high' }, enabled, {
+          modelsDev,
+        }),
+      ).toMatchObject({
+        reason: 'same_generation_cheaper',
+        rungs: [
+          { providerID: 'google-ai-plan', modelID: 'gemini-4-hydrogen', variant: 'low' },
+          { providerID: 'google-ai-plan', modelID: 'gemini-4-neon', variant: 'low' },
+        ],
+      });
+    }
   });
 
-  test('preserves non-zero gateway prices when falling back to upstream lab metadata', () => {
+  test('preserves non-zero gateway prices over both upstream and provider listings, and keeps free models on mixed gateways', () => {
     const modelsDev = syntheticCatalog([
       { canonicalID: 'acme/nebula-9-grand', family: 'nebula-grand', cost: { input: 12, output: 48 } },
       { canonicalID: 'acme/nebula-9-small', family: 'nebula-small', cost: { input: 1, output: 4 } },
     ]);
-    const enabled = [
+    const withProviderListing = structuredClone(modelsDev);
+    withProviderListing.providers['custom-gateway'] = {
+      id: 'custom-gateway',
+      env: [],
+      npm: 'none',
+      name: 'Custom Gateway',
+      doc: 'https://example.test',
+      models: {
+        'acme/nebula-9-grand': providerModel('acme/nebula-9-grand', 'nebula-grand', { input: 12, output: 48 }),
+        'acme/nebula-9-small': providerModel('acme/nebula-9-small', 'nebula-small', { input: 1, output: 4 }),
+      },
+    };
+
+    const invertedGateway = [
       enabledModel('custom-gateway', 'acme/nebula-9-grand', baseSchedule(10, 40), { family: 'nebula-grand' }),
-      // Custom gateway prices the small model higher than parent; must not be overridden by acme's cheaper list price.
+      // Gateway prices the small model higher than parent; neither upstream nor provider listing may override it.
       enabledModel('custom-gateway', 'acme/nebula-9-small', baseSchedule(15, 60), { family: 'nebula-small' }),
     ];
+    for (const catalog of [modelsDev, withProviderListing]) {
+      expect(
+        resolveFastDecision(
+          { providerID: 'custom-gateway', modelID: 'acme/nebula-9-grand', variant: 'high' },
+          invertedGateway,
+          { modelsDev: catalog },
+        ),
+      ).toMatchObject({
+        reason: 'same_model_low',
+        rungs: [{ providerID: 'custom-gateway', modelID: 'acme/nebula-9-grand', variant: 'low' }],
+        details: { crossModel: 'no_eligible_candidate' },
+      });
+    }
 
+    // Mixed free/paid gateway: a genuinely free (0/0) parent must not downgrade to a paid sibling.
+    const mixedGateway = [
+      enabledModel('custom-gateway', 'acme/nebula-9-grand', baseSchedule(0, 0), { family: 'nebula-grand' }),
+      enabledModel('custom-gateway', 'acme/nebula-9-small', baseSchedule(5, 20), { family: 'nebula-small' }),
+    ];
     expect(
-      resolveFastDecision({ providerID: 'custom-gateway', modelID: 'acme/nebula-9-grand', variant: 'high' }, enabled, {
-        modelsDev,
-      }),
+      resolveFastDecision(
+        { providerID: 'custom-gateway', modelID: 'acme/nebula-9-grand', variant: 'high' },
+        mixedGateway,
+        { modelsDev },
+      ),
     ).toMatchObject({
       reason: 'same_model_low',
       rungs: [{ providerID: 'custom-gateway', modelID: 'acme/nebula-9-grand', variant: 'low' }],

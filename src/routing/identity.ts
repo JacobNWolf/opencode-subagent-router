@@ -1,6 +1,6 @@
 import type { Catalog, Modality, ModelMetadata } from '@opencode-ai/models';
 import { regex } from 'arkregex';
-import { Match } from 'effect';
+import { Iterable, Match } from 'effect';
 import { compact, uniq } from 'es-toolkit';
 
 import type { CanonicalIdentity, EnabledModel, ModelRef } from './types';
@@ -271,12 +271,7 @@ export function sameGeneration(left: CanonicalIdentity, right: CanonicalIdentity
 }
 
 function isSubset<T>(required: ReadonlySet<T>, available: ReadonlySet<T>): boolean {
-  for (const item of required) {
-    if (!available.has(item)) {
-      return false;
-    }
-  }
-  return true;
+  return !Iterable.some(required, (item) => !available.has(item));
 }
 
 const MIN_SUBAGENT_CONTEXT = 200_000;
@@ -284,12 +279,7 @@ const MIN_SUBAGENT_OUTPUT = 32_768;
 const SUBAGENT_INPUT_MODALITIES: ReadonlySet<Modality> = new Set(['text', 'image', 'pdf']);
 
 function preservesSubagentInput(required: ReadonlySet<Modality>, available: ReadonlySet<Modality>): boolean {
-  for (const item of required) {
-    if (SUBAGENT_INPUT_MODALITIES.has(item) && !available.has(item)) {
-      return false;
-    }
-  }
-  return true;
+  return !Iterable.some(required, (item) => SUBAGENT_INPUT_MODALITIES.has(item) && !available.has(item));
 }
 
 export function preservesCapabilities(parent: EnabledModel, candidate: EnabledModel): boolean {

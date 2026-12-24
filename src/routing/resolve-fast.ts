@@ -1,6 +1,6 @@
 import type { Catalog, Model as ModelsDevModel } from '@opencode-ai/models';
 import { regex } from 'arkregex';
-import { compact as compactArray, isEqual, minBy, sortBy, uniqBy, uniqWith } from 'es-toolkit';
+import { compact as compactArray, groupBy, isEqual, minBy, sortBy, uniqBy, uniqWith } from 'es-toolkit';
 
 import { compact } from '../compact';
 import { canonicalIdentityOf, labOf, preservesCapabilities, resolveCanonicalID, sameGeneration } from './identity';
@@ -162,26 +162,37 @@ function isZeroPriced(schedule: PriceSchedule): boolean {
   return schedule.bands.every((band) => band.price.input === 0 && band.price.output === 0);
 }
 
-/** Prefer Models.dev list prices when OpenCode omits cost or reports subscription/non-list rates. */
+function isNonZeroPriced(schedule: PriceSchedule | undefined): schedule is PriceSchedule {
+  return schedule !== undefined && !isZeroPriced(schedule);
+}
+
+/**
+ * Prefer OpenCode's actual non-zero prices (upgrading to Models.dev tiers when base prices agree),
+ * and fall back to provider or upstream lab list prices only for unpriced or subscription providers.
+ */
 function actualCost(
   enabled: EnabledModel,
   providerSource: ModelsDevModel | undefined,
   upstreamSource: ModelsDevModel | undefined,
+  subscriptionProvider: boolean,
 ): PriceSchedule | undefined {
   const openCode = enabled.cost;
-  if (providerSource) {
-    const listed = priceScheduleOf(providerSource.cost);
-    if (openCode && listed && listedCostAgrees(openCode, listed)) {
-      return listed;
+  const providerListed = providerSource ? priceScheduleOf(providerSource.cost) : undefined;
+  if (isNonZeroPriced(openCode)) {
+    if (providerListed && listedCostAgrees(openCode, providerListed)) {
+      return providerListed;
     }
-    return listed ?? openCode;
+    return openCode;
+  }
+
+  // On a mixed free/paid gateway, keep genuinely free (0/0) offerings at zero instead of substituting list prices.
+  if (openCode !== undefined && !subscriptionProvider) {
+    return openCode;
   }
 
   const upstreamListed = upstreamSource ? priceScheduleOf(upstreamSource.cost) : undefined;
-  if (!openCode || isZeroPriced(openCode)) {
-    return upstreamListed ?? openCode;
-  }
-  return openCode;
+  const candidates = compactArray([providerListed, upstreamListed]);
+  return candidates.find(isNonZeroPriced) ?? candidates[0] ?? openCode;
 }
 
 function withActualCost(enabled: EnabledModel, cost: PriceSchedule | undefined): EnabledModel {
@@ -260,14 +271,17 @@ function buildProfiles(enabledModels: ReadonlyArray<EnabledModel>, catalog: Cata
     marketCostsByCatalog.set(catalog, market);
   }
 
+  const byProvider = groupBy(enabledModels, (model) => model.providerID);
+
   return enabledModels.map((enabled) => {
     const canonicalID = resolveCanonicalID(enabled, catalog);
     const providerSource = uniqueSourceModel(enabled, catalog);
-    const upstreamSource = providerSource ? undefined : upstreamSourceModel(canonicalID, catalog);
+    const upstreamSource = upstreamSourceModel(canonicalID, catalog);
     const source = providerSource ?? upstreamSource;
     const family = familyOf(enabled, source, canonicalID, catalog);
     const canonical = canonicalID ? canonicalIdentityOf(canonicalID, family) : undefined;
-    const cost = actualCost(enabled, providerSource, upstreamSource);
+    const subscriptionProvider = !(byProvider[enabled.providerID] ?? []).some((model) => isNonZeroPriced(model.cost));
+    const cost = actualCost(enabled, providerSource, upstreamSource, subscriptionProvider);
     const marketEstimate = canonical ? market.get(canonical.id) : undefined;
 
     return compact({
