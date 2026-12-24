@@ -1,5 +1,24 @@
 # @jacobwolf/opencode-subagent-router
 
+## 0.8.0
+
+### Minor Changes
+
+- bf6917f: Add rich step telemetry, a short-TTL circuit breaker, per-session instruction pinning, and lower-effort lookup defaults:
+
+  - Record token usage (input, output, reasoning, cache read, and cache write), cost in USD, step-1 time to first token, finish reason, and changed files for each subagent run in SQLite (migration `0004`). Classify runs that end with finish reason `length` as `thrash`.
+  - Classify transient provider errors (HTTP `408`, `429`, `5xx`, `529`, or positive `retryAfterMs`) as `provider_error`, exclude them from vector history escalation, and trip a short in-memory cooldown per model so native `subagent`, fallback evaluator, and T3 `delegate_task` calls step up to the next healthy rung or parent model. Clear cooldowns only after a newer confirmed child success.
+  - Pin routing instructions per root session and parent model so background catalog refreshes do not rewrite `session.instructions` mid-session and break the parent KV prefix cache, while keeping the circuit breaker and catalog price/variant checks active.
+  - Prefer `none`, then `minimal`, then `low` reasoning effort on `lookup` rungs when supported by the model, and filter explicit route variants against known catalog models.
+
+- b598013: Add retry-adjusted utility routing, structured fallback evaluation, rework signals, collapsed automatic ladders, and telemetry CLI commands:
+
+  - Limit automatic cross-model ladders to at most 3 rungs: cheapest `lookup`, strongest cross-model `bounded`, and optional same-model `focused`. Keep explicit `routes` unchanged.
+  - Replace index selection in the fallback evaluator with a model-agnostic 5-field JSON assessment (`kind`, `scope`, `reasoning`, `edits`, `confidence`), and map each task upward-only onto the active ladder.
+  - Add top-level `costWeight` (`0` to `2`, default `0.25`) and hierarchical two-tier escalation across all telemetry users: check similarity-weighted vector neighbors first (`>= 3` samples), then fall back to per-`(canonical_model, agent)` SQLite aggregates (`>= 5` samples). Use a 90% one-sided Wilson upper bound and observed `cost_usd` ratios to step up across healthy rungs until utility passes or the parent model is used.
+  - Add SQLite migration `0005` (`canonical_model`, `qualified_model`, `canonical_resolved`, `parent_canonical_model`, `parent_canonical_resolved`, `cost_ratio`, `settled_at`, `outcome_updated_at`), detect loop thrash on `>= 4` same-file step edits or `>= 20` steps on `bounded` runs, and mark downgraded `ok` runs as `rework` when the parent session or a strictly higher-tier subagent edits the same files within 2 minutes.
+  - Add read-only `stats` and `eval` CLI subcommands (`npx @jacobwolf/opencode-subagent-router@latest stats|eval`) to inspect Wilson 80% CIs, TTFT, cache hits, cost savings, and offline `costWeight` replay.
+
 ## 0.7.2
 
 ### Patch Changes
