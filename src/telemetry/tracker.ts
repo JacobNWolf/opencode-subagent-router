@@ -47,6 +47,8 @@ export type ChildSessionCounters = {
   readonly childSteps: number;
   readonly toolErrors: number;
   readonly terminal: ChildExecutionTerminal | undefined;
+  /** Parent session for speculatively tracked counters; cleared once bound to a run. */
+  readonly speculativeParent?: string | undefined;
 };
 
 export const emptyChildCounters: ChildSessionCounters = {
@@ -335,6 +337,44 @@ export function startRunInStore(
   return [writes, { active: nextActive, childCounters: store.childCounters, recent: nextRecent }];
 }
 
+function hasPendingRunForParent(active: ReadonlyMap<string, RunState>, parentSession: string): boolean {
+  return Iterable.some(active.values(), (run) => run.phase === 'pending' && run.parentSession === parentSession);
+}
+
+function pruneSpeculativeCounters(
+  counters: ReadonlyMap<string, ChildSessionCounters>,
+  active: ReadonlyMap<string, RunState>,
+  parentSession: string,
+): ReadonlyMap<string, ChildSessionCounters> {
+  if (hasPendingRunForParent(active, parentSession)) {
+    return counters;
+  }
+
+  let next: Map<string, ChildSessionCounters> | undefined;
+  for (const [childSession, entry] of counters) {
+    if (entry.speculativeParent === parentSession) {
+      next ??= new Map(counters);
+      next.delete(childSession);
+    }
+  }
+  return next ?? counters;
+}
+
+function bindCounters(
+  counters: ReadonlyMap<string, ChildSessionCounters>,
+  childSession: string,
+): Map<string, ChildSessionCounters> {
+  const existing = counters.get(childSession);
+  const next = new Map(counters);
+  next.set(
+    childSession,
+    existing
+      ? { childSteps: existing.childSteps, toolErrors: existing.toolErrors, terminal: existing.terminal }
+      : emptyChildCounters,
+  );
+  return next;
+}
+
 export function trackChildSessionInStore(
   store: TrackerStore,
   input: { readonly childSession: string; readonly parentSession: string },
@@ -344,16 +384,12 @@ export function trackChildSessionInStore(
   }
 
   // Only admit speculative counters when the parent has an unbound pending run, not an already-bound async sibling.
-  const hasPendingParent = Iterable.some(
-    store.active.values(),
-    (run) => run.phase === 'pending' && run.parentSession === input.parentSession,
-  );
-  if (!hasPendingParent) {
+  if (!hasPendingRunForParent(store.active, input.parentSession)) {
     return store;
   }
 
   const nextCounters = new Map(store.childCounters);
-  nextCounters.set(input.childSession, emptyChildCounters);
+  nextCounters.set(input.childSession, { ...emptyChildCounters, speculativeParent: input.parentSession });
   return { active: store.active, childCounters: nextCounters, recent: store.recent };
 }
 
@@ -369,9 +405,8 @@ export function bindChildSessionInStore(
   const nextActive = new Map(store.active);
   nextActive.set(input.id, { ...current, phase: 'running', childSession: input.childSession });
 
-  const nextCounters = store.childCounters.has(input.childSession)
-    ? store.childCounters
-    : new Map(store.childCounters).set(input.childSession, emptyChildCounters);
+  const boundCounters = bindCounters(store.childCounters, input.childSession);
+  const nextCounters = pruneSpeculativeCounters(boundCounters, nextActive, current.parentSession);
 
   return { active: nextActive, childCounters: nextCounters, recent: store.recent };
 }
@@ -429,6 +464,7 @@ function finalizeRun(
   if (childSession !== null) {
     nextCounters.delete(childSession);
   }
+  const prunedCounters = pruneSpeculativeCounters(nextCounters, nextActive, current.parentSession);
 
   const cutoff = resolved.endedAt - RETRY_WINDOW_MS;
   const nextRecent = [
@@ -456,7 +492,7 @@ function finalizeRun(
     },
   });
 
-  return [write, { active: nextActive, childCounters: nextCounters, recent: nextRecent }];
+  return [write, { active: nextActive, childCounters: prunedCounters, recent: nextRecent }];
 }
 
 function findBoundRunByChild(store: TrackerStore, childSession: string): RunState | undefined {
@@ -504,8 +540,22 @@ export function forgetChildSessionInStore(
     return finalizeRun(store, bound, childSession, cancelled, 'completed', now);
   }
 
-  if (!store.childCounters.has(childSession)) {
+  const existing = store.childCounters.get(childSession);
+  if (!existing) {
     return [undefined, store];
+  }
+
+  // Retain frozen terminal state while the owning parent still has a pending run so execute.after settles cleanly.
+  if (existing.speculativeParent && hasPendingRunForParent(store.active, existing.speculativeParent)) {
+    if (existing.terminal) {
+      return [undefined, store];
+    }
+    const nextCounters = new Map(store.childCounters);
+    nextCounters.set(childSession, {
+      ...existing,
+      terminal: ChildExecutionTerminal.Interrupted({ reason: 'shutdown', endedAt: now }),
+    });
+    return [undefined, { active: store.active, childCounters: nextCounters, recent: store.recent }];
   }
 
   const nextCounters = new Map(store.childCounters);
@@ -541,9 +591,8 @@ export function settleRunInStore(
     if (!counters.terminal) {
       const nextActive = new Map(store.active);
       nextActive.set(current.id, { ...current, phase: 'async', childSession });
-      const nextCounters = store.childCounters.has(childSession)
-        ? store.childCounters
-        : new Map(store.childCounters).set(childSession, emptyChildCounters);
+      const boundCounters = bindCounters(store.childCounters, childSession);
+      const nextCounters = pruneSpeculativeCounters(boundCounters, nextActive, current.parentSession);
       return [undefined, { active: nextActive, childCounters: nextCounters, recent: store.recent }];
     }
   }

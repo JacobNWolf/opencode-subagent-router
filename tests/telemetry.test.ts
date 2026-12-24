@@ -546,7 +546,10 @@ describe('telemetry tracker reducer', () => {
 
     const [forgetWrite, forgotten] = forgetChildSessionInStore(interrupted, 'ses_child', 1600);
     expect(forgetWrite).toBeUndefined();
-    expect(forgotten.childCounters.has('ses_child')).toBe(false);
+    // Already-terminal speculative entry stays frozen while call_1 is still pending, then drops when no pending run exists.
+    expect(forgotten).toBe(interrupted);
+    const [, afterOrphanCleanup] = forgetChildSessionInStore({ ...interrupted, active: new Map() }, 'ses_child', 1700);
+    expect(afterOrphanCleanup.childCounters.has('ses_child')).toBe(false);
 
     // No-op tracker methods all resolve cleanly.
     await Effect.runPromise(
@@ -1239,5 +1242,67 @@ describe('plugin telemetry integration', () => {
     }
     expect(d6.active.has('call_del_async')).toBeFalse();
     expect(d6.childCounters.has('ses_del_async')).toBeFalse();
+
+    // 4. Unbound session.created -> session.deleted -> execute.after(running) settles immediately (preserving early failure).
+    const [, u1] = start(emptyTrackerStore, 'call_del_unbound', 'delete before after unbound', 8000);
+    const u2 = trackChildSessionInStore(u1, { childSession: 'ses_del_unbound', parentSession });
+    const [uDelWrite, u3] = forgetChildSessionInStore(u2, 'ses_del_unbound', 8300);
+    expect(uDelWrite).toBeUndefined();
+    const [uAfterWrite, u4] = settleRunInStore(
+      u3,
+      { id: 'call_del_unbound', status: 'completed', childSession: 'ses_del_unbound', childRunning: true },
+      8400,
+    );
+    expect(uAfterWrite?._tag).toBe('Settle');
+    if (uAfterWrite?._tag === 'Settle') {
+      expect(uAfterWrite.settled).toMatchObject({
+        id: 'call_del_unbound',
+        childSession: 'ses_del_unbound',
+        status: 'interrupted',
+        durationMs: 300,
+        outcome: 'cancelled',
+      });
+    }
+    expect(u4.active.size).toBe(0);
+    expect(u4.childCounters.size).toBe(0);
+
+    const [, uf1] = start(emptyTrackerStore, 'call_fail_del', 'fail then delete before after', 9000);
+    const uf2 = trackChildSessionInStore(uf1, { childSession: 'ses_fail_del', parentSession });
+    const [, uf3] = recordChildEventInStore(
+      uf2,
+      { type: 'session.execution.failed', childSession: 'ses_fail_del' },
+      9200,
+    );
+    const [, uf4] = forgetChildSessionInStore(uf3, 'ses_fail_del', 9300);
+    const [ufAfterWrite, uf5] = settleRunInStore(
+      uf4,
+      { id: 'call_fail_del', status: 'completed', childSession: 'ses_fail_del', childRunning: true },
+      9400,
+    );
+    expect(ufAfterWrite?._tag).toBe('Settle');
+    if (ufAfterWrite?._tag === 'Settle') {
+      expect(ufAfterWrite.settled).toMatchObject({
+        id: 'call_fail_del',
+        childSession: 'ses_fail_del',
+        status: 'error',
+        durationMs: 200,
+        outcome: 'error',
+      });
+    }
+    expect(uf5.active.size).toBe(0);
+    expect(uf5.childCounters.size).toBe(0);
+
+    // 5. Unrelated sibling created while a legitimate run is pending is pruned once the last pending run binds or settles.
+    const [, p1] = start(emptyTrackerStore, 'call_legit', 'legit pending run', 10_000);
+    const p2 = trackChildSessionInStore(p1, { childSession: 'ses_legit', parentSession });
+    const p3 = trackChildSessionInStore(p2, { childSession: 'ses_stray_sibling', parentSession });
+    expect(p3.childCounters.has('ses_stray_sibling')).toBeTrue();
+    const [, p4] = settleRunInStore(
+      p3,
+      { id: 'call_legit', status: 'completed', childSession: 'ses_legit', childRunning: true },
+      10_010,
+    );
+    expect(p4.childCounters.has('ses_legit')).toBeTrue();
+    expect(p4.childCounters.has('ses_stray_sibling')).toBeFalse();
   });
 });

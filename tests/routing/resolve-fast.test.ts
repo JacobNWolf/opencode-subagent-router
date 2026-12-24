@@ -1400,7 +1400,62 @@ describe('resolveFast', () => {
       });
     }
 
-    // Mixed free/paid gateway: a genuinely free (0/0) parent must not downgrade to a paid sibling.
+    // Gateway explicit higher-context tiers must not be erased by an untiered provider listing with matching base price.
+    const tieredGateway = [
+      enabledModel('custom-gateway', 'acme/nebula-9-grand', baseSchedule(10, 40), { family: 'nebula-grand' }),
+      enabledModel(
+        'custom-gateway',
+        'acme/nebula-9-small',
+        {
+          bands: [
+            { fromContext: 0, price: { input: 1, output: 4 } },
+            { fromContext: 50_000, price: { input: 15, output: 60 } },
+          ],
+        },
+        { family: 'nebula-small' },
+      ),
+    ];
+    expect(
+      resolveFastDecision(
+        { providerID: 'custom-gateway', modelID: 'acme/nebula-9-grand', variant: 'high' },
+        tieredGateway,
+        { modelsDev: withProviderListing },
+      ),
+    ).toMatchObject({
+      reason: 'same_model_low',
+      rungs: [{ providerID: 'custom-gateway', modelID: 'acme/nebula-9-grand', variant: 'low' }],
+      details: { crossModel: 'no_eligible_candidate' },
+    });
+
+    // Conversely, an untiered OpenCode base price that agrees with a tiered Models.dev provider listing adopts those tiers.
+    const withTieredProviderListing = structuredClone(withProviderListing);
+    withTieredProviderListing.providers['custom-gateway']!.models['acme/nebula-9-small'] = providerModel(
+      'acme/nebula-9-small',
+      'nebula-small',
+      {
+        input: 1,
+        output: 4,
+        tiers: [{ tier: { type: 'context', size: 50_000 }, input: 15, output: 60 }],
+      },
+    );
+    const untieredGateway = [
+      enabledModel('custom-gateway', 'acme/nebula-9-grand', baseSchedule(10, 40), { family: 'nebula-grand' }),
+      enabledModel('custom-gateway', 'acme/nebula-9-small', baseSchedule(1, 4), { family: 'nebula-small' }),
+    ];
+    expect(
+      resolveFastDecision(
+        { providerID: 'custom-gateway', modelID: 'acme/nebula-9-grand', variant: 'high' },
+        untieredGateway,
+        { modelsDev: withTieredProviderListing },
+      ),
+    ).toMatchObject({
+      reason: 'same_model_low',
+      rungs: [{ providerID: 'custom-gateway', modelID: 'acme/nebula-9-grand', variant: 'low' }],
+      details: { crossModel: 'no_eligible_candidate' },
+    });
+
+    // Mixed free/paid gateway: a genuinely free (0/0) parent must not downgrade to a paid sibling,
+    // whether the sibling's price comes from OpenCode or from its provider listing.
     const mixedGateway = [
       enabledModel('custom-gateway', 'acme/nebula-9-grand', baseSchedule(0, 0), { family: 'nebula-grand' }),
       enabledModel('custom-gateway', 'acme/nebula-9-small', baseSchedule(5, 20), { family: 'nebula-small' }),
@@ -1410,6 +1465,24 @@ describe('resolveFast', () => {
         { providerID: 'custom-gateway', modelID: 'acme/nebula-9-grand', variant: 'high' },
         mixedGateway,
         { modelsDev },
+      ),
+    ).toMatchObject({
+      reason: 'same_model_low',
+      rungs: [{ providerID: 'custom-gateway', modelID: 'acme/nebula-9-grand', variant: 'low' }],
+      details: { crossModel: 'no_eligible_candidate' },
+    });
+
+    const mixedOmittedSibling = [
+      enabledModel('custom-gateway', 'acme/nebula-9-grand', baseSchedule(0, 0), { family: 'nebula-grand' }),
+      omit(enabledModel('custom-gateway', 'acme/nebula-9-small', baseSchedule(0, 0), { family: 'nebula-small' }), [
+        'cost',
+      ]),
+    ];
+    expect(
+      resolveFastDecision(
+        { providerID: 'custom-gateway', modelID: 'acme/nebula-9-grand', variant: 'high' },
+        mixedOmittedSibling,
+        { modelsDev: withProviderListing },
       ),
     ).toMatchObject({
       reason: 'same_model_low',
